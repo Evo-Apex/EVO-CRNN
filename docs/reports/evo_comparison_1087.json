@@ -1,0 +1,86 @@
+{
+  "evaluation_split": {
+    "images": 212,
+    "test_crops": 1087,
+    "avg_fields_per_image": 5.13,
+    "cpu": "Intel Core i7-13650HX (single-thread CPU)"
+  },
+  "notes": [
+    "All models were evaluated on the same 1,087 verified real test crops (212 HUD strips across 16:9, 16:10, 4:3-stretch, 4:3-bars, 21:9, 16:11, 5:4).",
+    "Evo production RapidOCR uses PP-OCRv6_det_small + PP-OCRv6_rec_small, 1 CPU thread, no angle classifier, scored after field-charset cleanup.",
+    "PaddleOCR v6_medium_rec and v5_server_rec were scored after field-charset cleanup; raw exact rates were 94.57% and 91.44% respectively.",
+    "fast-match early-exit parity was verified across all 212 test HUDs with 212/212 (100.00%) exact match vs full dual-template matching."
+  ],
+  "models": {
+    "conv_ctc_1ch_bg_dist_zpad_s1": {
+      "params": 76102,
+      "model_mib": 0.2921,
+      "test_exact": 1084,
+      "test_count": 1087,
+      "exact_rate": 0.9972,
+      "cer": 0.0014,
+      "colorblind_all_rate": 0.9731,
+      "colorblind_equilum_rate": 0.9258,
+      "stress_2digit_rate": 1.0,
+      "single_core_ms_per_crop_b1": 0.318,
+      "single_core_ms_per_test_hud_mean": 4.127,
+      "single_core_ms_per_test_hud_fastmatch_mean": 3.717
+    },
+    "conv_ctc_1ch_pca_fast_s1": {
+      "params": 76102,
+      "model_mib": 0.2921,
+      "test_exact": 1084,
+      "test_count": 1087,
+      "exact_rate": 0.9972,
+      "cer": 0.0014,
+      "colorblind_all_rate": 0.9768,
+      "colorblind_equilum_rate": 0.9368,
+      "stress_2digit_rate": 1.0,
+      "single_core_ms_per_crop_b1": 0.31,
+      "single_core_ms_per_test_hud_mean": 4.782,
+      "single_core_ms_per_test_hud_fastmatch_mean": 4.413
+    },
+    "crnn_2ch_v1_retrained_10k": {
+      "params": 246174,
+      "model_mib": 0.9422,
+      "test_exact": 1084,
+      "test_count": 1087,
+      "exact_rate": 0.9972,
+      "cer": 0.0014,
+      "colorblind_all_rate": 0.9683,
+      "colorblind_equilum_rate": 0.9111,
+      "stress_2digit_rate": 0.9833,
+      "single_core_ms_per_test_hud_mean": 6.777
+    },
+    "evo_production_rapidocr_det_rec": {
+      "model_mib": 29.72,
+      "test_exact": 898,
+      "test_missed": 186,
+      "test_count": 1087,
+      "exact_rate": 0.8261,
+      "cer": 0.1,
+      "single_core_ms_per_crop": 22.587,
+      "single_core_ms_per_test_hud_mean": 115.811
+    },
+    "evo_rapidocr_rec_only": {
+      "model_mib": 20.25,
+      "test_exact": 1059,
+      "test_missed": 0,
+      "test_count": 1087,
+      "exact_rate": 0.9742,
+      "cer": 0.01355,
+      "single_core_ms_per_crop": 23.589,
+      "single_core_ms_per_test_hud_mean": 120.951
+    },
+    "paddleocr_v6_medium_rec_cleaned": {
+      "test_exact": 1057,
+      "test_count": 1087,
+      "exact_rate": 0.9724
+    },
+    "paddleocr_v5_server_rec_cleaned": {
+      "test_exact": 1059,
+      "test_count": 1087,
+      "exact_rate": 0.9742
+    }
+  }
+}

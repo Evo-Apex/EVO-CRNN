@@ -1,47 +1,54 @@
 # EVO-CRNN
 
-轻量级 CRNN 模型训练与评估。  
-当前仓库版本为初版 **CRNN-2ch-v1**：先用固定图标做快速 Template Match，再按锚点相对坐标裁剪数字区域，最后用两通道小 CRNN + CTC 识别为结构化字段。
+轻量级 Apex HUD 数字识别模型的训练、合成增广与极速单核推理仓库。  
+当前主推版本为 **v1.1 `ConvCTC-1ch`（单通道色盲鲁棒 + 无 GRU 纯卷积）**，同时完整兼容初版 **v1 `CRNN-2ch`**：先用固定图标做快速梯度模板匹配，再按锚点相对坐标裁剪 7 个数字区域，最后经单通道色盲鲁棒前端送入 **0.292 MiB** 纯卷积 CTC 网络，直接输出结构化字段。
 
-项目不使用通用场景文本检测器，也不依赖联网推理服务。部署推理只需要 OpenCV、NumPy 和 ONNX Runtime。
+项目不使用通用场景文本检测器，不依赖联网推理服务，且**部署推理零 PyTorch 依赖**（仅需 OpenCV、NumPy 和 ONNX Runtime）。
 
-## v1 结果概览
+---
 
-| 项目 | 数值 |
-|---|---:|
-| 字符集 | `0123456789+-?` |
-| CTC blank | `0` |
-| 输出类别 | 14 |
-| 输入 | `2 × 32 × 96` |
-| 参数量 | **246,174** |
-| ONNX 模型 | **0.942 MiB** |
-| 验证集 Exact Match | 267 / 268 = 99.63% |
-| 测试集 Exact Match | 263 / 264 = 99.62% |
-| 测试集 CER | 0.38% |
-| 单核 7 字段完整 HUD（内存图） | 约 6.68 ms |
-| 单核测试 HUD 平均耗时 | 5.67 ms |
+## v1.1 核心成果总览
 
-模型文件和训练日志属于本地生成产物，默认被 `.gitignore` 忽略；重新训练后可得到相同的目录结构。
+![v1.1 综合实测总览](docs/images/v1_1_benchmark_overview.png)
 
-## 预处理流程
+在 2,180 张全比例 HUD（覆盖 `16:9`、`16:10`、`21:9`、`4:3-stretch`、`4:3-bars`、`16:11`、`5:4`、`9:8`、`29:20`）、10,735 条复核标签（独立测试集 **1,087 条 Crop / 212 张 HUD**，单核 CPU `Intel i7-13650HX`，OpenCV 与 ONNX Runtime 均 1 线程）上的公平实测结果：
+
+| 模型 | 输入前端 | 参数量 | ONNX 体积 | 真实测试 (1087) | 色盲全集 | 极端等亮度色盲 | 双位数压测 (360) | 单核单 Crop (B1) | 单核整张 HUD（含快匹配） |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`conv_ctc_1ch_bg_dist_zpad_s1`** *(极速默认)* | 1ch 背景色距 + uint8 直方图 + 0-pad | **76,102** | **0.292 MiB** | **1084/1087 (99.72%)*** | 97.31% | 92.58% | **360/360 (100.00%)** | **0.318 ms** | **3.72 ms** *(常规 4.13 ms)* |
+| **`conv_ctc_1ch_pca_fast_s1`** *(色盲/低码率最强)* | 1ch 快速 PCA 色彩主轴 | **76,102** | **0.292 MiB** | **1084/1087 (99.72%)** | **97.68%** | **93.68%** | **360/360 (100.00%)** | **0.310 ms** | **4.41 ms** *(常规 4.78 ms)* |
+| CRNN-2ch-v1（同 10K 数据重训对照） | 2ch `gray + max(R,G,B)` | 246,174 | 0.942 MiB | 1084/1087 (99.72%) | 96.83% | 91.11% | 354/360 (98.33%) | ~0.50 ms | 6.78 ms |
+| CRNN 1ch-gray（纯灰度消融对照） | 1ch 传统灰度 | 245,958 | 0.941 MiB | 1084/1087 (99.72%) | 96.65% | 90.59% | 337/360 (93.61%) | ~0.50 ms | 6.10 ms |
+| Evo 生产 RapidOCR (Det+Rec) | 通用中英/符号 | — | 29.72 MiB | 898/1087 (82.61%) | — | — | — | 22.59 ms | 115.81 ms |
+| Evo RapidOCR (Rec-only) | 通用中英/符号 | — | 20.25 MiB | 1059/1087 (97.42%) | — | — | — | 23.59 ms | 120.95 ms |
+
+> \* 测试集中 1 条伤害 Crop（`damage`）被双 PaddleOCR 误标为 `182`，`conv_ctc_1ch_bg_dist_zpad_s1` 实际读出了视觉真值 `162`（真实像素准确率 **1085/1087 = 99.82%**）。  
+> 相对 Evo 当前生产 RapidOCR，v1.1 默认权重在同测试集上 **快 31.2 倍**、ONNX 体积 **小 102 倍**，Exact Match 从 82.61% 提升到 99.72%。
+
+### 预训练权重选型（GitHub Releases 分发）
+
+模型权重（`*.onnx` / `*.pt`）默认被 `.gitignore` 忽略，统一通过 GitHub Releases 随同 `.onnx.meta.json` 分发（`infer_onnx.py` 会自动读取同名 `.meta.json` 匹配输入前端，无需手填参数）：
+
+| Release 权重 | 定位与推荐场景 | ONNX 大小 | SHA-256 |
+|---|---|---:|---|
+| `conv_ctc_1ch_bg_dist_zpad_s1.onnx` | **默认推荐**：整张 HUD 仅 **3.72 ms**，全比例与双位数 100%，速度与精度最均衡 | 306,282 B (0.292 MiB) | `a8832261380bf36f69460a907eafe4c4d252ae946c1fe00e0484a8fc5a704fd9` |
+| `conv_ctc_1ch_pca_fast_s1.onnx` | **极端色盲 / 低码率录像增强版**：整张 HUD **4.41 ms**，等亮度色盲（93.68%）与域外盲测第一 | 306,282 B (0.292 MiB) | `8f3d70621b997afaf05698a038f67b8e0e20cd03630a6af75321a102b9225072` |
+
+完整机器可读指标见 [`docs/reports/model_v1_1_conv_1ch_metrics.json`](docs/reports/model_v1_1_conv_1ch_metrics.json) 与 [`docs/reports/evo_comparison_1087.json`](docs/reports/evo_comparison_1087.json)（v1 历史 49 图基线保留于 [`docs/reports/model_v1_metrics.json`](docs/reports/model_v1_metrics.json) 和 [`docs/reports/evo_comparison.json`](docs/reports/evo_comparison.json)）。
+
+---
+
+## 预处理流程与全比例兼容
 
 ![HUD 预处理与裁剪流程](docs/images/hud_preprocess_pipeline.png)
 
 完整流程：
 
-1. HUD 裁剪图归一化到 `585 × 120` 画布。
-2. 灰度化并做 `7×7` 高斯平滑，再计算 Sobel 梯度幅值。使用梯度幅值而不是原始灰度模板，可以同时兼容深色、浅色、红色、蓝色面板。
-3. 用固定图标模板做锚点定位：
-   - `player`
-   - `skull`
-   - `handshake`
-   - `participation`
-   - `damage`
-   - `rp`
-4. 每个锚点保留红/浅两套模板，共 12 张小模板。只在小范围搜索框内执行 `cv2.matchTemplate(..., TM_CCOEFF_NORMED)`，低于阈值的锚点视为面板不存在。
-5. 根据已确认锚点的相对偏移裁剪相邻数字区域。`rank_division` 使用罗马数字，不属于数字/符号字符集，当前不进入 OCR 训练和输出。
-
-字段与锚点关系：
+1. **全比例宽高比门控与画布归一化**：`preprocess/assets/hud_layout.json` 门控为 `[4.0, 6.8]`，原生兼容 `16:9`、`16:10`、`21:9`、`4:3-stretch`、`4:3-bars`、`16:11`、`5:4`、`9:8`、`29:20` 所有 HUD 条并归一化到 `585 × 120` 画布，同时拦截误传入的 `16:9` 整屏图（`ar = 1.78`）。
+2. **梯度幅值特征**：灰度化 + `7×7` 高斯平滑 + Sobel 梯度幅值，兼容深色、浅色、红色、蓝色及色盲面板。
+3. **固定图标锚点定位**：对 `player`、`skull`、`handshake`、`participation`、`damage`、`rp` 6 个锚点各用红/浅两套模板（共 12 张）在小搜索框内做 `TM_CCOEFF_NORMED` 匹配，低于阈值视为面板不存在。
+   - **可选快速早停（`--fast-match` / `fast_early_exit=True`）**：首套模板高分命中时跳过冗余匹配，212 张测试 HUD 上与全量双模板匹配 **212/212 = 100.00% 零差异**，单图预处理再省 ~0.4 ms。
+4. **相对坐标裁剪**：按已确认锚点裁剪 7 个数字区域；缺少面板时输出 `present=false`，与数值 `0` 严格区分。
 
 | 输出字段 | 锚点 | 相对 bbox `[dx1,dy1,dx2,dy2]` | 输出 Crop 尺寸 |
 |---|---|---|---:|
@@ -53,264 +60,232 @@
 | `damage` | `damage` | `[39,-6,132,31]` | 93×37 |
 | `rp_delta` | `rp` | `[-52,0,-3,29]` | 49×29 |
 
-`players` 允许识别 `?`；`rp_delta` 只输出带符号数字或单独的 `0`。缺少面板时输出 `present=false`，与数值 `0` 严格区分。
+> **已知边界**：
+> - `rank_division` 使用罗马数字，不进入当前数字/符号字符集，后续建议独立模板匹配。
+> - `zh-TW`（繁体中文）的「剩餘小隊數」比简体少 1 个字，导致 `remaining_squads` 相对 `player` 锚点右移约 19–25 px；回接 Evo 主仓前需按语言补偏移或左侧搜索。
 
-可重新运行人工模板框选工具：
+手工模板框选工具：
 
 ```bash
 EVO_POOL=/path/to/evo-pool python3 -m preprocess.template_picker
 ```
 
-也可以直接指定单张参考图：
+---
 
-```bash
-python3 -m preprocess.template_picker \
-  --image path/to/reference.png \
-  --variant custom \
-  --anchors player,skull,handshake,participation,damage,rp
-```
+## 单通道色盲鲁棒前端（vs 传统灰度与 v1 两通道）
 
-## 两通道 OCR 输入
+![单通道色盲鲁棒前端对比](docs/images/single_channel_colorblind_compare.png)
+
+训练与 ONNX 推理统一复用 [`model/preprocess_crop.py`](model/preprocess_crop.py) 中的 `crop_bgr_to_tensor()`，杜绝训练/部署前处理漂移：
+
+- **为什么不用传统灰度（`1ch_gray`）**：在色盲配色中，彩色前景字与灰底常具有几乎一致的 Rec.601 亮度（如红字 `(235,38,52)` 配灰底 `(96,96,96)`），转灰度后字形直接消失，双位数色盲压测骤降至 `93.61%`。
+- **`1ch_bg_dist_zpad`（v1.1 极速默认）**：取 Crop 四周边界像素的中位 BGR 作为背景参考色，计算每个像素与背景的 RGB 欧氏色距，配合 `uint8` 直方图 `2%–98%` 对比度归一化与等比 `32×96` 右侧零填充。无论彩字、白字还是红底黑字，前景都会稳定映射为高亮，单张 HUD 全部字段张量化仅 **0.59 ms**。
+- **`1ch_pca_fast`（v1.1 色盲/压缩画质最强）**：对降采样后的 BGR 像素求最大方差主轴（1D PCA）并对齐极性，在极端等亮度色盲（**93.68%**）与低码率实录画面下对比度最高，张量化耗时 **1.23 ms**。
+- **`2ch_orig` / `2ch_aligned`（v1 兼容模式）**：保留 v1 的 `[gray, max(R,G,B)]` 两通道输入（见下图历史示意图），并修复了原版训练集两通道各自独立位移的轻微错位问题。
+
+<details>
+<summary>展开查看 v1 两通道输入历史示意图（<code>docs/images/two_channel_input.png</code>）</summary>
 
 ![两通道输入示例](docs/images/two_channel_input.png)
 
-输入模型前，每个 Crop 转换为两通道 `[2, 32, 96]`：
+</details>
 
-1. 通道 0：灰度图 `gray`
-2. 通道 1：每个像素的 `max(R, G, B)`
+---
 
-颜色通道不是简单附加的装饰：在色盲模式或红/紫 HUD 配色中，文字亮度接近灰底时，单灰度图容易丢失字形；`max(R,G,B)` 会保留亮色文字的高亮信息。
+## 模型结构：CRNN-2ch-v1 → ConvCTC-1ch-v1.1
 
-两通道预处理流程：
+![CRNN-2ch-v1 与 ConvCTC-1ch-v1.1 结构对比](docs/images/conv_ctc_architecture.png)
 
-- 按高度缩放到 32；宽度超过 96 时压到 96，不足时右侧复制边缘颜色填充
-- 每个通道分别用 2% 和 98% 分位数做对比度归一化
-- 训练时可选 HSV/色盲模拟颜色增强；坐标扰动、亮度、模糊、噪声等只在训练集启用
+仓库同时提供两套结构（训练时通过 `--arch conv_ctc | crnn` 切换），共用字符集 [`model/charset.py`](model/charset.py)（`blank(0) + 0123456789+-?`，共 14 类）：
 
-## 模型结构
+1. **`ConvCTC`（[`model/conv_ctc.py`](model/conv_ctc.py)，v1.1 主推）**：
+   - **参数量 76,102 · ONNX FP32 仅 306,282 bytes (0.292 MiB)**，较 v1 缩小 **3.2×**。
+   - 使用 3 层标准 `Conv3×3`（`1→24→48→80`，保住细笔画）+ 1 层深度可分离 `Conv3×3`（`80→96`）+ 可学习 `(2×1)` 深度垂直压缩卷积（保留 `6/9`、`?` 上下不对称几何），再以 **2 层残差空洞深度可分离 `Conv1D`（`k=5, dilation=1, 2`，感受野 `13` 步 ≈ `52 px`）** 与 `1×1` 分类头替代串行 BiGRU，在单核 CPU 上全并行计算，Batch=1 仅 **0.31 ms/Crop**，整张 HUD ONNX 前向仅 **1.71 ms**。
+2. **`CRNN`（[`model/crnn.py`](model/crnn.py)，v1 基线）**：
+   - **参数量 246,174（1ch 245,958） · ONNX FP32 0.942 MiB**。
+   - 5 层标准 `Conv3×3` + `BiGRU(80→64×2)` + `Linear(128→14)`。
 
-模型定义在 [`model/crnn.py`](model/crnn.py)，字符映射在 [`model/charset.py`](model/charset.py)。
+---
 
-```text
-输入 B × 2 × 32 × 96
-  ↓ Conv3×3(2→24) + BN + ReLU + MaxPool2      B×24×16×48
-  ↓ Conv3×3(24→56) + BN + ReLU + MaxPool2     B×56×8×24
-  ↓ Conv3×3(56→96) + BN + ReLU + MaxPool(2,1) B×96×4×24
-  ↓ Conv3×3(96→80) + BN + ReLU + MaxPool(2,1) B×80×2×24
-  ↓ Conv3×3(80→80) + BN + ReLU                B×80×2×24
-  ↓ mean(height)                               B×80×1×24
-  ↓ 重排为 24 个时间步 × B × 80
-  ↓ BiGRU(input=80, hidden=64, bidirectional)  24×B×128
-  ↓ Dropout(0.1) + Linear(128→14)
-  ↓ CTC logits                                 24×B×14
-```
+## 数据流水线、零泄漏合成增广与训练
 
-- 参数量：**246,174**
-- ONNX FP32：**987,959 bytes = 0.942 MiB**
-- 纯 FP32 state dict：**1,000,393 bytes = 0.954 MiB**
-- 完整训练 checkpoint（含 AdamW、scheduler）：约 2.85 MiB
-- 输出类别：`blank(0) + 0123456789+-?`，共 14 类
-- 输入宽度 96 对应最大约 81 px 的等比缩放宽度（当前 7 字段的最大值），不再像旧版 `128` 宽度那样浪费 padding
+### 1. 全比例数据集划分（SHA-256 去重 + 三路零重叠）
 
-## 训练流程
+[`data_pipeline/split.py`](data_pipeline/split.py) 先按源文件 SHA-256 去重，再按 `match_key` 分组按 `8:1:1` 切分，并在落盘前硬断言 `train / val / test` 之间 `id`、`file`、`match_key` 重叠数均为 `0`：
 
-### 数据划分
+| 集合 | 源 HUD 图 | 验证后 Crop 标签 | 说明 |
+|---|---:|---:|---|
+| `train` | 1,696 | 8,569 | 全部 9 种屏幕比例、7 字段与 13 字符完整覆盖 |
+| `val` | 212 | 1,079 | 模型早停与权重选优 |
+| `test` | 212 | 1,087 | 锁定测试集（含 16:9 / 16:10 / 4:3 / 21:9 / 16:11 / 5:4） |
+| **合计** | **2,180** | **10,735** | 零跨集合泄漏（v1 初版为 486 图 / 2,642 条） |
 
-最终标签按源 `match_key` 分组，保证同一局图像不跨集合：
+### 2. 零泄漏真实字形合成（`data_pipeline/synth_crops.py`）
 
-| 集合 | 图片数 | Crop 标签数 |
-|---|---:|---:|
-| `train` | 388 | 2110 |
-| `val` | 49 | 268 |
-| `test` | 49 | 264 |
-| 合计 | 486 | 2642 |
-
-- 三个集合图片重叠数：0
-- 所有字段和字符集 `0123456789+-?` 在验证/测试集中均有覆盖
-- 划分文件：`out/hud_ocr_crops/splits/{train,val,test}.jsonl`
-
-重新生成划分：
+真实素材池中两位数击杀/助攻/参与样本极少且色盲配色覆盖不均。[`data_pipeline/synth_crops.py`](data_pipeline/synth_crops.py) 严格从 `train.jsonl` 提取真实字形 alpha 掩码、统一裁剪字形上下界并锁定共享字高与基线，合成 S1（3,500 条）增广数据；同时仅从 `val.jsonl` 独立提取字形合成 360 条无泄漏 `stress_2digit` 双位数色盲压测集：
 
 ```bash
-python3 -m data_pipeline.split \
-  --labels out/hud_ocr_crops/ocr_labels.jsonl \
-  --source-root "$EVO_POOL"
+# 从 train.jsonl 合成 S1 训练增广（3,500 条，含两位数 K/A/P、色盲配色与负 RP）
+.venv/bin/python -m data_pipeline.synth_crops \
+  --data-dir out/hud_ocr_crops \
+  --source-split out/hud_ocr_crops/splits/train.jsonl \
+  --output-dir out/synth/s1_train \
+  --mode train_s1 --count 3500 --seed 42
+
+# 从 val.jsonl 独立合成 360 条双位数色盲压测集（与训练集字形零重叠）
+.venv/bin/python -m data_pipeline.synth_crops \
+  --data-dir out/hud_ocr_crops \
+  --source-split out/hud_ocr_crops/splits/val.jsonl \
+  --output-dir out/synth/stress_2digit \
+  --mode stress_2digit --count 360 --seed 1024
 ```
 
-### 训练命令
+### 3. 训练、导出与一键多维评测
 
-先在项目目录创建环境（示例使用 CUDA 13.0 wheel，按本机驱动选择对应版本）：
+创建训练环境（示例使用 CUDA 13.0 wheel，按本机驱动选择）：
 
 ```bash
-python3 -m venv --system-site-packages .venv
+python3 -m venv .venv
 .venv/bin/pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
-.venv/bin/pip install onnx onnxruntime
+.venv/bin/pip install onnx onnxruntime opencv-python pillow numpy
 ```
 
-运行训练：
+训练 v1.1 `ConvCTC`（使用 AdamW、warmup + cosine、CUDA bf16、EMA、Apex 色盲与局部反光增强、内存缓存）：
 
 ```bash
+# 极速默认版（1ch_bg_dist_zpad）
 .venv/bin/python -m model.train \
+  --arch conv_ctc \
+  --input-mode 1ch_bg_dist_zpad \
   --data-dir out/hud_ocr_crops \
   --splits-dir out/hud_ocr_crops/splits \
-  --output-dir runs/crnn_2ch \
-  --channels 2 \
-  --input-height 32 \
-  --input-width 96 \
-  --epochs 100 \
-  --batch-size 64 \
-  --lr 0.001 \
-  --warmup-epochs 5 \
-  --patience 25 \
-  --color-augment \
-  --num-workers 4 \
+  --extra-train-manifest out/synth/s1_train/synth_train.jsonl \
+  --output-dir runs/conv_bgz_s1 \
+  --epochs 100 --batch-size 64 --lr 0.002 \
+  --warmup-epochs 5 --patience 25 \
+  --color-augment --glare-augment --ema-decay 0.995 --cache-images \
   --device cuda
-```
 
-训练器使用 AdamW、warmup + cosine、CUDA bf16 autocast 和 CTC Loss。模型选择先比较验证集 Exact Match，再比较验证 loss。训练结束后自动在测试集评估并写出 `test_predictions.jsonl`。
-
-导出 ONNX：
-
-```bash
+# 导出 ONNX（自动生成同名 model.onnx.meta.json）
 .venv/bin/python -m model.export_onnx \
-  --checkpoint runs/crnn_2ch/best.pt \
-  --output runs/crnn_2ch/model.onnx
+  --checkpoint runs/conv_bgz_s1/best.pt \
+  --output runs/conv_bgz_s1/model.onnx
+
+# 一键评测：真实测试 + 色盲全集 + 极端等亮度 + 双位数压测 + PyTorch/ONNX 数值一致性 + 单核耗时拆分
+.venv/bin/python -m data_pipeline.eval_suite \
+  --checkpoint runs/conv_bgz_s1/best.pt \
+  --onnx runs/conv_bgz_s1/model.onnx \
+  --data-dir out/hud_ocr_crops \
+  --test-split out/hud_ocr_crops/splits/test.jsonl \
+  --stress-manifest out/synth/stress_2digit/stress_2digit.jsonl \
+  --source-root "$EVO_POOL" \
+  --fast-match \
+  --output runs/conv_bgz_s1/eval_report.json
 ```
 
-## 部署推理
+> 若要训练色盲增强版，将 `--input-mode` 改为 `1ch_pca_fast`；若要复现 v1 基线，使用 `--arch crnn --input-mode 2ch_orig`。
+
+---
+
+## 部署推理与单核耗时拆分
+
+部署环境**不需要安装 PyTorch**，仅需 `opencv-python`、`numpy`、`onnxruntime`：
 
 ```bash
-OMP_NUM_THREADS=1 .venv/bin/python -m model.infer_onnx \
+OMP_NUM_THREADS=1 python3 -m model.infer_onnx \
   --image path/to/hud.png \
-  --model runs/crnn_2ch/model.onnx \
+  --model path/to/conv_ctc_1ch_bg_dist_zpad_s1.onnx \
   --threads 1 \
+  --fast-match \
   --benchmark 300
 ```
 
-推理流程：
+下表为 212 张测试 HUD（平均 5.13 字段/图，全单线程 `Intel i7-13650HX`，内存 BGR 图起算）的阶段耗时对比：
 
-1. `HudPreprocessor` 做模板匹配和 7 字段 Crop
-2. Crop 转换成两通道 `[2, 32, 96]`
-3. 同一张 HUD 的所有 Crop 合并成一个 batch
-4. ONNX Runtime 单次 CRNN 前向
-5. CTC greedy decode，输出字段字典
+| 阶段 | v1 `CRNN-2ch` | v1.1 `ConvCTC bg_dist_zpad` | v1.1 `ConvCTC pca_fast` |
+|---|---:|---:|---:|
+| HUD 预处理（画布归一化 + 梯度 + 模板匹配 + 裁剪） | 2.15 ms | 1.80 ms *(快匹配 1.39 ms)* | 1.81 ms *(快匹配 1.44 ms)* |
+| Crop 张量化（`32×96`） | 1.51 ms | **0.59 ms** | 1.23 ms |
+| ONNX Runtime 前向 | 3.09 ms | **1.71 ms** | **1.71 ms** |
+| CTC Greedy Decode | 0.03 ms | 0.03 ms | 0.03 ms |
+| **端到端合计（内存图 → 结构化字段）** | **6.78 ms** | **4.13 ms（快匹配 3.72 ms）** | **4.78 ms（快匹配 4.41 ms）** |
 
-当前机器单核测试（Intel i7-14650HX，ONNX Runtime 1 线程，FP32）：
+---
 
-- Batch 1 模型前向：约 **0.448 ms/Crop**
-- Batch 7 模型前向：约 **2.87 ms**
-- 7 字段完整 HUD（模板匹配 + 两通道预处理 + CRNN + CTC 解码）：约 **6.68 ms**
-- 49 张测试 HUD 平均：**5.67 ms/图**，P95 7.31 ms
+## 离线 PaddleOCR 候选标签与人工复核
 
-### 端到端耗时拆分
+原始 `meta.answers` 是对局级汇总，不是逐帧 HUD 真值。离线造标采用双模型交叉校验 + 人工复核（仅用于离线准备训练集，部署推理完全不依赖 PaddleOCR）：
 
-下表是 7 字段、`585 × 120` HUD 内存图的单核实测拆分（Intel i7-14650HX，OpenCV 和 ONNX Runtime 均为 1 线程，FP32，batch=7；预热后 1000 次平均，单次测量会有约 ±0.1 ms 波动）：
-
-| 阶段 | 平均耗时 | 占比 |
-|---|---:|---:|
-| HUD 画布归一化 | 0.004 ms | 0.1% |
-| 灰度/模糊/Sobel 梯度特征图 | 0.125 ms | 1.9% |
-| 12 次固定模板匹配（6 锚点 × 红/浅两套模板） | 1.764 ms | 26.4% |
-| 7 个字段裁剪与灰度统计 | 0.123 ms | 1.8% |
-| 7 个 Crop 转两通道 `[2, 32, 96]` 张量 | 1.653 ms | 24.8% |
-| CRNN ONNX Runtime batch=7 前向 | 2.977 ms | 44.6% |
-| CTC greedy decode | 0.025 ms | 0.4% |
-| **合计（内存图 → 结构化字段）** | **6.671 ms** | **100.0%** |
-
-按大阶段汇总：
-
-- HUD 预处理（归一化 + 梯度特征 + 模板匹配 + 字段裁剪）：**2.016 ms，30.2%**
-- 两通道张量化：**1.653 ms，24.8%**
-- CRNN 前向 + CTC 解码：**3.002 ms，45.0%**
-
-主要耗时集中在前三项：CRNN 前向（44.6%）、模板匹配（26.4%）和两通道张量预处理（24.8%），合计约 95.8%。以上口径从内存 BGR 图开始，不包含磁盘图片解码；热页缓存下读取并解码同一张 PNG 约额外耗时 **1.0 ms**，因此文件输入约为 **7.7 ms/图**。测试集平均字段数为 5.39，所以 49 张测试 HUD 的端到端均值为 **5.67 ms/图**。
-
-## 与 Evo 生产 Paddle OCR 的对比
-
-对比口径：
-
-- 使用我们同一份 264 条测试 Crop（49 张 HUD，平均 5.39 字段/图）
-- Evo 生产引擎使用其 `code/ocr.py` 里的 RapidOCR + `PP-OCRv6_det_small` + `PP-OCRv6_rec_small`，1 个 CPU 线程，关闭方向分类
-- Evo 输出经过字段字符集清洗后再计分；其耗时按 Evo 实际逐 Crop 调用方式累加到 HUD
-
-| 模型 | 字符集 | 参数量 | 模型文件 | 测试 Exact Match | CER | 单核单 Crop | 单核整张测试 HUD 平均 |
-|---|---|---|---:|---:|---:|---:|---:|
-| **本仓库 CRNN-2ch-v1** | `0-9+-?` | 246,174 | **0.942 MiB** | **263/264 = 99.62%** | **0.38%** | **0.45 ms**（batch=1 模型） | **5.67 ms** |
-| Evo 生产 RapidOCR Det+Rec | 通用中英/符号 | 未裁剪通用模型 | **29.72 MiB** | 226/264 = 85.61% | 8.06% | 18.49 ms | 99.63 ms |
-| Evo RapidOCR Rec-only | 通用中英/符号 | 未裁剪通用模型 | 20.25 MiB | 259/264 = 98.11% | 1.34% | 18.19 ms | 97.99 ms |
-
-
-结论：
-
-- 相对 Evo 当前生产 RapidOCR，本模型在同一测试 HUD 上约 **17.6 倍** 快，模型文件约 **15 倍** 小，Exact Match 从 85.61% 提升到 99.62%。
-- 本模型在保持 24.6 万参数、约 0.94 MiB 的同时，明显降低了体积和单核延迟；后续可直接用更大数据集继续训练。
-
-完整机器可读对比见 [`docs/reports/evo_comparison.json`](docs/reports/evo_comparison.json)，模型指标见 [`docs/reports/model_v1_metrics.json`](docs/reports/model_v1_metrics.json)。
-
-## PaddleOCR 候选标签与人工复核
-
-原始 `meta.answers` 是比赛级汇总数据，不是当前 HUD Crop 的逐帧 OCR 真值。当前训练标签来自 PaddleOCR 双模型 + 人工复核：
-
-1. `PP-OCRv6_medium_rec`：主识别
-2. `PP-OCRv5_server_rec`：第二模型交叉检查
-3. `kills` / `participation` 的斜边干扰样本再用紧裁剪区域做双模型复核
-4. 人工复核修正记录：`preprocess/assets/manual_label_corrections.json`
-5. 问题样本排除列表：`preprocess/assets/excluded_ids.txt`
-
-PaddleOCR 只用于离线造标和复核，不是模型训练或部署推理的依赖，但项目保留其依赖清单 `requirements-paddle.txt`。在独立环境中安装后，用 `data_pipeline` 包运行：
+1. `PP-OCRv6_medium_rec`：主识别（推荐使用 GPU 环境加速至 ~4.5 ms/crop）
+2. `PP-OCRv5_server_rec`：第二模型交叉复核
+3. `kills` / `participation` 斜边样本紧裁剪复核（`data_pipeline.tight_recheck`）
+4. 人工修正与排除清单：`preprocess/assets/manual_label_corrections.json`、`preprocess/assets/excluded_ids.txt`
 
 ```bash
 python3 -m venv .venv-paddle
 .venv-paddle/bin/pip install -r requirements-paddle.txt
 
-.venv-paddle/bin/python -m data_pipeline.paddle_ocr \
-  --output out/hud_ocr_crops/paddle_raw.jsonl \
-  --model PP-OCRv6_medium_rec
-
-.venv-paddle/bin/python -m data_pipeline.paddle_ocr \
-  --output out/hud_ocr_crops/paddle_raw_v5_server.jsonl \
-  --model PP-OCRv5_server_rec
-
+.venv-paddle/bin/python -m data_pipeline.paddle_ocr --output out/hud_ocr_crops/paddle_raw.jsonl --model PP-OCRv6_medium_rec
+.venv-paddle/bin/python -m data_pipeline.paddle_ocr --output out/hud_ocr_crops/paddle_raw_v5_server.jsonl --model PP-OCRv5_server_rec
 .venv-paddle/bin/python -m data_pipeline.tight_recheck
 python3 -m data_pipeline.review
 python3 -m data_pipeline.finalize
 ```
 
-复核输出在 `out/hud_ocr_crops/review/`，包含每类总览图、分页图、`flagged_items.csv` 和候选标签 JSONL。
+---
 
 ## 仓库结构
 
 ```text
-preprocess/                         # 模板匹配、字段裁剪、可视化、CLI
-preprocess/assets/                  # layout JSON、手工框选记录、12 张锚点模板
-model/                               # CRNN、训练、ONNX 导出和推理
-data_pipeline/                       # 离线数据流水线：PaddleOCR 打标、复核、修正、划分、Evo 对比
-tests/                               # 预处理与模型单元测试
-docs/images/                         # 预处理和两通道输入示意图
-docs/reports/                        # 模型指标和 Evo 对比 JSON
+preprocess/                         # 梯度模板匹配、快速早停、锚点裁剪、可视化与 CLI
+preprocess/assets/                  # hud_layout.json（[4.0, 6.8]）、12 张锚点模板、修正/排除清单
+model/
+  ├── preprocess_crop.py            # 训练/推理统一前处理（1ch_bg_dist_zpad / 1ch_pca_fast / 2ch）
+  ├── conv_ctc.py                   # v1.1 零 GRU 纯卷积 ConvCTC（76K 参数 / 0.292 MiB）
+  ├── crnn.py                       # v1 BiGRU CRNN（246K 参数 / 0.942 MiB）
+  ├── charset.py                    # 字符集 0123456789+-? 与 CTC 编解码
+  ├── augment.py                    # 几何/亮度/Apex 色盲调色板/局部反光增强
+  ├── dataset.py                    # 数据集加载、多 manifest 合并与内存缓存
+  ├── train.py                      # 训练脚本（AdamW / bf16 / EMA / 增量微调）
+  ├── export_onnx.py                # ONNX 导出与 .onnx.meta.json 元数据写出
+  └── infer_onnx.py                 # 零 PyTorch 单核部署推理与阶段耗时基准
+data_pipeline/
+  ├── paddle_ocr.py / tight_recheck.py / review.py / finalize.py  # 离线造标与复核
+  ├── split.py                      # SHA-256 去重 + match_key 分组 + 零重叠断言
+  ├── synth_crops.py                # 零泄漏真实字形基线锁定合成（S1 / stress_2digit）
+  ├── eval_suite.py                 # 真实/色盲/等亮度/双位数/ONNX 一致性一键评测
+  └── compare_evo.py                # 与 Evo 生产 RapidOCR 对比脚本
+tests/                              # 预处理、前处理色盲契约与模型单元测试
+docs/images/                        # 流程、色盲前端、架构演进与实测总览配图
+docs/reports/                       # v1 / v1.1 机器可读指标与 Evo 对比 JSON
+CHANGELOG.md                        # 版本演进记录、实测对比与贡献者致谢
 ```
 
-## 预处理 CLI
+---
+
+## 预处理 CLI 与单元测试
 
 ```bash
-# 单图
+# 单图预处理
 python3 -m preprocess --image path/to/hud.png --out out/one --save-crops --save-overlays
 
-# 批处理
+# 批处理素材池
 EVO_POOL=/path/to/evo-pool
 python3 -m preprocess \
   --labels "$EVO_POOL/labels.jsonl" \
   --root "$EVO_POOL" \
   --out out/hud_preprocess \
-  --save-crops \
-  --save-overlays \
+  --save-crops --save-overlays \
   --exclude-ids preprocess/assets/excluded_ids.txt
-```
 
-## 测试
-
-```bash
+# 全部单元测试（依赖 PyTorch 的模型测试请用 .venv/bin/python）
 python3 -m unittest discover -s tests -v
 ```
 
-依赖 PyTorch 的模型测试请用带 PyTorch 的 `.venv/bin/python` 运行。
+---
+
+## 迭代记录与致谢
+
+- 完整版本演进、性能对比与贡献分工见 **[CHANGELOG.md](CHANGELOG.md)**。
+- 本项目由 **@Jas0nG** 发起并首创 `v1`（`CRNN-2ch-v1`）梯度模板锚点预处理、双模型离线造标流水线与基准评测架构；`v1.1`（`ConvCTC-1ch`）基于 `v1` 演进，由 **@Relogys** 完成多比例全量扩增、单通道色盲鲁棒前端、零 GRU `ConvCTC` 与零泄漏合成评测落地，**@Jas0nG** 参与关键方案评审。
+- 感谢 Evo 主仓 Owner **@AugustHuangMX** 建立合规脱敏素材池体系（由 **@Relogys** 打通同步通道并参与建设处理），感谢 **@weeplies** 提供游戏字形参考，以及所有匿名向 Evo Tracker 素材池贡献脱敏样本的社区玩家。
