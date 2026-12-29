@@ -9,18 +9,17 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .augment import augment_color_bgr
+from .augment import augment_color_bgr, augment_glare_bgr
 from .charset import encode_text
+from .preprocess_crop import (
+    crop_bgr_to_tensor,
+    default_mode_for_channels,
+    input_channels_for_mode,
+)
 
 
 class OCRCTCDataset(Dataset):
-    """Manifest-backed dataset for two-channel HUD OCR crops.
-
-    Channel 0 is grayscale. Channel 1 is max(R, G, B), which preserves bright
-    colored text (red/magenta/purple) when its grayscale luminance is close to
-    the panel background. Each channel is resized to HxW and normalized with
-    per-crop 2nd/98th percentile contrast scaling before being returned.
-    """
+    """Manifest-backed dataset for 1-channel or 2-channel HUD OCR crops."""
 
     def __init__(
         self,
@@ -29,37 +28,68 @@ class OCRCTCDataset(Dataset):
         input_height: int = 32,
         input_width: int = 96,
         channels: int = 2,
+        input_mode: str | None = None,
         augment: bool = False,
         color_augment: bool = False,
+        glare_augment: bool = False,
+        cache_images: bool = False,
+        extra_manifests: list[tuple[str | Path, str | Path]] | None = None,
     ) -> None:
-        if channels not in (1, 2):
-            raise ValueError("channels must be 1 or 2")
+        resolved_mode = input_mode or default_mode_for_channels(channels)
+        resolved_channels = input_channels_for_mode(resolved_mode)
+        if input_mode is not None and channels != resolved_channels:
+            channels = resolved_channels
         self.manifest_path = Path(manifest_path)
         self.data_root = Path(data_root)
         self.input_height = int(input_height)
         self.input_width = int(input_width)
+        self.input_mode = resolved_mode
         self.channels = int(channels)
         self.augment = bool(augment)
         self.color_augment = bool(color_augment)
-        self.rows = [
+        self.glare_augment = bool(glare_augment)
+
+        entries: list[tuple[dict, Path]] = []
+        primary_rows = [
             json.loads(line)
             for line in self.manifest_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        if not self.rows:
+        entries.extend((row, self.data_root) for row in primary_rows)
+        for extra_manifest, extra_root in extra_manifests or ():
+            extra_path = Path(extra_manifest)
+            extra_base = Path(extra_root)
+            extra_rows = [
+                json.loads(line)
+                for line in extra_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            entries.extend((row, extra_base) for row in extra_rows)
+
+        if not entries:
             raise ValueError(f"Empty dataset manifest: {manifest_path}")
+        self.entries = entries
+        self.rows = [row for row, _ in entries]
+        self._cached_bgr: list[np.ndarray] | None = None
+        if cache_images:
+            cached: list[np.ndarray] = []
+            for row, base_root in entries:
+                img_path = base_root / row["crop"]
+                bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+                if bgr is None:
+                    raise FileNotFoundError(f"Unable to read crop: {img_path}")
+                cached.append(bgr)
+            self._cached_bgr = cached
 
     def __len__(self) -> int:
-        return len(self.rows)
+        return len(self.entries)
 
-    def _prepare_image(self, image_path: Path) -> np.ndarray:
-        bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise FileNotFoundError(f"Unable to read crop: {image_path}")
-
+    def _prepare_bgr(self, bgr: np.ndarray) -> np.ndarray:
         if self.augment:
             if self.color_augment and random.random() < 0.80:
                 bgr = augment_color_bgr(bgr)
+            if self.glare_augment and random.random() < 0.22:
+                bgr = augment_glare_bgr(bgr)
             if random.random() < 0.75:
                 alpha = random.uniform(0.80, 1.25)
                 beta = random.uniform(-18.0, 18.0)
@@ -70,50 +100,24 @@ class OCRCTCDataset(Dataset):
                 noise = np.random.normal(0.0, random.uniform(1.0, 4.0), bgr.shape)
                 bgr = np.clip(bgr.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        planes = [gray]
-        if self.channels == 2:
-            planes.append(bgr.max(axis=2))
-
-        h, w = gray.shape[:2]
-        new_w = max(1, min(self.input_width, round(w * self.input_height / h)))
-        prepared: list[np.ndarray] = []
-        for plane in planes:
-            small = cv2.resize(
-                plane,
-                (new_w, self.input_height),
-                interpolation=cv2.INTER_AREA if h > self.input_height else cv2.INTER_LINEAR,
-            )
-            if new_w < self.input_width:
-                small = cv2.copyMakeBorder(
-                    small,
-                    0,
-                    0,
-                    0,
-                    self.input_width - new_w,
-                    cv2.BORDER_REPLICATE,
-                )
-            x = small.astype(np.float32) / 255.0
-            lo, hi = np.percentile(x, 2), np.percentile(x, 98)
-            normalized = np.clip((x - lo) / max(float(hi - lo), 0.1), 0.0, 1.0)
-            if self.augment:
-                dx = random.uniform(-2.0, 2.0)
-                dy = random.uniform(-1.5, 1.5)
-                matrix = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
-                normalized = cv2.warpAffine(
-                    normalized,
-                    matrix,
-                    (self.input_width, self.input_height),
-                    flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0,
-                )
-            prepared.append(normalized)
-        return np.stack(prepared, axis=0).astype(np.float32)
+        return crop_bgr_to_tensor(
+            bgr,
+            height=self.input_height,
+            width=self.input_width,
+            input_mode=self.input_mode,
+            augment_shift=self.augment,
+        )
 
     def __getitem__(self, index: int) -> dict:
-        row = self.rows[index]
-        image = self._prepare_image(self.data_root / row["crop"])
+        row, base_root = self.entries[index]
+        if self._cached_bgr is not None:
+            bgr = self._cached_bgr[index]
+        else:
+            img_path = base_root / row["crop"]
+            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise FileNotFoundError(f"Unable to read crop: {img_path}")
+        image = self._prepare_bgr(bgr)
         target = torch.tensor(encode_text(row["text"]), dtype=torch.long)
         return {
             "image": torch.from_numpy(image),  # [C, H, W]

@@ -89,11 +89,15 @@ class PreprocessResult:
 class HudPreprocessor:
     """Anchor localization followed by geometry-based field cropping."""
 
-    def __init__(self, config: LayoutConfig | str | Path | None = None) -> None:
+    def __init__(
+        self,
+        config: LayoutConfig | str | Path | None = None,
+        fast_early_exit: bool = False,
+    ) -> None:
         self.config = (
             config if isinstance(config, LayoutConfig) else load_layout_config(config)
         )
-        self.detector = HudDetector(self.config)
+        self.detector = HudDetector(self.config, fast_early_exit=fast_early_exit)
 
     def process(self, image: np.ndarray) -> PreprocessResult:
         started = time.perf_counter()

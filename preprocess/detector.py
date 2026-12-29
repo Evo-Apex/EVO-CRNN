@@ -43,10 +43,17 @@ class DetectionFrame:
 class HudDetector:
     """Fast fixed-icon detector using gradient-magnitude template matching."""
 
-    def __init__(self, config: LayoutConfig | str | Path | None = None) -> None:
+    def __init__(
+        self,
+        config: LayoutConfig | str | Path | None = None,
+        fast_early_exit: bool = False,
+        early_exit_threshold: float = 0.85,
+    ) -> None:
         self.config = (
             config if isinstance(config, LayoutConfig) else load_layout_config(config)
         )
+        self.fast_early_exit = bool(fast_early_exit)
+        self.early_exit_threshold = float(early_exit_threshold)
         if self.config.matcher.blur_ksize < 3 or self.config.matcher.blur_ksize % 2 == 0:
             raise ValueError("matcher.blur_ksize must be an odd integer >= 3")
         if self.config.matcher.sobel_ksize not in (1, 3, 5, 7):
@@ -83,7 +90,12 @@ class HudDetector:
             )
         target = (self.config.canvas.width, self.config.canvas.height)
         if (width, height) != target:
-            bgr = cv2.resize(bgr, target, interpolation=cv2.INTER_AREA)
+            interp = (
+                cv2.INTER_AREA
+                if (width >= target[0] and height >= target[1])
+                else cv2.INTER_LINEAR
+            )
+            bgr = cv2.resize(bgr, target, interpolation=interp)
         return "ok", bgr, None
 
     @staticmethod
@@ -136,9 +148,26 @@ class HudDetector:
         canvas_h, canvas_w = feature.shape[:2]
         detections: dict[str, AnchorDetection] = {}
 
+        preferred_variant: str | None = None
         for anchor in self.config.anchors:
-            detection = self._match_anchor(anchor, feature, canvas_w, canvas_h)
+            detection = self._match_anchor(
+                anchor,
+                feature,
+                canvas_w,
+                canvas_h,
+                preferred_variant=preferred_variant,
+            )
             detections[anchor.name] = detection
+            if (
+                self.fast_early_exit
+                and preferred_variant is None
+                and detection.accepted
+                and detection.template
+            ):
+                if "_red." in detection.template:
+                    preferred_variant = "_red."
+                elif "_light." in detection.template:
+                    preferred_variant = "_light."
 
         # A lower-confidence anchor can be accepted when trusted helper anchors
         # are present. This recovers translucent HUD states without weakening
@@ -163,6 +192,7 @@ class HudDetector:
         feature: np.ndarray,
         canvas_w: int,
         canvas_h: int,
+        preferred_variant: str | None = None,
     ) -> AnchorDetection:
         sx1, sy1, sx2, sy2 = anchor.search_box
         sx1 = max(0, min(sx1, canvas_w - 1))
@@ -176,7 +206,11 @@ class HudDetector:
         best_template = ""
         best_size = (0, 0)
 
-        for template_path, template in zip(anchor.templates, self._templates[anchor.name]):
+        pairs = list(zip(anchor.templates, self._templates[anchor.name]))
+        if preferred_variant is not None and len(pairs) > 1:
+            pairs.sort(key=lambda pair: 0 if preferred_variant in pair[0].name else 1)
+
+        for template_path, template in pairs:
             th, tw = template.shape[:2]
             if th > search.shape[0] or tw > search.shape[1]:
                 continue
@@ -189,6 +223,10 @@ class HudDetector:
                 best_xy = (sx1 + int(max_loc[0]), sy1 + int(max_loc[1]))
                 best_template = template_path.name
                 best_size = (tw, th)
+                if self.fast_early_exit and best_score >= max(
+                    self.early_exit_threshold, anchor.min_score
+                ):
+                    break
 
         accepted = best_score >= anchor.min_score
         return AnchorDetection(

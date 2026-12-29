@@ -52,22 +52,63 @@ def simulate_colorblind_bgr(image_bgr: np.ndarray, kind: str) -> np.ndarray:
     return bgr.copy()
 
 
-def augment_color_bgr(image_bgr: np.ndarray) -> np.ndarray:
-    """Apply a color-mode perturbation before the normal grayscale conversion.
+def augment_glare_bgr(image_bgr: np.ndarray) -> np.ndarray:
+    """Simulate bright sky / explosion overexposure glare over translucent HUD panels."""
+    h, w = image_bgr.shape[:2]
+    f = image_bgr.astype(np.float32)
+    # Mix toward bright washed-out white/sky glare with a smooth spatial gradient
+    glare_color = np.array(
+        [random.uniform(210.0, 255.0), random.uniform(215.0, 255.0), random.uniform(210.0, 255.0)],
+        dtype=np.float32,
+    )
+    strength = random.uniform(0.25, 0.72)
+    gx = np.linspace(random.uniform(0.4, 1.0), random.uniform(0.4, 1.0), w, dtype=np.float32)[None, :, None]
+    mix = np.clip(strength * gx, 0.0, 0.80)
+    out = f * (1.0 - mix) + glare_color * mix
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
-    HSV jitter changes the relationship between color and luminance, while the
-    colorblind matrices mimic protanopia / deuteranopia / tritanopia palettes.
+
+def simulate_apex_palette_bgr(image_bgr: np.ndarray) -> np.ndarray:
+    """Simulate Apex in-game colorblind HUD palettes via channel permutation + chroma tint.
+
+    Covers red/purple/blue/yellow foreground text over gray or tinted HUD panels,
+    including equiluminant text/background pairs that vanish under naive grayscale.
+    """
+    perm = random.choice(
+        (
+            (0, 2, 1),  # swap G/R -> green/cyan <-> red/magenta
+            (2, 1, 0),  # swap B/R -> blue <-> red (tritanopia/deuteranopia HUD shifts)
+            (1, 0, 2),  # swap B/G -> yellow/purple shifts
+            (2, 0, 1),  # cyclic channel rotation
+            (1, 2, 0),  # reverse cyclic rotation
+        )
+    )
+    swapped = image_bgr[:, :, perm].astype(np.float32)
+    gains = np.array(
+        [random.uniform(0.75, 1.25), random.uniform(0.75, 1.25), random.uniform(0.75, 1.25)],
+        dtype=np.float32,
+    )
+    return np.clip(swapped * gains, 0.0, 255.0).astype(np.uint8)
+
+
+def augment_color_bgr(image_bgr: np.ndarray) -> np.ndarray:
+    """Apply a color-mode perturbation before channel extraction.
+
+    Combines Machado color-vision-deficiency matrices, Apex HUD palette channel
+    remapping, and wide HSV jitter so models generalize across all colorblind modes.
     """
     mode = random.random()
-    if mode < 0.35:
+    if mode < 0.30:
         kind = random.choice(tuple(COLORBLIND_MATRICES))
         return simulate_colorblind_bgr(image_bgr, kind)
-    if mode < 0.85:
+    if mode < 0.55:
+        return simulate_apex_palette_bgr(image_bgr)
+    if mode < 0.90:
         hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
         hue_shift = random.uniform(-90.0, 90.0) / 2.0  # OpenCV hue is 0..179
         hsv[:, :, 0] = (hsv[:, :, 0] + hue_shift) % 180.0
         hsv[:, :, 1] = np.clip(
-            hsv[:, :, 1] * random.uniform(0.35, 1.30), 0.0, 255.0
+            hsv[:, :, 1] * random.uniform(0.35, 1.35), 0.0, 255.0
         )
         hsv[:, :, 2] = np.clip(
             hsv[:, :, 2] * random.uniform(0.85, 1.15), 0.0, 255.0

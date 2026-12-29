@@ -15,7 +15,7 @@ VALID_RE = {
     "kills": re.compile(r"\d{1,2}"),
     "assists": re.compile(r"\d{1,2}"),
     "participation": re.compile(r"\d{1,2}"),
-    "damage": re.compile(r"\d{1,4}"),
+    "damage": re.compile(r"\d{1,5}"),
     "rp_delta": re.compile(r"[+-]\d{1,4}|0"),
 }
 
