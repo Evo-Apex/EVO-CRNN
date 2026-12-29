@@ -9,8 +9,13 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .augment import augment_color_bgr, augment_glare_bgr
-from .charset import encode_text
+from .augment import (
+    augment_color_bgr,
+    augment_glare_bgr,
+    augment_readable_hard_bgr,
+    make_synthetic_negative_bgr,
+)
+from .charset import CHARSET, encode_text, resolve_charset
 from .preprocess_crop import (
     crop_bgr_to_tensor,
     default_mode_for_channels,
@@ -34,6 +39,8 @@ class OCRCTCDataset(Dataset):
         glare_augment: bool = False,
         cache_images: bool = False,
         extra_manifests: list[tuple[str | Path, str | Path]] | None = None,
+        charset: str = CHARSET,
+        neg_ratio: float = 0.0,
     ) -> None:
         resolved_mode = input_mode or default_mode_for_channels(channels)
         resolved_channels = input_channels_for_mode(resolved_mode)
@@ -45,6 +52,8 @@ class OCRCTCDataset(Dataset):
         self.input_width = int(input_width)
         self.input_mode = resolved_mode
         self.channels = int(channels)
+        self.charset = resolve_charset(charset)
+        self.neg_ratio = float(max(0.0, min(0.4, neg_ratio)))
         self.augment = bool(augment)
         self.color_augment = bool(color_augment)
         self.glare_augment = bool(glare_augment)
@@ -74,7 +83,8 @@ class OCRCTCDataset(Dataset):
         if cache_images:
             cached: list[np.ndarray] = []
             for row, base_root in entries:
-                img_path = base_root / row["crop"]
+                crop_path = Path(row["crop"])
+                img_path = crop_path if crop_path.is_absolute() else (base_root / crop_path)
                 bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
                 if bgr is None:
                     raise FileNotFoundError(f"Unable to read crop: {img_path}")
@@ -113,17 +123,40 @@ class OCRCTCDataset(Dataset):
         if self._cached_bgr is not None:
             bgr = self._cached_bgr[index]
         else:
-            img_path = base_root / row["crop"]
+            crop_path = Path(row["crop"])
+            img_path = crop_path if crop_path.is_absolute() else (base_root / crop_path)
             bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
             if bgr is None:
                 raise FileNotFoundError(f"Unable to read crop: {img_path}")
+
+        valid_label = 1.0
+        ctc_mask = 1.0
+        text = str(row["text"])
+        if self.augment and self.neg_ratio > 0.0 and random.random() < self.neg_ratio:
+            valid_label = 0.0
+            if random.random() < 0.70:
+                # Empty/glare/border-only crop: supervise all-<blank> (target="") + valid=0
+                bgr = make_synthetic_negative_bgr(bgr, "empty")
+                text = ""
+                ctc_mask = 1.0
+            else:
+                # Catastrophic (>62% cut / invisible fade) crop: mask CTC so prototypes stay pure, valid=0
+                bgr = make_synthetic_negative_bgr(bgr, "clipped")
+                text = ""
+                ctc_mask = 0.0
+        elif self.augment and random.random() < 0.18:
+            # Readable faint / left-border-edge hard positives keep valid=1.0 & ctc_mask=1.0
+            bgr = augment_readable_hard_bgr(bgr)
+
         image = self._prepare_bgr(bgr)
-        target = torch.tensor(encode_text(row["text"]), dtype=torch.long)
+        target = torch.tensor(encode_text(text, self.charset) if text else [], dtype=torch.long)
         return {
             "image": torch.from_numpy(image),  # [C, H, W]
             "target": target,
             "target_length": int(target.numel()),
-            "text": row["text"],
+            "valid_label": valid_label,
+            "ctc_mask": ctc_mask,
+            "text": text,
             "id": row["id"],
             "field": row["field"],
             "crop": row["crop"],
@@ -132,14 +165,23 @@ class OCRCTCDataset(Dataset):
 
 def ctc_collate_fn(batch: list[dict]) -> dict:
     images = torch.stack([item["image"] for item in batch], dim=0)
-    targets = torch.cat([item["target"] for item in batch], dim=0)
+    non_empty = [item["target"] for item in batch if item["target"].numel() > 0]
+    targets = torch.cat(non_empty, dim=0) if non_empty else torch.zeros((0,), dtype=torch.long)
     target_lengths = torch.tensor(
         [item["target_length"] for item in batch], dtype=torch.long
+    )
+    valid_labels = torch.tensor(
+        [item.get("valid_label", 1.0) for item in batch], dtype=torch.float32
+    )
+    ctc_masks = torch.tensor(
+        [item.get("ctc_mask", 1.0) for item in batch], dtype=torch.float32
     )
     return {
         "images": images,
         "targets": targets,
         "target_lengths": target_lengths,
+        "valid_labels": valid_labels,
+        "ctc_masks": ctc_masks,
         "texts": [item["text"] for item in batch],
         "ids": [item["id"] for item in batch],
         "fields": [item["field"] for item in batch],

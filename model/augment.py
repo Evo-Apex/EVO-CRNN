@@ -91,18 +91,136 @@ def simulate_apex_palette_bgr(image_bgr: np.ndarray) -> np.ndarray:
     return np.clip(swapped * gains, 0.0, 255.0).astype(np.uint8)
 
 
+def augment_equiluminant_bgr(image_bgr: np.ndarray) -> np.ndarray:
+    """Recolor foreground strokes vs border background to near-equal Rec.601 luminance
+    with strong chromatic separation, forcing true colorblind invariance.
+    """
+    h, w = image_bgr.shape[:2]
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bh = min(2, max(1, h // 6))
+    border_g = np.concatenate([gray[:bh, :].ravel(), gray[h - bh :, :].ravel()])
+    bg_luma = float(np.median(border_g))
+    hi = float(np.percentile(gray, 97))
+    lo = float(np.percentile(gray, 3))
+    if abs(hi - bg_luma) >= abs(bg_luma - lo):
+        denom = max(hi - bg_luma, 18.0)
+        alpha = np.clip((gray - bg_luma) / denom, 0.0, 1.0)
+    else:
+        denom = max(bg_luma - lo, 18.0)
+        alpha = np.clip((bg_luma - gray) / denom, 0.0, 1.0)
+
+    # Sample a saturated foreground BGR color and compute its Rec.601 luminance Y
+    fg_choices = (
+        (35, 35, 220),   # red
+        (205, 45, 175),  # magenta/purple
+        (220, 105, 40),  # azure/blue
+        (195, 165, 25),  # cyan/teal
+        (30, 185, 210),  # gold/amber
+    )
+    base_fg = np.array(random.choice(fg_choices), dtype=np.float32)
+    fg = np.clip(base_fg + np.random.uniform(-22.0, 22.0, size=3), 0.0, 255.0)
+    y_fg = 0.114 * fg[0] + 0.587 * fg[1] + 0.299 * fg[2]
+    # Construct near-equiluminant neutral/slightly-tinted background (|dY| <= 6)
+    y_bg = float(np.clip(y_fg + random.uniform(-6.0, 6.0), 35.0, 215.0))
+    tint = np.random.uniform(-12.0, 12.0, size=3).astype(np.float32)
+    bg = np.clip(np.array([y_bg, y_bg, y_bg], dtype=np.float32) + tint, 0.0, 255.0)
+
+    a3 = alpha[:, :, None]
+    out = bg[None, None, :] * (1.0 - a3) + fg[None, None, :] * a3
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def make_synthetic_negative_bgr(image_bgr: np.ndarray, kind: str) -> np.ndarray:
+    """Synthesize negative/transition crops for Option B valid_crop rejection training.
+
+    - kind='empty': smooth gradient / washed glare / border-only panel (zero digits).
+    - kind='clipped': vertically half-slid (38-62% cut) or ultra-faint alpha fade mid-frame.
+    """
+    h, w = image_bgr.shape[:2]
+    if kind == "empty":
+        sub = random.random()
+        if sub < 0.45:
+            # Smooth noisy dark/colored game panel
+            c1 = np.random.uniform(10.0, 210.0, size=3).astype(np.float32)
+            c2 = np.clip(c1 + np.random.uniform(-35.0, 35.0, size=3), 0.0, 255.0).astype(np.float32)
+            t = np.linspace(0.0, 1.0, max(w, 1), dtype=np.float32)[None, :, None]
+            panel = (1.0 - t) * c1 + t * c2
+            panel = np.broadcast_to(panel, (h, w, 3)).copy()
+            panel += np.random.normal(0.0, random.uniform(1.0, 6.0), size=(h, w, 3))
+            return np.clip(panel, 0.0, 255.0).astype(np.uint8)
+        if sub < 0.80:
+            # Extract only the top/bottom 3px border strip and tile it (zero digits, real HUD texture)
+            strip_h = max(2, min(4, h // 8))
+            strip = image_bgr[:strip_h, :, :] if random.random() < 0.5 else image_bgr[h - strip_h :, :, :]
+            return cv2.resize(strip, (w, h), interpolation=cv2.INTER_LINEAR)
+        # Pure bright flash / explosion glare
+        val = np.random.uniform(215.0, 255.0, size=3).astype(np.float32)
+        out = np.broadcast_to(val, (h, w, 3)).copy()
+        out += np.random.normal(0.0, 4.0, size=(h, w, 3))
+        return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+    # kind == "clipped": catastrophic (>62% vertical cut) OR truly invisible alpha fade
+    if random.random() < 0.70:
+        frac = random.uniform(0.62, 0.78)
+        shift_y = int(round(h * frac)) * random.choice((-1, 1))
+        bg = np.median(image_bgr[:2, :, :].reshape(-1, 3), axis=0).astype(np.uint8)
+        canvas = np.broadcast_to(bg, (h, w, 3)).copy()
+        if shift_y > 0 and shift_y < h:
+            canvas[shift_y:, :, :] = image_bgr[: h - shift_y, :, :]
+        elif shift_y < 0 and -shift_y < h:
+            canvas[: h + shift_y, :, :] = image_bgr[-shift_y:, :, :]
+        return canvas
+    # Ultra-low alpha fade-in (truly human-unreadable)
+    bg = np.median(image_bgr[:2, :, :].reshape(-1, 3), axis=0).astype(np.float32)
+    alpha = random.uniform(0.02, 0.06)
+    out = bg[None, None, :] * (1.0 - alpha) + image_bgr.astype(np.float32) * alpha
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def augment_readable_hard_bgr(image_bgr: np.ndarray) -> np.ndarray:
+    """Readable hard-positive perturbations (kept valid=1.0, ctc_mask=1.0):
+    1) Mild low-contrast / washed-out readable digits (alpha 0.24-0.65) so valid_head
+       learns NOT to reject faint but human-readable crops.
+    2) Thin 1-3px bright/tinted left-edge UI border artifact (x in [0..4]) so CTC maps
+       panel/icon frame edges cleanly to <blank> instead of inserting a leading '0'.
+    """
+    out = image_bgr.copy()
+    h, w = out.shape[:2]
+    mode = random.random()
+    if mode < 0.50:
+        bg = np.median(out[:2, :, :].reshape(-1, 3), axis=0).astype(np.float32)
+        alpha = random.uniform(0.24, 0.65)
+        blended = bg[None, None, :] * (1.0 - alpha) + out.astype(np.float32) * alpha
+        return np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    # Draw subtle 1-2px vertical or partial border bar at far-left edge (x in [0..3])
+    if w >= 12 and h >= 8:
+        x0 = random.randint(0, 2)
+        bw = random.randint(1, 2)
+        y0 = random.randint(0, max(0, h // 5))
+        y1 = random.randint(max(y0 + 3, int(h * 0.7)), h)
+        bar_col = np.random.uniform(135.0, 245.0, size=3).astype(np.float32)
+        a = random.uniform(0.35, 0.85)
+        roi = out[y0:y1, x0 : min(w, x0 + bw), :].astype(np.float32)
+        out[y0:y1, x0 : min(w, x0 + bw), :] = np.clip(
+            roi * (1.0 - a) + bar_col[None, None, :] * a, 0.0, 255.0
+        ).astype(np.uint8)
+    return out
+
+
 def augment_color_bgr(image_bgr: np.ndarray) -> np.ndarray:
     """Apply a color-mode perturbation before channel extraction.
 
     Combines Machado color-vision-deficiency matrices, Apex HUD palette channel
-    remapping, and wide HSV jitter so models generalize across all colorblind modes.
+    remapping, explicit equiluminant foreground/background synthesis, and wide HSV jitter.
     """
     mode = random.random()
-    if mode < 0.30:
+    if mode < 0.25:
         kind = random.choice(tuple(COLORBLIND_MATRICES))
         return simulate_colorblind_bgr(image_bgr, kind)
-    if mode < 0.55:
+    if mode < 0.45:
         return simulate_apex_palette_bgr(image_bgr)
+    if mode < 0.62:
+        return augment_equiluminant_bgr(image_bgr)
     if mode < 0.90:
         hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
         hue_shift = random.uniform(-90.0, 90.0) / 2.0  # OpenCV hue is 0..179

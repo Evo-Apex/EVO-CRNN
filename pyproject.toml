@@ -22,7 +22,7 @@ hud-finalize-labels = "data_pipeline.finalize:main"
 hud-make-splits = "data_pipeline.split:main"
 
 [tool.setuptools.packages.find]
-include = ["preprocess*", "data_pipeline*", "model*"]
+include = ["preprocess*", "data_pipeline*", "model*", "stream*"]
 
 [tool.setuptools.package-data]
 "preprocess" = ["assets/*.json", "assets/templates/*.png"]

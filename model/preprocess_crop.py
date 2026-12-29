@@ -14,21 +14,26 @@ INPUT_MODES: tuple[str, ...] = (
     "1ch_max_rgb",
     "1ch_pca",
     "1ch_pca_fast",
+    "3ch_raw_zpad",
 )
 
 
 def input_channels_for_mode(input_mode: str) -> int:
     if input_mode not in INPUT_MODES:
         raise ValueError(f"Unsupported input_mode={input_mode!r}; expected one of {INPUT_MODES}")
+    if input_mode.startswith("3ch_"):
+        return 3
     return 2 if input_mode.startswith("2ch_") else 1
 
 
 def default_mode_for_channels(channels: int) -> str:
+    if channels == 3:
+        return "3ch_raw_zpad"
     if channels == 2:
         return "2ch_aligned"
     if channels == 1:
         return "1ch_bg_dist_zpad"
-    raise ValueError(f"Unsupported channels={channels}; expected 1 or 2")
+    raise ValueError(f"Unsupported channels={channels}; expected 1, 2, or 3")
 
 
 def _border_pixels_bgr(bgr: np.ndarray) -> np.ndarray:
@@ -130,10 +135,41 @@ def crop_bgr_to_tensor(
 
     Training and ONNX inference share this exact function to prevent preprocessing drift.
     """
-    planes = extract_planes(bgr, input_mode)
+    if (
+        bgr is None
+        or not isinstance(bgr, np.ndarray)
+        or bgr.size == 0
+        or bgr.shape[0] == 0
+        or bgr.shape[1] == 0
+    ):
+        raise ValueError("Empty crop passed to crop_bgr_to_tensor")
     h, w = bgr.shape[:2]
     new_w = max(1, min(width, round(w * height / h)))
     interp = cv2.INTER_AREA if h > height else cv2.INTER_LINEAR
+
+    if input_mode == "3ch_raw_zpad":
+        # Ultra-fast raw BGR path for in-graph BorderChromaStem: zero NumPy stats loop.
+        small = cv2.resize(bgr, (new_w, height), interpolation=interp)
+        if new_w < width:
+            canvas = np.zeros((height, width, 3), dtype=np.uint8)
+            canvas[:, :new_w, :] = small
+        else:
+            canvas = small
+        if augment_shift:
+            dx = random.uniform(-2.0, 2.0)
+            dy = random.uniform(-1.5, 1.5)
+            matrix = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+            canvas = cv2.warpAffine(
+                canvas,
+                matrix,
+                (width, height),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0),
+            )
+        return (canvas.transpose(2, 0, 1).astype(np.float32) * (1.0 / 255.0))
+
+    planes = extract_planes(bgr, input_mode)
 
     shared_matrix = None
     if augment_shift and input_mode != "2ch_orig":

@@ -1,0 +1,263 @@
+"""Standalone multi-aspect ROI cropper for Apex Summary and XP numeric screens.
+
+Reproduces Evo's aspect-ratio and letterbox coordinate mapping using only
+NumPy and OpenCV so EVO-CRNN training and deployment remain self-contained.
+Only pure numeric/symbol regions are cropped (never player names or IDs).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+BASE_RESOLUTION: tuple[int, int] = (1920, 1080)
+SAME_ASPECT = 0.01
+
+ASPECT_RATIOS: dict[str, float] = {
+    "16:9": 16 / 9,
+    "16:10": 16 / 10,
+    "4:3": 4 / 3,
+    "4:3-stretch": 4 / 3,
+    "4:3-bars": 4 / 3,
+    "5:4": 5 / 4,
+    "21:9": 64 / 27,
+    "16:11": 16 / 11,
+    "29:20": 29 / 20,
+    "9:8": 9 / 8,
+    "13:8": 13 / 8,
+    "5:3": 5 / 3,
+}
+
+ANCHOR_VALUES: dict[str, float] = {
+    "top": 0.0,
+    "center": 0.5,
+    "bottom": 1.0,
+    "left": 0.0,
+    "right": 1.0,
+}
+
+# Letterbox detection defaults matching Evo config/aspect.json
+LETTERBOX_PICTURES: tuple[float, ...] = (16 / 10, 16 / 9)
+LETTERBOX_DARK = 12
+LETTERBOX_DARK_SHARE = 0.96
+LETTERBOX_CONTENT_SHARE = 0.10
+
+# Exact Evo top_right HUD strip in 1920x1080 reference (config/hud.json: top_right.box)
+HUD_TOP_ROI: tuple[int, int, int, int] = (1466, 46, 439, 90)
+HUD_TOP_ANCHOR: tuple[str, str] = ("top", "right")
+
+# Tightened 1920x1080 base numeric ROIs for Summary page (17 fields total:
+# placement, squad_kills, self 5 fields, left teammate 5 fields, right teammate 5 fields).
+SUMMARY_SELF_ROIS: dict[str, tuple[tuple[int, int, int, int], str]] = {
+    "summary_placement":     ((1428, 152, 160, 66), "top"),
+    "summary_squad_kills":   ((1716, 152, 136, 66), "top"),
+    "summary_kda":           ((748, 407, 136, 37), "center"),
+    "summary_damage":        ((748, 479, 138, 37), "center"),
+    "summary_survival_time": ((748, 549, 136, 37), "center"),
+    "summary_revives":       ((748, 619, 100, 35), "center"),
+    "summary_respawns":      ((748, 689, 100, 35), "center"),
+}
+
+TEAMMATE_OFFSETS: dict[str, int] = {"left": -530, "right": 530}
+TEAMMATE_BASE_FIELDS: tuple[str, ...] = (
+    "summary_kda",
+    "summary_damage",
+    "summary_survival_time",
+    "summary_revives",
+    "summary_respawns",
+)
+
+# Split-column 1920x1080 base numeric ROIs for Ranked XP page (12 single-number fields).
+# Excludes next_rank (multi-language tier names & Roman numerals).
+XP_NUMERIC_ROIS: dict[str, tuple[tuple[int, int, int, int], str]] = {
+    "xp_rp_shown":        ((830, 214, 170, 50), "top"),
+    "xp_progress":        ((838, 322, 125, 26), "top"),
+    "xp_combat_total":    ((486, 570, 116, 40), "bottom"),
+    "xp_bonus_total":     ((1126, 570, 116, 40), "bottom"),
+    "xp_placement_total": ((1766, 570, 116, 40), "bottom"),
+    "xp_kills_count":     ((420, 624, 72, 38), "bottom"),
+    "xp_kills_pts":       ((492, 624, 110, 38), "bottom"),
+    "xp_assists_count":   ((420, 667, 72, 36), "bottom"),
+    "xp_assists_pts":     ((492, 667, 110, 36), "bottom"),
+    "xp_placement_rank":  ((1665, 624, 96, 38), "bottom"),
+    "xp_placement_pts":   ((1761, 624, 120, 38), "bottom"),
+    "xp_entry_fee":       ((1766, 667, 116, 36), "bottom"),
+}
+
+
+def parse_aspect(aspect: str | float | None) -> float | None:
+    if aspect is None:
+        return None
+    if isinstance(aspect, (int, float)):
+        return float(aspect) if aspect > 0 else None
+    key = str(aspect).strip()
+    if not key or key in ("unknown", "other", "auto"):
+        return None
+    if key in ASPECT_RATIOS:
+        return ASPECT_RATIOS[key]
+    if ":" in key:
+        parts = key.split(":", 1)
+        try:
+            a, b = float(parts[0]), float(parts[1])
+            if a > 0 and b > 0:
+                return a / b
+        except ValueError:
+            return None
+    return None
+
+
+def detect_letterbox_bars(
+    frame_bgr: np.ndarray, game_aspect: float | None = None
+) -> tuple[float, float, float, float] | None:
+    """Detect top/bottom black letterbox bars (e.g. 4:3 with 16:10 content inside)."""
+    h, w = frame_bgr.shape[:2]
+    if h < 64 or w < 64:
+        return None
+    game_w = float(w) if game_aspect is None else float(h) * float(game_aspect)
+    for picture in LETTERBOX_PICTURES:
+        if game_w / h > picture - SAME_ASPECT:
+            continue
+        size = (h - game_w / picture) / 2.0
+        n = int(size) - 2
+        if n < 4:
+            continue
+        top_band = frame_bgr[:n]
+        bot_band = frame_bgr[h - n :]
+        inside = frame_bgr[int(size) + 2 : h - int(size) - 2]
+        if inside.size == 0:
+            continue
+        dark_top = float((top_band[::2, ::2, :3].max(axis=2) <= LETTERBOX_DARK).mean())
+        dark_bot = float((bot_band[::2, ::2, :3].max(axis=2) <= LETTERBOX_DARK).mean())
+        if min(dark_top, dark_bot) < LETTERBOX_DARK_SHARE:
+            continue
+        content = float((inside[::4, ::4, :3].max(axis=2) > LETTERBOX_DARK).mean())
+        if content < LETTERBOX_CONTENT_SHARE:
+            return None
+        return (0.0, size / h, 0.0, size / h)
+    return None
+
+
+@dataclass(frozen=True)
+class ScreenMapping:
+    x0: float
+    y0: float
+    dx: float
+    dy: float
+    sx: float
+    sy: float
+
+    @classmethod
+    def create(
+        cls,
+        shape: tuple[int, ...],
+        anchor: str | float | tuple[str | float, str | float] = "center",
+        game_aspect: float | None = None,
+        bars: tuple[float, float, float, float] | None = None,
+        base: tuple[int, int] = BASE_RESOLUTION,
+    ) -> ScreenMapping:
+        h, w = shape[:2]
+        left, top, right, bottom = bars or (0.0, 0.0, 0.0, 0.0)
+        eff_aspect = (game_aspect or (w / h)) * (1.0 - left - right) / max(1e-6, 1.0 - top - bottom)
+        bw, bh = base
+        if isinstance(anchor, (list, tuple)):
+            v_raw, h_raw = anchor
+            vert = ANCHOR_VALUES[v_raw] if isinstance(v_raw, str) else float(v_raw)
+            horiz = ANCHOR_VALUES[h_raw] if isinstance(h_raw, str) else float(h_raw)
+        else:
+            vert = ANCHOR_VALUES[anchor] if isinstance(anchor, str) else float(anchor)
+            horiz = 0.5
+        dx = dy = 0.0
+        canvas_w, canvas_h = float(bw), float(bh)
+        if eff_aspect < bw / bh - SAME_ASPECT:
+            canvas_h = bw / eff_aspect
+            dy = vert * (canvas_h - bh)
+        elif eff_aspect > bw / bh + SAME_ASPECT:
+            canvas_w = bh * eff_aspect
+            dx = horiz * (canvas_w - bw)
+        x0, y0 = left * w, top * h
+        sx = w * (1.0 - left - right) / canvas_w
+        sy = h * (1.0 - top - bottom) / canvas_h
+        return cls(x0=x0, y0=y0, dx=dx, dy=dy, sx=sx, sy=sy)
+
+    def box(self, roi: tuple[int, int, int, int], shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+        x, y, rw, rh = roi
+        h, w = shape[:2]
+        x0 = max(0, min(w, round(self.x0 + (x + self.dx) * self.sx)))
+        y0 = max(0, min(h, round(self.y0 + (y + self.dy) * self.sy)))
+        x1 = max(x0, min(w, round(self.x0 + (x + self.dx + rw) * self.sx)))
+        y1 = max(y0, min(h, round(self.y0 + (y + self.dy + rh) * self.sy)))
+        return x0, y0, x1, y1
+
+    def cut(self, img: np.ndarray, roi: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = self.box(roi, img.shape)
+        return img[y0:y1, x0:x1]
+
+
+def crop_hud_top(
+    img_bgr: np.ndarray,
+    aspect: str | float | None = None,
+    bars: tuple[float, float, float, float] | str | None = "auto",
+) -> np.ndarray:
+    """Crop Evo's exact top-right HUD strip (1466, 46, 439, 90) with 21:9 right anchor."""
+    asp = parse_aspect(aspect)
+    resolved_bars = (
+        detect_letterbox_bars(img_bgr, game_aspect=asp) if bars == "auto" else bars
+    )
+    mapper = ScreenMapping.create(img_bgr.shape, HUD_TOP_ANCHOR, asp, resolved_bars)
+    return mapper.cut(img_bgr, HUD_TOP_ROI)
+
+
+def crop_summary_numeric(
+    img_bgr: np.ndarray,
+    aspect: str | float | None = None,
+    bars: tuple[float, float, float, float] | str | None = "auto",
+    include_teammates: bool = True,
+) -> dict[str, np.ndarray]:
+    """Crop up to 17 pure numeric fields from a post-match Summary screenshot."""
+    asp = parse_aspect(aspect)
+    resolved_bars = (
+        detect_letterbox_bars(img_bgr, game_aspect=asp) if bars == "auto" else bars
+    )
+    m_top = ScreenMapping.create(img_bgr.shape, "top", asp, resolved_bars)
+    m_center = ScreenMapping.create(img_bgr.shape, "center", asp, resolved_bars)
+
+    crops: dict[str, np.ndarray] = {}
+    for name, (roi, anchor) in SUMMARY_SELF_ROIS.items():
+        mapper = m_top if anchor == "top" else m_center
+        piece = mapper.cut(img_bgr, roi)
+        if piece.size > 0:
+            crops[name] = piece
+
+    if include_teammates:
+        for slot, dx in TEAMMATE_OFFSETS.items():
+            for base_name in TEAMMATE_BASE_FIELDS:
+                (x, y, rw, rh), _ = SUMMARY_SELF_ROIS[base_name]
+                shifted = (x + dx, y, rw, rh)
+                piece = m_center.cut(img_bgr, shifted)
+                if piece.size > 0:
+                    short = base_name.removeprefix("summary_")
+                    crops[f"summary_{slot}_{short}"] = piece
+    return crops
+
+
+def crop_xp_numeric(
+    img_bgr: np.ndarray,
+    aspect: str | float | None = None,
+    bars: tuple[float, float, float, float] | str | None = "auto",
+) -> dict[str, np.ndarray]:
+    """Crop 12 split single-number fields from a Ranked XP screenshot."""
+    asp = parse_aspect(aspect)
+    resolved_bars = (
+        detect_letterbox_bars(img_bgr, game_aspect=asp) if bars == "auto" else bars
+    )
+    m_top = ScreenMapping.create(img_bgr.shape, "top", asp, resolved_bars)
+    m_bottom = ScreenMapping.create(img_bgr.shape, "bottom", asp, resolved_bars)
+
+    crops: dict[str, np.ndarray] = {}
+    for name, (roi, anchor) in XP_NUMERIC_ROIS.items():
+        mapper = m_top if anchor == "top" else m_bottom
+        piece = mapper.cut(img_bgr, roi)
+        if piece.size > 0:
+            crops[name] = piece
+    return crops

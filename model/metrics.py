@@ -4,13 +4,14 @@ from collections import defaultdict
 
 import torch
 
-from .charset import BLANK_INDEX, INDEX_TO_CHAR
+from .charset import BLANK_INDEX, CHARSET, charset_maps
 
 
-def greedy_decode_logits(logits: torch.Tensor) -> list[str]:
+def greedy_decode_logits(logits: torch.Tensor, charset: str = CHARSET) -> list[str]:
     """Decode raw logits [T, B, C] using CTC greedy decoding."""
     if logits.ndim != 3:
         raise ValueError(f"Expected logits [T, B, C], got {tuple(logits.shape)}")
+    _, i2c = charset_maps(charset)
     predictions = logits.argmax(dim=-1).detach().cpu().tolist()  # [T][B]
     time_steps = len(predictions)
     batch_size = logits.shape[1]
@@ -21,7 +22,7 @@ def greedy_decode_logits(logits: torch.Tensor) -> list[str]:
         for t in range(time_steps):
             index = int(predictions[t][b])
             if index != previous and index != BLANK_INDEX:
-                chars.append(INDEX_TO_CHAR[index])
+                chars.append(i2c[index])
             previous = index
         outputs.append("".join(chars))
     return outputs

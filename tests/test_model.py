@@ -147,5 +147,162 @@ class SplitAndDetectorRegressionTests(unittest.TestCase):
         self.assertGreater(det.score, 0.99)
 
 
+class V2UnifiedTests(unittest.TestCase):
+    def test_v2_charset_and_confidence_decode(self) -> None:
+        from model.charset import CHARSET_V2, decode_text, encode_text, num_classes_for_charset, resolve_charset
+        from model.infer_onnx import decode_logits_with_confidence
+
+        cs = resolve_charset("v2")
+        self.assertEqual(cs, CHARSET_V2)
+        self.assertEqual(num_classes_for_charset(cs), 16)
+        sample = "12/8/15:09+-?"
+        self.assertEqual(decode_text(encode_text(sample, cs), cs), sample)
+
+        # Build synthetic logits [T=6, B=1, C=16] spelling "3/5" with high confidence
+        logits = np.full((6, 1, 16), -8.0, dtype=np.float32)
+        seq = [cs.index("3") + 1, 0, cs.index("/") + 1, cs.index("/") + 1, 0, cs.index("5") + 1]
+        for t, cls_idx in enumerate(seq):
+            logits[t, 0, cls_idx] = 6.0
+        decoded = decode_logits_with_confidence(logits, charset=cs)
+        self.assertEqual(len(decoded), 1)
+        text, conf = decoded[0]
+        self.assertEqual(text, "3/5")
+        self.assertGreater(conf, 0.99)
+
+    def test_screen_cropper_all_aspects_non_empty(self) -> None:
+        from preprocess.screen_cropper import crop_summary_numeric, crop_xp_numeric
+
+        for shape, asp in (
+            ((1080, 1920, 3), "16:9"),
+            ((1440, 2560, 3), "16:10"),
+            ((1440, 2560, 3), "4:3-stretch"),
+            ((1440, 3440, 3), "21:9"),
+        ):
+            img = np.zeros(shape, dtype=np.uint8)
+            s_crops = crop_summary_numeric(img, aspect=asp, bars=None)
+            x_crops = crop_xp_numeric(img, aspect=asp, bars=None)
+            self.assertEqual(len(s_crops), 17)
+            self.assertEqual(len(x_crops), 12)
+            for crop in (*s_crops.values(), *x_crops.values()):
+                self.assertGreater(crop.shape[0], 10)
+                self.assertGreater(crop.shape[1], 10)
+
+    @unittest.skipIf(torch is None, "PyTorch is not installed in this interpreter")
+    def test_conv_ctc_dynamic_width_onnx_parity(self) -> None:
+        import tempfile
+        from pathlib import Path
+        import onnxruntime as ort
+        from model.conv_ctc import ConvCTC
+
+        model = ConvCTC(num_classes=16, in_channels=1).eval()
+        with tempfile.TemporaryDirectory() as td:
+            onnx_path = Path(td) / "v2_dyn.onnx"
+            torch.onnx.export(
+                model,
+                torch.zeros(1, 1, 32, 128),
+                str(onnx_path),
+                input_names=["input"],
+                output_names=["logits"],
+                dynamic_axes={"input": {0: "batch", 3: "width"}, "logits": {0: "time", 1: "batch"}},
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+            sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            for w, expected_t in ((96, 24), (128, 32)):
+                x = np.random.default_rng(w).standard_normal((2, 1, 32, w)).astype(np.float32)
+                with torch.no_grad():
+                    pt_out = model(torch.from_numpy(x)).numpy()
+                ort_out = sess.run(None, {"input": x})[0]
+                self.assertEqual(ort_out.shape, (expected_t, 2, 16))
+                self.assertLess(float(np.max(np.abs(pt_out - ort_out))), 1e-4)
+
+    @unittest.skipIf(torch is None, "PyTorch is not installed in this interpreter")
+    def test_conv_ctc_v2_rep_fusion_and_cv2_dnn_parity(self) -> None:
+        import tempfile
+        from pathlib import Path
+        import cv2
+        import onnxruntime as ort
+        from model.conv_ctc_v2 import ConvCTCv2, ConvCTCv2OnnxWrapper
+
+        cv2.setNumThreads(1)
+        for use_stem, in_ch in ((False, 1), (True, 3)):
+            model = ConvCTCv2(
+                num_classes=16, in_channels=in_ch, use_border_stem=use_stem, stem_channels=4
+            ).eval()
+            x_t = torch.rand(2, in_ch, 32, 128)
+            with torch.no_grad():
+                pre_l, pre_v = model.forward_4d(x_t)
+            model.switch_to_deploy()
+            with torch.no_grad():
+                post_l, post_v = model.forward_4d(x_t)
+            self.assertLess(float((pre_l - post_l).abs().max()), 1e-4)
+            self.assertLess(float((pre_v - post_v).abs().max()), 1e-4)
+
+            wrapper = ConvCTCv2OnnxWrapper(model).eval()
+            with tempfile.TemporaryDirectory() as td:
+                onnx_path = Path(td) / f"v2_4d_stem{int(use_stem)}.onnx"
+                torch.onnx.export(
+                    wrapper,
+                    torch.zeros(1, in_ch, 32, 96),
+                    str(onnx_path),
+                    input_names=["input"],
+                    output_names=["logits", "valid_logit"],
+                    dynamic_axes={
+                        "input": {0: "batch", 3: "width"},
+                        "logits": {0: "batch", 3: "time"},
+                        "valid_logit": {0: "batch"},
+                    },
+                    opset_version=17,
+                    do_constant_folding=True,
+                    dynamo=False,
+                )
+                sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+                for w, expected_t in ((96, 24), (128, 32)):
+                    net = cv2.dnn.readNetFromONNX(str(onnx_path))
+                    x = np.random.default_rng(w + in_ch).uniform(0.0, 1.0, (2, in_ch, 32, w)).astype(np.float32)
+                    ort_l, ort_v = sess.run(None, {"input": x})
+                    net.setInput(x)
+                    cv_l, cv_v = net.forward(["logits", "valid_logit"])
+                    self.assertEqual(cv_l.shape, (2, 16, 1, expected_t))
+                    self.assertEqual(cv_v.shape, (2, 1, 1, 1))
+                    self.assertLess(float(np.max(np.abs(ort_l - cv_l))), 1e-4)
+                    self.assertLess(float(np.max(np.abs(ort_v - cv_v))), 1e-4)
+                # Verify GlobalMaxPool width invariance: narrow content zero-padded to W=96 vs W=128
+                if not use_stem:
+                    narrow = np.zeros((1, in_ch, 32, 128), dtype=np.float32)
+                    narrow[:, :, 4:28, 4:32] = np.random.default_rng(7).uniform(0.2, 1.0, (1, in_ch, 24, 28)).astype(np.float32)
+                    _, v96 = sess.run(None, {"input": narrow[:, :, :, :96]})
+                    _, v128 = sess.run(None, {"input": narrow})
+                    self.assertLess(float(np.max(np.abs(v96 - v128))), 1e-4)
+
+    def test_decode_batch_v2_field_masking_and_rejection(self) -> None:
+        from model.charset import CHARSET_V2
+        from model.decode_v2 import decode_batch_v2
+
+        # Build 4D [B=2, C=16, 1, T=6] logits:
+        # Sample 0: integer field 'summary_damage' where '-' slightly edges 'blank' at t=0,
+        # followed by '674'. Field masking removes '-' -> clean '674'!
+        # Sample 1: valid_logit = -5.0 (clipped transition crop) -> cleanly rejected=True!
+        cs = CHARSET_V2
+        logits = np.full((2, 16, 1, 6), -6.0, dtype=np.float32)
+        logits[0, 0, 0, :] = 3.0
+        logits[0, cs.index("-") + 1, 0, 0] = 3.3  # slight illegal '-' glitch
+        logits[0, cs.index("6") + 1, 0, 1] = 6.0
+        logits[0, cs.index("7") + 1, 0, 3] = 6.0
+        logits[0, cs.index("4") + 1, 0, 5] = 6.0
+        logits[1, cs.index("1") + 1, 0, 2] = 6.0
+        valid_l = np.array([[[[4.0]]], [[[-5.0]]]], dtype=np.float32)
+        decs = decode_batch_v2(
+            logits,
+            fields=["summary_damage", "summary_damage"],
+            valid_logits=valid_l,
+            charset=cs,
+        )
+        self.assertEqual(decs[0].text, "674")
+        self.assertFalse(decs[0].rejected)
+        self.assertTrue(decs[1].rejected)
+
+
 if __name__ == "__main__":
     unittest.main()
