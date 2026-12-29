@@ -1,0 +1,6 @@
+# Offline dataset labeling dependencies only (not required by runtime inference).
+# Install in a separate environment, e.g. .venv-paddle:
+#   python3 -m venv .venv-paddle
+#   .venv-paddle/bin/pip install -r requirements-paddle.txt
+paddlepaddle==3.3.1
+paddleocr==3.8.0

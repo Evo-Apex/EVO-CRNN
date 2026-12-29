@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tiny-ocr"
+version = "0.1.0"
+description = "Lightweight anchor-based HUD preprocessing for a tiny numeric CRNN"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "opencv-python>=4.6",
+]
+
+[project.scripts]
+hud-preprocess = "preprocess.cli:main"
+hud-pick-templates = "preprocess.template_picker:main"
+hud-label-paddle = "data_pipeline.paddle_ocr:main"
+hud-tight-recheck = "data_pipeline.tight_recheck:main"
+hud-build-review = "data_pipeline.review:main"
+hud-finalize-labels = "data_pipeline.finalize:main"
+hud-make-splits = "data_pipeline.split:main"
+
+[tool.setuptools.packages.find]
+include = ["preprocess*", "data_pipeline*", "model*"]
+
+[tool.setuptools.package-data]
+"preprocess" = ["assets/*.json", "assets/templates/*.png"]

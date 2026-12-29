@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "variants": {
+    "red": {
+      "label": "红色面板",
+      "image": "files/bf/bf7ce434098ececf5eb7d6421c900a7079cdb73edcb6a5676c6d07e9909164b4.png",
+      "anchors": {
+        "player": {
+          "bbox": [
+            365,
+            13,
+            389,
+            42
+          ],
+          "size": [
+            24,
+            29
+          ],
+          "template": "templates/player_red.png",
+          "raw_template": "raw_templates/player_red.png"
+        },
+        "skull": {
+          "bbox": [
+            17,
+            67,
+            42,
+            99
+          ],
+          "size": [
+            25,
+            32
+          ],
+          "template": "templates/skull_red.png",
+          "raw_template": "raw_templates/skull_red.png"
+        },
+        "handshake": {
+          "bbox": [
+            92,
+            69,
+            131,
+            98
+          ],
+          "size": [
+            39,
+            29
+          ],
+          "template": "templates/handshake_red.png",
+          "raw_template": "raw_templates/handshake_red.png"
+        },
+        "participation": {
+          "bbox": [
+            172,
+            65,
+            209,
+            100
+          ],
+          "size": [
+            37,
+            35
+          ],
+          "template": "templates/participation_red.png",
+          "raw_template": "raw_templates/participation_red.png"
+        },
+        "damage": {
+          "bbox": [
+            297,
+            68,
+            336,
+            96
+          ],
+          "size": [
+            39,
+            28
+          ],
+          "template": "templates/damage_red.png",
+          "raw_template": "raw_templates/damage_red.png"
+        },
+        "rp": {
+          "bbox": [
+            529,
+            83,
+            561,
+            104
+          ],
+          "size": [
+            32,
+            21
+          ],
+          "template": "templates/rp_red.png",
+          "raw_template": "raw_templates/rp_red.png"
+        }
+      }
+    },
+    "light": {
+      "label": "浅色面板",
+      "image": "files/09/09f24fd490c393a75cd48fea2fa6bb2ed3a68f4feee43cff3a83294e013e38df.png",
+      "anchors": {
+        "player": {
+          "bbox": [
+            365,
+            14,
+            388,
+            42
+          ],
+          "size": [
+            23,
+            28
+          ],
+          "template": "templates/player_light.png",
+          "raw_template": "raw_templates/player_light.png"
+        },
+        "skull": {
+          "bbox": [
+            18,
+            67,
+            46,
+            99
+          ],
+          "size": [
+            28,
+            32
+          ],
+          "template": "templates/skull_light.png",
+          "raw_template": "raw_templates/skull_light.png"
+        },
+        "handshake": {
+          "bbox": [
+            97,
+            68,
+            136,
+            99
+          ],
+          "size": [
+            39,
+            31
+          ],
+          "template": "templates/handshake_light.png",
+          "raw_template": "raw_templates/handshake_light.png"
+        },
+        "participation": {
+          "bbox": [
+            176,
+            66,
+            213,
+            101
+          ],
+          "size": [
+            37,
+            35
+          ],
+          "template": "templates/participation_light.png",
+          "raw_template": "raw_templates/participation_light.png"
+        },
+        "damage": {
+          "bbox": [
+            298,
+            69,
+            337,
+            96
+          ],
+          "size": [
+            39,
+            27
+          ],
+          "template": "templates/damage_light.png",
+          "raw_template": "raw_templates/damage_light.png"
+        },
+        "rp": {
+          "bbox": [
+            528,
+            84,
+            560,
+            104
+          ],
+          "size": [
+            32,
+            20
+          ],
+          "template": "templates/rp_light.png",
+          "raw_template": "raw_templates/rp_light.png"
+        }
+      }
+    }
+  },
+  "updated_at": "2026-12-29T02:46:41.379678+00:00"
+}
