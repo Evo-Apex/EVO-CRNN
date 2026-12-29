@@ -357,7 +357,7 @@ def main() -> int:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--warmup-epochs", type=int, default=5)
-    parser.add_argument("--min-epochs", type=int, default=0, help="Disable early stopping before this epoch (0=auto 65% of epochs)")
+    parser.add_argument("--min-epochs", type=int, default=0, help="Disable early stopping before this epoch (0=auto 65%% of epochs)")
     parser.add_argument("--patience", type=int, default=25)
     parser.add_argument("--focal-gamma", type=float, default=0.0, help="Optional Focal-CTC exponent for Round-2 hard-example refinement (e.g. 0.5)")
     parser.add_argument("--loss-clamp", type=float, default=0.0, help="Optional per-sample CTC loss clamp to guard against noisy labels (e.g. 4.5)")

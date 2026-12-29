@@ -134,31 +134,35 @@ a8832261380bf36f69460a907eafe4c4d252ae946c1fe00e0484a8fc5a704fd9  conv_ctc_1ch_b
 ### 2. 训练、难例回炉、导出与评测
 
 ```bash
-# 1. 构建三界面联合数据与零泄漏切分
-.venv/bin/python -m data_pipeline.v2_build_dataset --pool-root "$EVO_POOL" --out-dir out/v2_unified
+# 1. 构建总结页与经验值页双核验数据集，并与 HUD 数据合并做零泄漏切分
+.venv/bin/python -m data_pipeline.v2_build_dataset --pool-root "$EVO_POOL" --out-dir out/v2_raw
+.venv/bin/python -m data_pipeline.v2_merge_split \
+  --hud-data-dir out/hud_ocr_crops --hud-splits-dir out/hud_ocr_crops/splits \
+  --v2-dir out/v2_raw --out-dir out/v2_unified
 
 # 2. 训练 v2.0 ConvCTCv2（bg_dist_zpad 极速默认 / pca_fast 色盲增强）
 .venv/bin/python -m model.train \
-  --arch conv_ctc_v2 --charset v2 --input-mode 1ch_bg_dist_zpad \
-  --input-width 128 --multi-width 96,128 \
+  --arch conv_ctc_v2 --charset v2 --input-mode 1ch_bg_dist_zpad --input-width 128 \
   --data-dir out/v2_unified --splits-dir out/v2_unified/splits \
   --output-dir runs/v2_bgz_stage1 \
   --epochs 60 --batch-size 128 --lr 0.002 --warmup-epochs 5 --patience 15 \
-  --color-augment --glare-augment --ema-decay 0.995 --cache-images --device cuda
+  --balance-domains --neg-ratio 0.08 --color-augment --glare-augment \
+  --ema-decay 0.995 --cache-images --device cuda
 
-# 3. 训练集难例挖掘与针对性回炉微调（严禁触碰 val/test）
-.venv/bin/python -m data_pipeline.v2_mine_hard \
-  --checkpoint runs/v2_bgz_stage1/best.pt --splits-dir out/v2_unified/splits \
-  --data-dir out/v2_unified --out-dir out/v2_hard_mine
-
-# 4. 导出纯 4D 动态宽度 ONNX（自动校验 cv2.dnn 与 ORT 一致性并生成 .meta.json）
+# 3. 导出纯 4D 动态宽度 ONNX（自动校验 cv2.dnn 与 ORT 一致性并生成 .meta.json）
 .venv/bin/python -m model.export_onnx \
-  --checkpoint runs/v2_bgz_stage2/best.pt --output runs/v2_bgz_stage2/model.onnx
+  --checkpoint runs/v2_bgz_stage1/best.pt --output runs/v2_bgz_stage1/model.onnx --dynamic-width
+
+# 4. 训练集难例挖掘（严禁触碰 val/test），随后配合 --init-from 与 --hard-manifest 回炉微调
+.venv/bin/python -m data_pipeline.v2_mine_hard \
+  --onnx runs/v2_bgz_stage1/model.onnx \
+  --train-manifest out/v2_unified/splits/train.jsonl \
+  --output out/v2_hard_mine.jsonl --colorblind-mine
 
 # 5. 一键全维评测（三界面 / 色盲 / 双位数 / 空白拒识 / 单核 cv2 & ORT 延迟）
 .venv/bin/python -m data_pipeline.v2_eval_suite \
   --checkpoint runs/v2_bgz_stage2/best.pt --onnx runs/v2_bgz_stage2/model.onnx \
-  --data-dir out/v2_unified --splits-dir out/v2_unified/splits \
+  --splits-dir out/v2_unified/splits \
   --output docs/reports/model_v2_unified_15ch_metrics.json
 ```
 
