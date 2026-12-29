@@ -1,0 +1,2 @@
+# CPU deployment dependencies. Core image preprocessing uses numpy + opencv from pyproject.toml.
+onnxruntime>=1.22

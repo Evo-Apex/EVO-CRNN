@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "description": "Human-reviewed corrections applied after PaddleOCR candidate generation.",
+  "corrections": [
+    {
+      "id": "0mxb79kkc6f05df1c",
+      "field": "damage",
+      "text": "578",
+      "note": "Human review: correct visible damage value is 578."
+    },
+    {
+      "id": "0mxb9dbpc75543e19",
+      "field": "damage",
+      "text": "1111",
+      "note": "Human review: correct visible damage value is 1111."
+    },
+    {
+      "id": "0mxautn9y93f4fb42",
+      "field": "damage",
+      "text": "120",
+      "note": "Human review: correct visible damage value is 120."
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "evaluation_split": {
+    "images": 49,
+    "test_crops": 264,
+    "avg_fields_per_image": 5.39
+  },
+  "notes": [
+    "Evo production uses RapidOCR with PP-OCRv6_det_small + PP-OCRv6_rec_small, 1 CPU thread, no angle classifier.",
+    "Evo production accuracy was measured on the same 264 test crops after field-charset cleanup."
+  ],
+  "models": {
+    "ours_crnn_2ch_v1": {
+      "params": 246174,
+      "model_mib": 0.9422,
+      "test_exact": 263,
+      "test_count": 264,
+      "exact_rate": 0.9962,
+      "cer": 0.0038,
+      "single_core_ms_per_7_field_hud": 6.677,
+      "single_core_ms_per_test_hud_mean": 5.673
+    },
+    "evo_production_rapidocr_det_rec": {
+      "model_mib": 29.72,
+      "test_exact": 226,
+      "test_wrong": 0,
+      "test_missed": 38,
+      "test_count": 264,
+      "exact_rate": 0.8561,
+      "cer": 0.0806,
+      "single_core_ms_per_crop": 18.492,
+      "single_core_ms_per_test_hud_mean": 99.628
+    },
+    "evo_rapidocr_rec_only": {
+      "model_mib": 20.25,
+      "test_exact": 259,
+      "test_wrong": 3,
+      "test_missed": 2,
+      "test_count": 264,
+      "exact_rate": 0.9811,
+      "cer": 0.0134,
+      "single_core_ms_per_crop": 18.188,
+      "single_core_ms_per_test_hud_mean": 97.992
+    }
+  }
+}

@@ -1,0 +1,5 @@
+# Asset IDs excluded from HUD crop / OCR training datasets.
+# One ID per line.
+0mxava9d3f18b3158
+0mxbjnkau0add807a
+0mxbn1iw2a5a26425

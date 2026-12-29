@@ -1,0 +1,36 @@
+{
+  "model": "CRNN-2ch-v1",
+  "charset": "0123456789+-?",
+  "ctc_blank_index": 0,
+  "num_classes": 14,
+  "input": {"channels": 2, "height": 32, "width": 96},
+  "cnn_channels": [24, 56, 96, 80, 80],
+  "bilstm_or_bigru": "1-layer BiGRU hidden=64",
+  "parameters": 246174,
+  "deployment_sizes": {
+    "onnx_bytes": 987959,
+    "onnx_mib": 0.9422,
+    "state_dict_bytes": 1000393,
+    "state_dict_mib": 0.954,
+    "training_checkpoint_mib": 2.8477
+  },
+  "dataset": {
+    "total_labels": 2642,
+    "train": {"images": 388, "labels": 2110},
+    "val": {"images": 49, "labels": 268},
+    "test": {"images": 49, "labels": 264},
+    "split_group": "source match_key",
+    "cross_split_image_overlap": 0
+  },
+  "validation": {"exact": 267, "count": 268, "exact_rate": 0.9963, "cer": 0.0},
+  "test": {"exact": 263, "count": 264, "exact_rate": 0.9962, "cer": 0.0038},
+  "single_core_cpu": {
+    "cpu": "Intel Core i7-14650HX",
+    "onnxruntime_batch1_ms": 0.448,
+    "onnxruntime_batch7_ms": 2.869,
+    "full_7_field_hud_ms": 6.677,
+    "test_hud_mean_ms": 5.673,
+    "test_hud_p95_ms": 7.305,
+    "test_hud_p99_ms": 7.777
+  }
+}

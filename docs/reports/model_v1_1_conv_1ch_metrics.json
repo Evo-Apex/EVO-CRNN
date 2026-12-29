@@ -1,0 +1,143 @@
+{
+  "release": "v1.1-conv-1ch",
+  "charset": "0123456789+-?",
+  "ctc_blank_index": 0,
+  "num_classes": 14,
+  "input": {
+    "channels": 1,
+    "height": 32,
+    "width": 96
+  },
+  "architecture": {
+    "name": "ConvCTC",
+    "description": "Zero-GRU 3x standard Conv3x3 (24,48,80) + 1x depthwise-separable Conv3x3 (96) + learned (2x1) depthwise vertical collapse + 2x residual dilated separable Conv1D (k=5, d=1,2) + Conv1d CTC head",
+    "channels": [
+      24,
+      48,
+      80,
+      96
+    ],
+    "parameters": 76102,
+    "onnx_bytes": 306282,
+    "onnx_mib": 0.2921
+  },
+  "dataset": {
+    "source_hud_images": 2180,
+    "aspects_covered": [
+      "16:10",
+      "4:3-stretch",
+      "16:9",
+      "4:3-bars",
+      "21:9",
+      "16:11",
+      "9:8",
+      "5:4",
+      "29:20"
+    ],
+    "total_verified_labels": 10735,
+    "train": {
+      "images": 1696,
+      "labels": 8569
+    },
+    "val": {
+      "images": 212,
+      "labels": 1079
+    },
+    "test": {
+      "images": 212,
+      "labels": 1087
+    },
+    "synthetic_s1_train_crops": 3500,
+    "synthetic_stress_2digit_crops": 360,
+    "split_group": "sha256 file dedup + source match_key",
+    "cross_split_overlap": 0
+  },
+  "models": {
+    "conv_ctc_1ch_bg_dist_zpad_s1": {
+      "experiment_id": "P5_5_conv_bgz_s1",
+      "role": "speed_and_balance_default",
+      "input_mode": "1ch_bg_dist_zpad",
+      "params": 76102,
+      "onnx_bytes": 306282,
+      "onnx_mib": 0.2921,
+      "onnx_sha256": "a8832261380bf36f69460a907eafe4c4d252ae946c1fe00e0484a8fc5a704fd9",
+      "onnx_pytorch_parity": true,
+      "val_exact": 1079,
+      "val_count": 1079,
+      "val_exact_rate": 1.0,
+      "test_exact": 1084,
+      "test_count": 1087,
+      "test_exact_rate": 0.9972,
+      "test_cer": 0.0014,
+      "colorblind_all_exact_rate": 0.9731,
+      "colorblind_equilum_exact_rate": 0.9258,
+      "stress_2digit_exact": 360,
+      "stress_2digit_count": 360,
+      "stress_2digit_exact_rate": 1.0,
+      "single_core_cpu": {
+        "cpu": "Intel Core i7-13650HX",
+        "onnxruntime_batch1_ms": 0.318,
+        "test_hud_mean_ms": 4.127,
+        "test_hud_fastmatch_mean_ms": 3.717,
+        "stages_ms": {
+          "preprocess": 1.804,
+          "tensorize": 0.588,
+          "onnx": 1.708,
+          "decode": 0.027
+        }
+      },
+      "test_by_aspect": {
+        "16:9": "279/279 (100.00%)",
+        "16:10": "428/430 (99.53%)",
+        "4:3-stretch": "331/332 (99.70%)",
+        "4:3-bars": "28/28 (100.00%)",
+        "16:11": "9/9 (100.00%)",
+        "21:9": "6/6 (100.00%)",
+        "5:4": "3/3 (100.00%)"
+      }
+    },
+    "conv_ctc_1ch_pca_fast_s1": {
+      "experiment_id": "P5_7_conv_pcaf_s1",
+      "role": "colorblind_and_ood_specialist",
+      "input_mode": "1ch_pca_fast",
+      "params": 76102,
+      "onnx_bytes": 306282,
+      "onnx_mib": 0.2921,
+      "onnx_sha256": "8f3d70621b997afaf05698a038f67b8e0e20cd03630a6af75321a102b9225072",
+      "onnx_pytorch_parity": true,
+      "val_exact": 1079,
+      "val_count": 1079,
+      "val_exact_rate": 1.0,
+      "test_exact": 1084,
+      "test_count": 1087,
+      "test_exact_rate": 0.9972,
+      "test_cer": 0.0014,
+      "colorblind_all_exact_rate": 0.9768,
+      "colorblind_equilum_exact_rate": 0.9368,
+      "stress_2digit_exact": 360,
+      "stress_2digit_count": 360,
+      "stress_2digit_exact_rate": 1.0,
+      "single_core_cpu": {
+        "cpu": "Intel Core i7-13650HX",
+        "onnxruntime_batch1_ms": 0.31,
+        "test_hud_mean_ms": 4.782,
+        "test_hud_fastmatch_mean_ms": 4.413,
+        "stages_ms": {
+          "preprocess": 1.809,
+          "tensorize": 1.233,
+          "onnx": 1.712,
+          "decode": 0.028
+        }
+      },
+      "test_by_aspect": {
+        "16:9": "279/279 (100.00%)",
+        "16:10": "428/430 (99.53%)",
+        "4:3-stretch": "331/332 (99.70%)",
+        "4:3-bars": "28/28 (100.00%)",
+        "16:11": "9/9 (100.00%)",
+        "21:9": "6/6 (100.00%)",
+        "5:4": "3/3 (100.00%)"
+      }
+    }
+  }
+}
