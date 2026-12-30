@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "description": "Apex HUD top strip, normalized to a 585x120 canvas.",
+  "canvas": {
+    "width": 585,
+    "height": 120,
+    "min_aspect_ratio": 4.0,
+    "max_aspect_ratio": 6.8
+  },
+  "matcher": {
+    "blur_ksize": 7,
+    "sobel_ksize": 3
+  },
+  "anchors": [
+    {
+      "name": "player",
+      "templates": [
+        "templates/player_red.png",
+        "templates/player_light.png"
+      ],
+      "search_box": [
+        250,
+        0,
+        460,
+        52
+      ],
+      "min_score": 0.85
+    },
+    {
+      "name": "skull",
+      "templates": [
+        "templates/skull_red.png",
+        "templates/skull_light.png"
+      ],
+      "search_box": [
+        0,
+        50,
+        90,
+        110
+      ],
+      "min_score": 0.5
+    },
+    {
+      "name": "handshake",
+      "templates": [
+        "templates/handshake_red.png",
+        "templates/handshake_light.png"
+      ],
+      "search_box": [
+        35,
+        50,
+        180,
+        110
+      ],
+      "min_score": 0.5
+    },
+    {
+      "name": "participation",
+      "templates": [
+        "templates/participation_red.png",
+        "templates/participation_light.png"
+      ],
+      "search_box": [
+        85,
+        50,
+        280,
+        110
+      ],
+      "min_score": 0.7,
+      "assisted_min_score": 0.55,
+      "assisted_by": [
+        "skull",
+        "handshake"
+      ]
+    },
+    {
+      "name": "damage",
+      "templates": [
+        "templates/damage_red.png",
+        "templates/damage_light.png"
+      ],
+      "search_box": [
+        220,
+        50,
+        410,
+        110
+      ],
+      "min_score": 0.58
+    },
+    {
+      "name": "rp",
+      "templates": [
+        "templates/rp_red.png",
+        "templates/rp_light.png"
+      ],
+      "search_box": [
+        450,
+        65,
+        585,
+        120
+      ],
+      "min_score": 0.45
+    }
+  ],
+  "fields": [
+    {
+      "name": "remaining_squads",
+      "anchor": "player",
+      "bbox": [
+        -220,
+        -3,
+        -174,
+        28
+      ]
+    },
+    {
+      "name": "players",
+      "anchor": "player",
+      "bbox": [
+        27,
+        -2,
+        65,
+        29
+      ]
+    },
+    {
+      "name": "kills",
+      "anchor": "skull",
+      "bbox": [
+        28,
+        -4,
+        68,
+        30
+      ]
+    },
+    {
+      "name": "assists",
+      "anchor": "handshake",
+      "bbox": [
+        40,
+        -5,
+        73,
+        30
+      ]
+    },
+    {
+      "name": "participation",
+      "anchor": "participation",
+      "bbox": [
+        38,
+        -4,
+        80,
+        34
+      ]
+    },
+    {
+      "name": "damage",
+      "anchor": "damage",
+      "bbox": [
+        39,
+        -6,
+        132,
+        31
+      ]
+    },
+    {
+      "name": "rp_delta",
+      "anchor": "rp",
+      "bbox": [
+        -52,
+        0,
+        -3,
+        29
+      ]
+    }
+  ],
+  "notes": {
+    "rank_division": "Excluded from OCR crops for now: Roman numerals are outside the digit/symbol charset."
+  }
+}

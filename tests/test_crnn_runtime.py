@@ -1,0 +1,149 @@
+"""EVO-CRNN 热插拔运行时、38 格 DFA 与流式棘轮单元测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "code"))
+
+import crnn_runtime as cr
+
+
+def _make_logits_for_text(text: str, charset: str = cr.CHARSET_V2, high: float = 8.0) -> np.ndarray:
+    c2i, _ = cr.charset_maps(charset)
+    num_c = len(charset) + 1
+    t_len = max(2 * len(text) + 1, 6)
+    logits = np.full((1, num_c, 1, t_len), -4.0, dtype=np.float32)
+    logits[0, cr.BLANK_INDEX, 0, :] = 3.0
+    for idx, ch in enumerate(text):
+        pos = idx * 2 + 1
+        logits[0, :, 0, pos] = -4.0
+        logits[0, c2i[ch], 0, pos] = high
+    return logits
+
+
+class TestCrnnRuntime(unittest.TestCase):
+    def test_v31_dfa_leading_zero_clock_and_heading(self):
+        # 缩圈时钟允许两位前导零 MM:SS 原有 duration 仍拒绝前导零
+        clk_logits = _make_logits_for_text("01:15")
+        v_ok = np.array([[[[5.0]]]], dtype=np.float32)
+        dec_ring = cr.decode_batch_v2(clk_logits, fields=["ring_clock"], valid_logits=v_ok)[0]
+        self.assertFalse(dec_ring.rejected)
+        self.assertEqual(dec_ring.text, "01:15")
+        self.assertEqual(cr.parse_clock_seconds(dec_ring.text), 75)
+
+        dec_dur = cr.decode_batch_v2(clk_logits, fields=["survival_time"], valid_logits=v_ok)[0]
+        self.assertTrue(dec_dur.rejected)
+
+        # 指南针 0-359 允许前导零 超出 359 必须拒识
+        h_ok = cr.decode_batch_v2(_make_logits_for_text("045"), fields=["compass_heading"], valid_logits=v_ok)[0]
+        self.assertFalse(h_ok.rejected)
+        self.assertEqual(h_ok.text, "045")
+
+        h_bad = cr.decode_batch_v2(_make_logits_for_text("360"), fields=["compass_heading"], valid_logits=v_ok)[0]
+        self.assertTrue(h_bad.rejected)
+
+        # 低 valid_logit 必须拒识
+        v_low = np.array([[[[-4.0]]]], dtype=np.float32)
+        dec_low = cr.decode_batch_v2(_make_logits_for_text("2165"), fields=["damage"], valid_logits=v_low)[0]
+        self.assertTrue(dec_low.rejected)
+
+    def test_hot_swap_resolution_and_colorblind_priority(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            bg = d / "conv_ctc_v2_15ch_bg_dist_zpad.onnx"
+            pca = d / "conv_ctc_v2_15ch_pca_fast.onnx"
+            bg.write_bytes(b"fake-bg")
+            pca.write_bytes(b"fake-pca")
+
+            # 默认优先 bg_dist_zpad
+            self.assertEqual(cr.resolve_model_path(d, variant="auto", colorblind_mode="0"), bg)
+            # 探测到开启色盲模式自动优先 pca_fast
+            self.assertEqual(cr.resolve_model_path(d, variant="auto", colorblind_mode="2"), pca)
+            # 显式指定覆盖自动选择
+            self.assertEqual(cr.resolve_model_path(d, variant="bg_dist_zpad", colorblind_mode="2"), bg)
+            self.assertEqual(cr.resolve_model_path(d, variant="pca_fast", colorblind_mode="0"), pca)
+
+            # 缺失首选时回退另一枚可用权重
+            bg.unlink()
+            self.assertEqual(cr.resolve_model_path(d, variant="auto", colorblind_mode="0"), pca)
+
+            # 无权重目录时优雅返回 None
+            empty = d / "empty"
+            empty.mkdir()
+            old_env = os.environ.pop(cr.ENV_MODEL_DIR, None)
+            try:
+                self.assertIsNone(cr.resolve_model_path(empty))
+                self.assertIsNone(cr.load_hot_inferencer(empty))
+            finally:
+                if old_env is not None:
+                    os.environ[cr.ENV_MODEL_DIR] = old_env
+
+    def test_read_game_priors_profile_cfg(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "profile.cfg"
+            cfg.write_text(
+                'colorblind_mode "2"\nhud_setting_minimapRotate "0"\n',
+                encoding="utf-8",
+            )
+            priors = cr.read_game_priors(cfg)
+            self.assertEqual(priors.get("colorblind_mode"), "2")
+            self.assertIs(priors.get("minimap_rotate"), False)
+
+    def test_damage_ratchet_and_fight_segmenter(self):
+        tracker = cr.DamageStreamTracker()
+        seg = cr.FightSegmenter(gap_timeout=6.0)
+        seq = [
+            (10.0, 120, 0),
+            (10.3, 120, 0),   # 确认 120
+            (10.6, 12, 0),    # 向下遮挡毛刺 必须忽略
+            (10.9, 890, 0),   # 单帧暴涨毛刺 暂不确认
+            (11.2, 120, 0),   # 回落原值 彻底中和向上尖刺
+            (11.5, 280, 1),
+            (11.8, 280, 1),   # 确认 280 与 1 杀
+            (20.0, 410, 1),
+            (20.3, 410, 1),   # 间隔超 6s 开第 2 波交火
+        ]
+        for t, dmg, k in seq:
+            d = tracker.update(t, damage=dmg, kills=k)
+            seg.ingest(t, segment_id=0, delta_damage=d["delta_damage"], delta_kills=d["delta_kills"])
+        fights = seg.flush()
+        self.assertEqual(tracker.damage_committed, 410)
+        self.assertEqual(tracker.kills_committed, 1)
+        self.assertEqual(len(fights), 2)
+        self.assertEqual(fights[0].total_damage, 280)
+        self.assertEqual(fights[0].kills_gained, 1)
+        self.assertEqual(fights[1].total_damage, 130)
+
+    def test_zero_damage_late_assist_never_spawns_empty_fight(self):
+        seg = cr.FightSegmenter(gap_timeout=12.0)
+        seg.ingest(10.0, segment_id=0, delta_damage=120, delta_kills=0, delta_assists=0)
+        # 25 秒后延迟补刀助攻 +1 但伤害为 0 严禁新开空波次
+        seg.ingest(35.0, segment_id=0, delta_damage=0, delta_kills=0, delta_assists=1)
+        fights = seg.flush()
+        self.assertEqual(len(fights), 1)
+        self.assertEqual(fights[0].total_damage, 120)
+
+    def test_real_onnx_cv2_dnn_if_env_model_dir_set(self):
+        env_dir = os.environ.get(cr.ENV_MODEL_DIR, "").strip()
+        if not env_dir or not Path(env_dir).is_dir():
+            self.skipTest("未设置 EVO_CRNN_MODEL_DIR，跳过真权重实测")
+        engine = cr.load_hot_inferencer(env_dir, variant="bg_dist_zpad", backend="cv2", threads=1)
+        self.assertIsNotNone(engine)
+        assert engine is not None
+        self.assertEqual(engine.backend, "cv2")
+        # 纯黑空白图在物理底噪地板下必须被稳定拒识 严守原则 4
+        blank = np.zeros((28, 72, 3), dtype=np.uint8)
+        dec = engine.infer_crops([blank], fields=["damage"], width=96)[0]
+        self.assertTrue(dec.rejected)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -146,6 +146,35 @@
   <p class="note rec-no-events">这一局没有记下事件（倒地、成盒、冠军这些发生时才有）。</p>
   {% endif %}
 
+  {% if not item.clip %}
+  <section class="rec-combat" id="rec-combat"
+           data-v="{{ item.id }}"
+           data-token="{{ token }}"
+           data-lead="{{ lead }}"
+           data-duration="{{ item.duration }}"
+           data-replay-url="{{ url_for('recordings.replay_data', v=item.id, t=token) }}"
+           data-analyze-url="{{ url_for('recordings.replay_analyze') }}">
+    <div class="rec-combat-head">
+      <div class="rec-combat-title">
+        <h3>赛后战斗显微镜 <span class="rec-combat-badge">实验</span></h3>
+        <p class="note" id="rec-combat-meta">基于 EVO-CRNN 离线分析真实累计伤害节奏、交火波次与武器归因</p>
+      </div>
+      <div class="rec-combat-actions">
+        <button type="button" class="btn rec-watch-soft-btn" id="rec-combat-run" hidden>生成战斗复盘</button>
+      </div>
+    </div>
+    <div class="rec-combat-body" id="rec-combat-body" hidden>
+      <div class="rec-combat-stats" id="rec-combat-stats"></div>
+      <div class="rec-combat-chart-wrap" id="rec-combat-chart-wrap">
+        <canvas class="rec-combat-canvas" id="rec-combat-canvas" height="112" aria-label="伤害与峰值 DPS 时间曲线"></canvas>
+      </div>
+      <div class="rec-combat-tags" id="rec-combat-tags"></div>
+      <ol class="rec-combat-fights" id="rec-combat-fights" aria-label="交火波次列表"></ol>
+    </div>
+    <p class="note rec-combat-empty" id="rec-combat-empty" hidden></p>
+  </section>
+  {% endif %}
+
 {% include "_recordings_watch_clips.html" %}
 
   <div class="actions rec-actions">
@@ -555,4 +584,7 @@
     });
   })();
 </script>
+{% if not item.clip %}
+<script src="{{ url_for('static', filename='recording_combat_timeline.js', v=asset_tag) }}" defer></script>
+{% endif %}
 {% endblock %}

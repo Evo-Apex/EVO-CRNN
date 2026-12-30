@@ -83,6 +83,7 @@ from werkzeug.http import http_date, parse_date, parse_etags
 
 import account_store
 import app_settings
+import crnn_runtime
 import data_move
 import game_accounts
 import highlights
@@ -97,6 +98,7 @@ import recorder
 import recording_accounts
 import recording_move
 import recording_waveform
+import replay_analysis
 import storage
 from panel_common import LEGEND_ICONS, account_view, db_path, match_visible, screen_size, selected_account_id
 from paths import DATA_DIR, EXE_DIR, local_absolute
@@ -1627,11 +1629,80 @@ def waveform_cancel():
     return "", 204
 
 
+def _weapon_holds_for_video(video):
+    try:
+        items = attach_matches([load(video, thumb_mtime=_jpg_mtime(video))])
+        match = items[0].get("match") if items else None
+        match_id = match.get("id") if isinstance(match, dict) else None
+        if not match_id:
+            return []
+        with storage.connect(db_path()) as conn:
+            rows = conn.execute(
+                "SELECT weapon, start_s, end_s FROM weapon_holds WHERE match_id = ? ORDER BY start_s",
+                (match_id,),
+            ).fetchall()
+            return [{"weapon": r[0], "start_s": r[1], "end_s": r[2]} for r in rows]
+    except Exception:
+        return []
+
+
+@bp.route("/recordings/replay")
+def replay_data():
+    """读取指定录像对应的已封存赛后复盘 .replay.json 严禁读取未封存临时文件。"""
+    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
+        abort(403)
+    path = resolve(request.args.get("v"))
+    if path is None or not _video_visible_fast(path):
+        abort(404)
+    sidecar = replay_analysis.replay_path_for_video(path)
+    data = replay_analysis.load_replay_file(sidecar)
+    if data is None:
+        resp = jsonify({
+            "ok": False,
+            "ready": False,
+            "has_model": crnn_runtime.resolve_model_path() is not None,
+        })
+    else:
+        resp = jsonify({"ok": True, "ready": True, "replay": data})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@bp.post("/recordings/replay/analyze")
+def replay_analyze():
+    """对历史整局录像按需运行赛后离线战斗分析 生成并原子写入 .replay.json。"""
+    if not secrets.compare_digest(request.form.get("token", "").encode(), current_app.config["TOKEN"].encode()):
+        abort(403)
+    path = resolve(request.form.get("v"))
+    if path is None or not _video_visible_fast(path):
+        abort(404)
+    try:
+        holds = _weapon_holds_for_video(path)
+        data = replay_analysis.analyze_video_to_replay(path, weapon_holds=holds)
+        resp = jsonify({"ok": True, "ready": True, "replay": data})
+    except Exception as err:
+        log.warning("赛后复盘：离线分析失败 %s (%s)", path.name, err)
+        resp = jsonify({"ok": False, "error": str(err)})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@bp.route("/recordings/replay/latest")
+def replay_latest():
+    """仅返回明确已封存的上一局赛后复盘 绝不暴露进行中的对局。"""
+    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
+        abort(403)
+    data = replay_analysis.load_latest_replay()
+    resp = jsonify({"ok": data is not None, "replay": data})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 def _delete_video(video):
     _clear_thumb_failed(video)
     recording_waveform.delete_cache(video, DATA_DIR)
     video.unlink()
-    for extra in (video.with_suffix(".json"), video.with_suffix(".jpg")):
+    for extra in (video.with_suffix(".json"), video.with_suffix(".jpg"), replay_analysis.replay_path_for_video(video)):
         try:
             extra.unlink(missing_ok=True)
         except OSError:

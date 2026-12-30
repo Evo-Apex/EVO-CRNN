@@ -1,0 +1,1078 @@
+"""热插拔 ConvCTCv2 本地推理运行时与纯 NumPy 流式交火引擎（零 PyTorch 依赖）。
+
+负责在实验分支内按优先级发现并加载 EVO-CRNN v2.x 权重（.onnx + .onnx.meta.json），
+支持纯 OpenCV cv2.dnn 与可选 onnxruntime 双后端，自动依据 meta.json 选择色盲抗噪前端
+（1ch_bg_dist_zpad / 1ch_pca_fast），并内置：
+- 38 格统一字段语法 DFA（含前导零 ring_clock 与 0-359 compass_heading）
+- InkMaskDiff 抗半透明背景像素变化门控
+- DamageStreamTracker 双水位单调棘轮与小队/玩家递减滤波
+- FightSegmenter 3s/5s 滑动峰值 DPS 与交火波次分段
+- 只读 Apex profile.cfg 先验（colorblind_mode / hud_setting_minimapRotate，不写盘不碰进程）
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+from collections import deque
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None  # 有意为允许纯 cv2.dnn 零额外依赖部署
+
+import game_aspect
+from apex_config_files import ConfigError, ConfigFile
+from paths import CONFIG_DIR, DATA_DIR, EXE_DIR
+
+CHARSET_V1 = "0123456789+-?"
+CHARSET_V2 = "0123456789+-?:/"
+BLANK_INDEX = 0
+BG_DIST_MIN_SPAN = 40.0
+PCA_RMS_SCALE = 1.0 / float(np.sqrt(3.0))
+
+ENV_MODEL_DIR = "EVO_CRNN_MODEL_DIR"
+ENV_VARIANT = "EVO_CRNN_VARIANT"
+
+VARIANT_BG_DIST = "bg_dist_zpad"
+VARIANT_PCA_FAST = "pca_fast"
+VARIANT_AUTO = "auto"
+
+DEFAULT_BG_DIST_NAMES = (
+    "conv_ctc_v2_15ch_bg_dist_zpad.onnx",
+    "conv_ctc_v2_bg_dist_zpad.onnx",
+)
+DEFAULT_PCA_FAST_NAMES = (
+    "conv_ctc_v2_15ch_pca_fast.onnx",
+    "conv_ctc_v2_pca_fast.onnx",
+)
+
+FIELD_ALLOWED_CHARS: dict[str, str] = {
+    "integer": "0123456789",
+    "players": "0123456789?",
+    "rp_delta": "0123456789+-",
+    "kda": "0123456789/",
+    "duration": "0123456789:",
+    "ring_clock": "0123456789:",
+    "compass_heading": "0123456789",
+    "any": CHARSET_V2,
+}
+
+FIELD_GRAMMAR_RE: dict[str, re.Pattern[str]] = {
+    "integer": re.compile(r"^(?:0|[1-9]\d{0,4})$"),
+    "players": re.compile(r"^(?:0|[1-9]\d?|\?)$"),
+    "rp_delta": re.compile(r"^(?:0|[+-]?[1-9]\d{0,3})$"),
+    "kda": re.compile(r"^(?:0|[1-9]\d?)/(?:0|[1-9]\d?)/(?:0|[1-9]\d?)$"),
+    "duration": re.compile(r"^(?:0|[1-9]\d?):[0-5]\d$"),
+    "ring_clock": re.compile(r"^(?:[0-5]\d|\d):[0-5]\d$"),
+    "compass_heading": re.compile(r"^\d{1,3}$"),
+}
+
+_CFG_LINE = re.compile(
+    r'^[ \t]*([A-Za-z_][\w.]*)[ \t]+("(?:\\[^\r\n]|[^"\\\r\n])*")[ \t]*(?://[^\r\n]*)?\r?$',
+    re.M,
+)
+
+
+def field_kind_for_name(field: str | None) -> str:
+    if not field:
+        return "any"
+    f = str(field)
+    if f in ("players", "players_left"):
+        return "players"
+    if f in (
+        "rp_delta",
+        "xp_rp_shown",
+        "xp_combat_total",
+        "xp_bonus_total",
+        "xp_placement_total",
+        "xp_entry_fee",
+    ):
+        return "rp_delta"
+    if f.endswith("_kda") or f == "kda":
+        return "kda"
+    if f.endswith("_survival_time") or f == "survival_time":
+        return "duration"
+    if f in ("ring_clock", "clock"):
+        return "ring_clock"
+    if f in ("compass_heading", "heading", "heading_deg"):
+        return "compass_heading"
+    return "integer"
+
+
+def resolve_charset(spec: str | None) -> str:
+    if not spec or spec == "v2":
+        return CHARSET_V2
+    if spec == "v1":
+        return CHARSET_V1
+    return str(spec)
+
+
+def charset_maps(charset: str) -> tuple[dict[str, int], dict[int, str]]:
+    c2i = {ch: idx + 1 for idx, ch in enumerate(charset)}
+    i2c = {idx: ch for ch, idx in c2i.items()}
+    return c2i, i2c
+
+
+def parse_clock_seconds(text: str | None) -> int | None:
+    if not text or ":" not in text:
+        return None
+    parts = text.split(":")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    mm, ss = int(parts[0]), int(parts[1])
+    if ss >= 60 or mm > 59:
+        return None
+    return mm * 60 + ss
+
+
+def read_game_priors(profile_path: Path | None = None) -> dict[str, Any]:
+    """安全只读 Apex profile.cfg 提取小地图旋转与色盲模式先验 不写盘不碰进程。"""
+    target = profile_path
+    if target is None:
+        try:
+            target = game_aspect.VIDEO_CONFIG.parent.parent / "profile" / "profile.cfg"
+        except Exception:
+            return {}
+    if not target or not target.is_file():
+        return {}
+    try:
+        cfg = ConfigFile.read(target, limit=1024 * 1024)
+    except (OSError, ConfigError, UnicodeError):
+        return {}
+    values: dict[str, str] = {}
+    for match in _CFG_LINE.finditer(cfg.text):
+        key = match.group(1).casefold()
+        if key not in values:
+            values[key] = match.group(2)[1:-1]
+    out: dict[str, Any] = {}
+    cb = values.get("colorblind_mode")
+    if cb is not None and cb.isdigit():
+        out["colorblind_mode"] = cb
+    rot = values.get("hud_setting_minimaprotate")
+    if rot in ("0", "1"):
+        out["minimap_rotate"] = rot == "1"
+    return out
+
+
+def candidate_model_dirs(extra_dir: str | Path | None = None) -> list[Path]:
+    dirs: list[Path] = []
+    if extra_dir:
+        dirs.append(Path(extra_dir).expanduser())
+    env_dir = os.environ.get(ENV_MODEL_DIR, "").strip()
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
+    dirs.append(DATA_DIR / "models" / "evo_crnn")
+    dirs.append(EXE_DIR / "models" / "evo_crnn")
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for d in dirs:
+        key = os.path.normcase(str(d))
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
+def _meta_path_for(model_path: Path) -> Path:
+    return model_path.with_suffix(model_path.suffix + ".meta.json")
+
+
+def _pick_variant_in_dir(
+    folder: Path,
+    variant: str,
+    colorblind_mode: str | None,
+) -> Path | None:
+    if not folder.is_dir():
+        return None
+    if variant not in (VARIANT_AUTO, VARIANT_BG_DIST, VARIANT_PCA_FAST):
+        explicit = folder / variant
+        if explicit.is_file():
+            return explicit
+        return None
+
+    prefer_pca = variant == VARIANT_PCA_FAST or (
+        variant == VARIANT_AUTO and colorblind_mode not in (None, "", "0")
+    )
+    order = (
+        (*DEFAULT_PCA_FAST_NAMES, *DEFAULT_BG_DIST_NAMES)
+        if prefer_pca
+        else (*DEFAULT_BG_DIST_NAMES, *DEFAULT_PCA_FAST_NAMES)
+    )
+    for name in order:
+        cand = folder / name
+        if cand.is_file():
+            return cand
+
+    onnx_files = sorted(folder.glob("*.onnx"))
+    if not onnx_files:
+        return None
+    if variant in (VARIANT_BG_DIST, VARIANT_PCA_FAST):
+        tag = "pca" if variant == VARIANT_PCA_FAST else "bg_dist"
+        for cand in onnx_files:
+            if tag in cand.name.lower():
+                return cand
+    with_meta = [p for p in onnx_files if _meta_path_for(p).is_file()]
+    return with_meta[0] if with_meta else onnx_files[0]
+
+
+def resolve_model_path(
+    model_dir: str | Path | None = None,
+    *,
+    variant: str | None = None,
+    colorblind_mode: str | None = None,
+) -> Path | None:
+    """按热插拔目录优先级与变体偏好定位模型权重 找不到时返回 None。"""
+    if model_dir is not None:
+        direct = Path(model_dir).expanduser()
+        if direct.is_file() and direct.suffix.lower() == ".onnx":
+            return direct
+    chosen_variant = (
+        str(variant).strip()
+        if variant is not None and str(variant).strip()
+        else os.environ.get(ENV_VARIANT, VARIANT_AUTO).strip() or VARIANT_AUTO
+    )
+    for folder in candidate_model_dirs(model_dir):
+        found = _pick_variant_in_dir(folder, chosen_variant, colorblind_mode)
+        if found is not None:
+            return found
+    return None
+
+
+def _border_pixels_bgr(bgr: np.ndarray) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    bh = min(2, max(1, h // 6))
+    parts = [bgr[:bh, :, :].reshape(-1, 3), bgr[h - bh :, :, :].reshape(-1, 3)]
+    if w >= 4:
+        parts.append(bgr[:, :1, :].reshape(-1, 3))
+    return np.concatenate(parts, axis=0)
+
+
+def _bg_color_dist_plane(bgr: np.ndarray) -> np.ndarray:
+    border = _border_pixels_bgr(bgr)
+    bg = np.median(border, axis=0).astype(np.float32)
+    diff = bgr.astype(np.float32) - bg
+    dist = np.sqrt(np.mean(diff * diff, axis=2))
+    return np.clip(dist, 0.0, 255.0).astype(np.float32)
+
+
+def _pca_1d_plane(bgr: np.ndarray, fast: bool = True) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    sample = (bgr[::2, ::2, :] if fast else bgr).reshape(-1, 3).astype(np.float32)
+    mean = sample.mean(axis=0, keepdims=True)
+    centered = sample - mean
+    cov = (centered.T @ centered) / max(float(sample.shape[0]), 1.0)
+    _, eigvecs = np.linalg.eigh(cov)
+    axis = eigvecs[:, -1]
+    proj = ((bgr.reshape(-1, 3).astype(np.float32) - mean) @ axis).reshape(h, w)
+
+    bh = min(2, max(1, h // 6))
+    border_proj = np.concatenate([proj[:bh, :].ravel(), proj[h - bh :, :].ravel()])
+    bg_val = float(np.median(border_proj))
+    y1, y2 = h // 5, max(h // 5 + 1, h - h // 5)
+    center = proj[y1:y2, :]
+    hi_dev = float(np.percentile(center, 95)) - bg_val
+    lo_dev = bg_val - float(np.percentile(center, 5))
+    if lo_dev > hi_dev:
+        proj = -proj
+    p_min = float(proj.min())
+    p_max = float(proj.max())
+    if p_max - p_min < 1e-6:
+        return np.zeros((h, w), dtype=np.float32)
+    if fast:
+        return np.clip((proj - p_min) * PCA_RMS_SCALE, 0.0, 255.0).astype(np.float32)
+    return ((proj - p_min) / (p_max - p_min) * 255.0).astype(np.float32)
+
+
+def _fast_u8_quantile_norm(plane: np.ndarray, min_span: float = BG_DIST_MIN_SPAN) -> np.ndarray:
+    u8 = np.clip(plane, 0.0, 255.0).astype(np.uint8)
+    hist = np.bincount(u8.ravel(), minlength=256)
+    cdf = hist.cumsum()
+    n = int(cdf[-1])
+    lo = int(np.searchsorted(cdf, max(1, int(n * 0.02))))
+    hi = int(np.searchsorted(cdf, max(1, int(n * 0.98))))
+    denom = max(float(hi - lo), float(min_span))
+    return np.clip((u8.astype(np.float32) - float(lo)) * (1.0 / denom), 0.0, 1.0).astype(np.float32)
+
+
+def crop_bgr_to_tensor(
+    bgr: np.ndarray,
+    *,
+    height: int = 32,
+    width: int = 96,
+    input_mode: str = "1ch_bg_dist_zpad",
+    min_span: float = BG_DIST_MIN_SPAN,
+) -> np.ndarray:
+    """将单格 BGR 裁片转换为与 EVO-CRNN v2.1 字节级一致的 [C, H, W] float32 张量。"""
+    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.size == 0 or bgr.shape[0] == 0 or bgr.shape[1] == 0:
+        raise ValueError("Empty crop passed to crop_bgr_to_tensor")
+    if bgr.ndim == 2:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
+    elif bgr.shape[2] == 4:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_BGRA2BGR)
+
+    h, w = bgr.shape[:2]
+    new_w = max(1, min(width, round(w * height / h)))
+    interp = cv2.INTER_AREA if h > height else cv2.INTER_LINEAR
+
+    if input_mode in ("1ch_bg_dist_zpad", "1ch_bg_dist"):
+        planes = [_bg_color_dist_plane(bgr)]
+    elif input_mode == "1ch_pca_fast":
+        planes = [_pca_1d_plane(bgr, fast=True)]
+    elif input_mode == "1ch_pca":
+        planes = [_pca_1d_plane(bgr, fast=False)]
+    elif input_mode == "1ch_gray":
+        planes = [cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)]
+    elif input_mode == "1ch_max_rgb":
+        planes = [bgr.max(axis=2).astype(np.float32)]
+    elif input_mode in ("2ch_orig", "2ch_aligned"):
+        planes = [
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32),
+            bgr.max(axis=2).astype(np.float32),
+        ]
+    else:
+        raise ValueError(f"Unsupported input_mode={input_mode!r}")
+
+    use_fast_zpad = input_mode in ("1ch_bg_dist_zpad", "1ch_pca_fast")
+    prepared: list[np.ndarray] = []
+    for plane in planes:
+        small = cv2.resize(plane, (new_w, height), interpolation=interp)
+        if use_fast_zpad:
+            norm_valid = _fast_u8_quantile_norm(small, min_span=min_span)
+            if new_w < width:
+                normalized = np.zeros((height, width), dtype=np.float32)
+                normalized[:, :new_w] = norm_valid
+            else:
+                normalized = norm_valid
+        else:
+            if new_w < width:
+                small = cv2.copyMakeBorder(small, 0, 0, 0, width - new_w, cv2.BORDER_REPLICATE)
+            x = small.astype(np.float32) / 255.0
+            lo, hi = np.percentile(x, 2), np.percentile(x, 98)
+            normalized = np.clip((x - lo) / max(float(hi - lo), 0.1), 0.0, 1.0).astype(np.float32)
+        prepared.append(normalized)
+    return np.stack(prepared, axis=0).astype(np.float32)
+
+
+@dataclass(frozen=True)
+class DecodedField:
+    text: str
+    confidence: float
+    valid_prob: float
+    grammar_ok: bool
+    grammar_delta: float
+    rejected: bool
+
+
+def normalize_logits_to_tbc(logits: np.ndarray) -> np.ndarray:
+    if logits.ndim == 4:
+        if logits.shape[2] != 1:
+            raise ValueError(f"Expected 4D logits height==1, got {logits.shape}")
+        return np.transpose(logits[:, :, 0, :], (2, 0, 1))
+    if logits.ndim == 3:
+        return logits
+    raise ValueError(f"Unsupported logits shape: {logits.shape}")
+
+
+def _build_mask(kind: str, charset: str) -> np.ndarray:
+    c2i, _ = charset_maps(charset)
+    mask = np.full((len(charset) + 1,), -1e9, dtype=np.float32)
+    mask[BLANK_INDEX] = 0.0
+    allowed = FIELD_ALLOWED_CHARS.get(kind, charset)
+    for ch in allowed:
+        idx = c2i.get(ch)
+        if idx is not None:
+            mask[idx] = 0.0
+    return mask
+
+
+def _greedy_span_decode(
+    log_probs: np.ndarray,
+    probs: np.ndarray,
+    i2c: dict[int, str],
+) -> tuple[str, float]:
+    indices = log_probs.argmax(axis=1)
+    chars: list[str] = []
+    span_confs: list[float] = []
+    previous: int | None = None
+    run_peak = 0.0
+    run_blank_prod = 1.0
+    for t in range(len(indices)):
+        idx = int(indices[t])
+        p = float(probs[t, idx])
+        p_blank = float(probs[t, BLANK_INDEX])
+        if idx != previous:
+            if previous is not None and previous != BLANK_INDEX:
+                span_confs.append(run_peak * (1.0 - run_blank_prod))
+            if idx != BLANK_INDEX:
+                chars.append(i2c[idx])
+                run_peak = p
+                run_blank_prod = p_blank
+            else:
+                run_peak = 0.0
+                run_blank_prod = 1.0
+        elif idx != BLANK_INDEX:
+            if p > run_peak:
+                run_peak = p
+            run_blank_prod *= p_blank
+        previous = idx
+    if previous is not None and previous != BLANK_INDEX:
+        span_confs.append(run_peak * (1.0 - run_blank_prod))
+    conf = float(min(span_confs)) if span_confs else 0.0
+    return "".join(chars), conf
+
+
+def _grammar_valid(kind: str, text: str) -> bool:
+    if not text:
+        return False
+    pat = FIELD_GRAMMAR_RE.get(kind)
+    if pat is not None and not pat.fullmatch(text):
+        return False
+    if kind == "compass_heading":
+        return 0 <= int(text) <= 359
+    return True
+
+
+def decode_batch_v2(
+    logits: np.ndarray,
+    *,
+    fields: list[str | None] | None = None,
+    valid_logits: np.ndarray | None = None,
+    charset: str = CHARSET_V2,
+    min_conf: float = 0.65,
+    min_valid_prob: float = 0.45,
+    max_grammar_penalty: float = 4.5,
+    enforce_grammar: bool = True,
+) -> list[DecodedField]:
+    tbc = normalize_logits_to_tbc(logits).astype(np.float32, copy=False)
+    _, batch_size, _ = tbc.shape
+    charset = resolve_charset(charset)
+    _, i2c = charset_maps(charset)
+    field_list = fields if fields is not None else [None] * batch_size
+
+    if valid_logits is not None:
+        v_flat = np.asarray(valid_logits, dtype=np.float32).reshape(-1)
+        v_probs = 1.0 / (1.0 + np.exp(-np.clip(v_flat, -40.0, 40.0)))
+    else:
+        v_probs = np.ones((batch_size,), dtype=np.float32)
+
+    mask_cache: dict[str, np.ndarray] = {}
+    outputs: list[DecodedField] = []
+    for b in range(batch_size):
+        kind = field_kind_for_name(field_list[b])
+        if kind not in mask_cache:
+            mask_cache[kind] = _build_mask(kind, charset)
+        raw_lg = tbc[:, b, :]
+        raw_shift = raw_lg - raw_lg.max(axis=1, keepdims=True)
+        raw_exp = np.exp(raw_shift)
+        raw_sum = np.maximum(raw_exp.sum(axis=1, keepdims=True), 1e-12)
+        free_lp = raw_shift - np.log(raw_sum)
+        free_best = float(free_lp.max(axis=1).sum())
+
+        masked_lg = raw_lg + mask_cache[kind][None, :]
+        m_shift = masked_lg - masked_lg.max(axis=1, keepdims=True)
+        m_exp = np.exp(m_shift)
+        m_sum = np.maximum(m_exp.sum(axis=1, keepdims=True), 1e-12)
+        m_probs = m_exp / m_sum
+        m_lp = m_shift - np.log(m_sum)
+
+        text, conf = _greedy_span_decode(m_lp, m_probs, i2c)
+        chosen_idx = m_lp.argmax(axis=1)
+        chosen_in_free = float(free_lp[np.arange(len(chosen_idx)), chosen_idx].sum())
+        grammar_delta = chosen_in_free - free_best
+        grammar_ok = _grammar_valid(kind, text)
+        v_prob = float(v_probs[b])
+        rejected = (
+            (not text)
+            or (v_prob < min_valid_prob)
+            or (conf < min_conf)
+            or (enforce_grammar and not grammar_ok)
+            or (grammar_delta < -max_grammar_penalty)
+        )
+        outputs.append(
+            DecodedField(
+                text=text,
+                confidence=round(conf, 4),
+                valid_prob=round(v_prob, 4),
+                grammar_ok=grammar_ok,
+                grammar_delta=round(grammar_delta, 4),
+                rejected=rejected,
+            )
+        )
+    return outputs
+
+
+class CrnnInferencer:
+    """热插拔 ConvCTCv2 推理器 优先按 meta.json 自动对齐前处理与阈值。"""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        backend: str = "auto",
+        threads: int = 1,
+    ) -> None:
+        resolved = Path(model_path).expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(resolved)
+        meta_path = _meta_path_for(resolved)
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+
+        self.model_path = resolved
+        self.meta = meta
+        self.has_valid_head = bool(meta.get("has_valid_head", False))
+        self.charset = resolve_charset(meta.get("charset"))
+        self.dynamic_width = bool(meta.get("dynamic_width", True))
+        self.input_height = int(meta.get("input_height", 32))
+        self.input_width = int(meta.get("input_width", 128))
+        self.input_mode = str(meta.get("input_mode") or "1ch_bg_dist_zpad")
+        self.norm_min_span = float(meta.get("norm_min_span", BG_DIST_MIN_SPAN))
+        cal = meta.get("calibrated_thresholds") or {}
+        self.default_min_conf = float(cal.get("min_conf", 0.72))
+        self.default_min_valid_prob = float(cal.get("min_valid_prob", 0.45))
+
+        chosen = str(backend).lower()
+        if chosen == "auto":
+            chosen = "ort" if ort is not None else "cv2"
+        if chosen not in ("ort", "cv2"):
+            raise ValueError(f"Unsupported backend={backend!r}")
+        if chosen == "ort" and ort is None:
+            raise ImportError("onnxruntime is not installed")
+        self.backend = chosen
+        self._lock = threading.Lock()
+        self.session = None
+        self.input_name = "input"
+        self.output_names = ["logits", "valid_logit"] if self.has_valid_head else ["logits"]
+        self._cv2_nets: dict[int, cv2.dnn.Net] = {}
+        self._raw_bytes: bytes | None = None
+
+        if self.backend == "ort":
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = int(threads)
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            # 此处有意为之 读入内存字节规避 Windows 中文路径 ORT 初始化失败
+            raw = resolved.read_bytes()
+            self.session = ort.InferenceSession(raw, sess_options=opts, providers=["CPUExecutionProvider"])
+            self.input_name = self.session.get_inputs()[0].name
+            self.output_names = [o.name for o in self.session.get_outputs()]
+        else:
+            cv2.setNumThreads(int(threads))
+            self._raw_bytes = resolved.read_bytes()
+            self._get_cv2_net(self.input_width)
+
+    def _get_cv2_net(self, width: int) -> cv2.dnn.Net:
+        net = self._cv2_nets.get(width)
+        if net is None:
+            raw = self._raw_bytes if self._raw_bytes is not None else self.model_path.read_bytes()
+            raw_u8 = np.frombuffer(raw, dtype=np.uint8)
+            try:
+                net = cv2.dnn.readNetFromONNX(raw_u8)
+            except Exception:
+                net = cv2.dnn.readNetFromONNX(str(self.model_path))
+            self._cv2_nets[width] = net
+        return net
+
+    def model_summary(self) -> dict[str, Any]:
+        return {
+            "release_version": self.meta.get("release_version") or "unknown",
+            "arch": self.meta.get("arch") or "conv_ctc_v2",
+            "input_mode": self.input_mode,
+            "preprocess_version": self.meta.get("preprocess_version", 2),
+            "norm_min_span": self.norm_min_span,
+            "backend": self.backend,
+            "filename": self.model_path.name,
+        }
+
+    def infer_crops(
+        self,
+        crops_bgr: list[np.ndarray],
+        *,
+        fields: list[str | None] | None = None,
+        width: int | None = None,
+        min_conf: float | None = None,
+        min_valid_prob: float | None = None,
+        enforce_grammar: bool = True,
+    ) -> list[DecodedField]:
+        if not crops_bgr:
+            return []
+        eff_conf = self.default_min_conf if min_conf is None else float(min_conf)
+        eff_valid = self.default_min_valid_prob if min_valid_prob is None else float(min_valid_prob)
+        target_w = int(width) if (width is not None and self.dynamic_width) else self.input_width
+        tensors = [
+            crop_bgr_to_tensor(
+                crop,
+                height=self.input_height,
+                width=target_w,
+                input_mode=self.input_mode,
+                min_span=self.norm_min_span,
+            )
+            for crop in crops_bgr
+        ]
+        batch = np.stack(tensors, axis=0).astype(np.float32)
+        with self._lock:
+            if self.backend == "ort":
+                assert self.session is not None
+                outs = self.session.run(None, {self.input_name: batch})
+                logits = outs[0]
+                valid_logits = outs[1] if len(outs) > 1 else None
+            else:
+                net = self._get_cv2_net(int(batch.shape[3]))
+                net.setInput(batch)
+                if self.has_valid_head:
+                    outs = net.forward(self.output_names)
+                    logits, valid_logits = outs[0], outs[1]
+                else:
+                    logits, valid_logits = net.forward(), None
+        return decode_batch_v2(
+            logits,
+            fields=fields,
+            valid_logits=valid_logits,
+            charset=self.charset,
+            min_conf=eff_conf,
+            min_valid_prob=eff_valid,
+            enforce_grammar=enforce_grammar,
+        )
+
+
+def load_hot_inferencer(
+    model_dir: str | Path | None = None,
+    *,
+    variant: str | None = None,
+    colorblind_mode: str | None = None,
+    backend: str = "auto",
+    threads: int = 1,
+) -> CrnnInferencer | None:
+    """尝试热加载模型权重 缺权重或读取失败时返回 None 绝不阻断宿主流程。"""
+    if colorblind_mode is None:
+        colorblind_mode = read_game_priors().get("colorblind_mode")
+    path = resolve_model_path(model_dir, variant=variant, colorblind_mode=colorblind_mode)
+    if path is None:
+        return None
+    try:
+        return CrnnInferencer(path, backend=backend, threads=threads)
+    except Exception:
+        return None
+
+
+@dataclass(frozen=True)
+class FightWindow:
+    fight_id: int
+    segment_id: int
+    t_start: float
+    t_last: float
+    total_damage: int
+    hits_count: int
+    kills_gained: int
+    assists_gained: int
+    peak_dps_3s: float
+    effective_dps: float
+    primary_weapon: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class InkMaskDiff:
+    """抗半透明背景像素变化门控 单帧约 0.05 ms。"""
+
+    def __init__(
+        self,
+        deadzone: float = 22.0,
+        trigger_thresh: float = 14.0,
+        downsample: int = 2,
+    ) -> None:
+        self.deadzone = float(deadzone)
+        self.trigger_thresh = float(trigger_thresh)
+        self.downsample = max(1, int(downsample))
+        self._prev_masks: dict[str, np.ndarray] = {}
+
+    def ink_mask(self, bgr: np.ndarray) -> np.ndarray:
+        if bgr is None or bgr.size == 0 or bgr.shape[0] == 0 or bgr.shape[1] == 0:
+            return np.zeros((0, 0), dtype=np.float32)
+        if bgr.ndim == 3:
+            c = bgr.shape[2]
+            if c == 1:
+                gray = bgr[:, :, 0]
+            elif c == 4:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGRA2GRAY)
+            else:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = bgr
+        h, w = gray.shape[:2]
+        if self.downsample > 1 and h >= 12 and w >= 12:
+            gray = cv2.resize(
+                gray,
+                (max(4, w // self.downsample), max(4, h // self.downsample)),
+                interpolation=cv2.INTER_AREA,
+            )
+        gf = gray.astype(np.float32)
+        blur = cv2.boxFilter(gf, ddepth=-1, ksize=(5, 5), borderType=cv2.BORDER_REPLICATE)
+        return np.maximum(0.0, np.abs(gf - blur) - self.deadzone)
+
+    def block_max_diff(self, mask_a: np.ndarray, mask_b: np.ndarray) -> float:
+        if mask_a.size == 0 or mask_b.size == 0:
+            return 0.0
+        if mask_a.shape != mask_b.shape:
+            return 255.0
+        diff = np.abs(mask_a - mask_b)
+        h, w = diff.shape[:2]
+        pooled = cv2.blur(diff, (2, 2)) if (h >= 2 and w >= 2) else diff
+        return float(pooled.max()) if pooled.size else 0.0
+
+    def dirty_fields(
+        self,
+        crops: dict[str, np.ndarray],
+        *,
+        force_all: bool = False,
+        force_fields: set[str] | None = None,
+    ) -> tuple[list[str], dict[str, float]]:
+        dirty: list[str] = []
+        scores: dict[str, float] = {}
+        forced = force_fields or set()
+        for name, bgr in crops.items():
+            mask = self.ink_mask(bgr)
+            prev = self._prev_masks.get(name)
+            score = 255.0 if prev is None else self.block_max_diff(mask, prev)
+            scores[name] = round(score, 2)
+            if force_all or (name in forced) or prev is None or score > self.trigger_thresh:
+                dirty.append(name)
+                self._prev_masks[name] = mask
+        return dirty, scores
+
+    def reset(self) -> None:
+        self._prev_masks.clear()
+
+
+class DamageStreamTracker:
+    """双水位单调棘轮 防向下遮挡毛刺与单帧向上误读锁死下界。"""
+
+    def __init__(
+        self,
+        instant_cap: int = 220,
+        hold_cap: int = 650,
+        agree_tol: int = 150,
+    ) -> None:
+        self.instant_cap = int(instant_cap)
+        self.hold_cap = int(hold_cap)
+        self.agree_tol = int(agree_tol)
+        self.reset()
+
+    def reset(self) -> None:
+        self.damage_committed: int = 0
+        self.kills_committed: int = 0
+        self.assists_committed: int = 0
+        self.participation_committed: int = 0
+        self._pending_dmg: tuple[float, int] | None = None
+        self._big_jump_hist: list[tuple[float, int]] = []
+        self._pending_counters: dict[str, tuple[float, int]] = {}
+
+    def _update_small(self, name: str, raw_val: int | None, t_sec: float, committed: int) -> tuple[int, int]:
+        if raw_val is None or raw_val < committed:
+            return committed, 0
+        delta = raw_val - committed
+        if delta == 0:
+            self._pending_counters.pop(name, None)
+            return committed, 0
+        prev = self._pending_counters.get(name)
+        if delta <= 3:
+            if prev is not None and raw_val >= prev[1]:
+                confirmed = prev[1]
+                if raw_val == confirmed:
+                    self._pending_counters.pop(name, None)
+                else:
+                    self._pending_counters[name] = (t_sec, raw_val)
+                return confirmed, confirmed - committed
+            self._pending_counters[name] = (t_sec, raw_val)
+            return committed, 0
+        if prev is not None and abs(raw_val - prev[1]) <= 2:
+            confirmed = min(raw_val, prev[1])
+            self._pending_counters.pop(name, None)
+            return confirmed, confirmed - committed
+        self._pending_counters[name] = (t_sec, raw_val)
+        return committed, 0
+
+    def update(
+        self,
+        t_sec: float,
+        *,
+        damage: int | None = None,
+        kills: int | None = None,
+        assists: int | None = None,
+        participation: int | None = None,
+    ) -> dict[str, int]:
+        k_new, dk = self._update_small("kills", kills, t_sec, self.kills_committed)
+        a_new, da = self._update_small("assists", assists, t_sec, self.assists_committed)
+        p_new, dp = self._update_small("participation", participation, t_sec, self.participation_committed)
+        self.kills_committed, self.assists_committed, self.participation_committed = k_new, a_new, p_new
+
+        dd = 0
+        if damage is not None:
+            d_raw = int(damage)
+            if self._pending_dmg is not None:
+                _, p_val = self._pending_dmg
+                if d_raw >= p_val:
+                    dd += p_val - self.damage_committed
+                    self.damage_committed = p_val
+                    self._pending_dmg = None
+                    self._big_jump_hist.clear()
+                elif d_raw == self.damage_committed:
+                    self._pending_dmg = None
+                    return {"delta_damage": dd, "delta_kills": dk, "delta_assists": da, "delta_participation": dp}
+                elif d_raw < self.damage_committed:
+                    return {"delta_damage": dd, "delta_kills": dk, "delta_assists": da, "delta_participation": dp}
+                else:
+                    dd += d_raw - self.damage_committed
+                    self.damage_committed = d_raw
+                    self._pending_dmg = None
+                    return {"delta_damage": dd, "delta_kills": dk, "delta_assists": da, "delta_participation": dp}
+
+            delta = d_raw - self.damage_committed
+            if delta <= 0:
+                self._big_jump_hist.clear()
+            elif delta <= self.hold_cap:
+                self._pending_dmg = (t_sec, d_raw)
+                self._big_jump_hist.clear()
+            else:
+                self._big_jump_hist.append((t_sec, d_raw))
+                if len(self._big_jump_hist) >= 2:
+                    _, prev_v = self._big_jump_hist[-2]
+                    if abs(d_raw - prev_v) <= self.agree_tol and d_raw >= prev_v:
+                        dd += d_raw - self.damage_committed
+                        self.damage_committed = d_raw
+                        self._big_jump_hist.clear()
+                    else:
+                        self._big_jump_hist = [(t_sec, d_raw)]
+
+        return {"delta_damage": dd, "delta_kills": dk, "delta_assists": da, "delta_participation": dp}
+
+    def flush(self) -> dict[str, int]:
+        """终局冲刷：若末尾停留的待确认增幅落在合理单次交火上限内则一并结算。"""
+        dd = 0
+        if self._pending_dmg is not None:
+            _, p_val = self._pending_dmg
+            if 0 < p_val - self.damage_committed <= self.instant_cap:
+                dd = p_val - self.damage_committed
+                self.damage_committed = p_val
+            self._pending_dmg = None
+        return {"delta_damage": dd, "delta_kills": 0, "delta_assists": 0, "delta_participation": 0}
+
+
+class FightSegmenter:
+    """滑动窗口 DPS 3s/5s 与离散交火波次分段器。"""
+
+    def __init__(self, gap_timeout: float = 12.0, tick_dt: float = 0.30) -> None:
+        self.gap_timeout = float(gap_timeout)
+        self.tick_dt = float(tick_dt)
+        self.reset()
+
+    def reset(self) -> None:
+        self._ring: deque[tuple[float, int]] = deque()
+        self._fight_id = 0
+        self._active: dict[str, Any] | None = None
+        self.completed_fights: list[FightWindow] = []
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - 15.0
+        while self._ring and self._ring[0][0] < cutoff:
+            self._ring.popleft()
+
+    def rolling_dps(self, now: float, window_sec: float = 3.0) -> float:
+        self._prune(now)
+        lo = now - window_sec
+        dmg = sum(d for t, d in self._ring if t > lo)
+        return round(dmg / max(window_sec, 0.5), 2)
+
+    def _close_active(self) -> FightWindow | None:
+        if self._active is None:
+            return None
+        a = self._active
+        dur = max((a["t_last"] - a["t_start"]) + self.tick_dt, 1.0)
+        fw = FightWindow(
+            fight_id=a["fight_id"],
+            segment_id=a["segment_id"],
+            t_start=round(a["t_start"], 3),
+            t_last=round(a["t_last"], 3),
+            total_damage=a["total_damage"],
+            hits_count=a["hits_count"],
+            kills_gained=a["kills_gained"],
+            assists_gained=a["assists_gained"],
+            peak_dps_3s=round(a["peak_dps_3s"], 2),
+            effective_dps=round(a["total_damage"] / dur, 2),
+        )
+        self.completed_fights.append(fw)
+        self._active = None
+        return fw
+
+    def ingest(
+        self,
+        t_sec: float,
+        *,
+        segment_id: int = 0,
+        delta_damage: int = 0,
+        delta_kills: int = 0,
+        delta_assists: int = 0,
+    ) -> None:
+        if self._active is not None:
+            same_seg = self._active["segment_id"] == segment_id
+            if not same_seg or (t_sec - self._active["t_last"]) >= self.gap_timeout:
+                self._close_active()
+
+        # 此处有意为之 仅真实伤害增量才新开交火波次 避免延迟补刀或助攻单独产生 0 伤害伪波次
+        if delta_damage > 0:
+            self._ring.append((t_sec, int(delta_damage)))
+            dps3 = self.rolling_dps(t_sec, 3.0)
+            if self._active is None:
+                self._fight_id += 1
+                self._active = {
+                    "fight_id": self._fight_id,
+                    "segment_id": int(segment_id),
+                    "t_start": t_sec,
+                    "t_last": t_sec,
+                    "total_damage": int(delta_damage),
+                    "hits_count": 1,
+                    "kills_gained": int(delta_kills),
+                    "assists_gained": int(delta_assists),
+                    "peak_dps_3s": dps3,
+                }
+            else:
+                self._active["t_last"] = t_sec
+                self._active["total_damage"] += int(delta_damage)
+                self._active["hits_count"] += 1
+                self._active["kills_gained"] += int(delta_kills)
+                self._active["assists_gained"] += int(delta_assists)
+                self._active["peak_dps_3s"] = max(self._active["peak_dps_3s"], dps3)
+        elif self._active is not None and (delta_kills > 0 or delta_assists > 0):
+            self._active["t_last"] = t_sec
+            self._active["kills_gained"] += int(delta_kills)
+            self._active["assists_gained"] += int(delta_assists)
+
+    def flush(self) -> list[FightWindow]:
+        self._close_active()
+        return list(self.completed_fights)
+
+
+_CANONICAL_FIELD_MAP = {
+    "remaining_squads": "squads_left",
+    "players": "players_left",
+    "kills": "kills",
+    "assists": "assists",
+    "participation": "participation",
+    "damage": "damage",
+    "rp_delta": "rp_delta",
+}
+
+
+class CanonicalHudCropper:
+    """585x120 规范画布 + 6 图标梯度锚点裁剪器 与 EVO-CRNN 训练分布严格对齐。"""
+
+    def __init__(self, assets_dir: Path | None = None) -> None:
+        root = Path(assets_dir) if assets_dir is not None else (CONFIG_DIR / "crnn_hud")
+        cfg_path = root / "hud_layout.json"
+        if not cfg_path.is_file():
+            raise FileNotFoundError(cfg_path)
+        self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        canvas = self.cfg["canvas"]
+        self.width = int(canvas["width"])
+        self.height = int(canvas["height"])
+        self.min_aspect = float(canvas.get("min_aspect_ratio", 4.0))
+        self.max_aspect = float(canvas.get("max_aspect_ratio", 6.8))
+        matcher = self.cfg["matcher"]
+        self.blur_ksize = int(matcher.get("blur_ksize", 7))
+        self.sobel_ksize = int(matcher.get("sobel_ksize", 3))
+        self._templates: dict[str, list[np.ndarray]] = {}
+        for anchor in self.cfg["anchors"]:
+            imgs: list[np.ndarray] = []
+            for rel in anchor["templates"]:
+                tp = root / rel
+                raw = np.fromfile(str(tp), dtype=np.uint8)
+                tpl = cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE)
+                if tpl is not None:
+                    imgs.append(tpl.astype(np.float32))
+            self._templates[anchor["name"]] = imgs
+
+    def crop_strip(self, strip_bgr: np.ndarray) -> dict[str, np.ndarray]:
+        if strip_bgr is None or strip_bgr.size == 0:
+            return {}
+        h, w = strip_bgr.shape[:2]
+        if h <= 0 or w <= 0:
+            return {}
+        aspect = w / float(h)
+        if not (self.min_aspect <= aspect <= self.max_aspect):
+            return {}
+        interp = cv2.INTER_AREA if (w >= self.width and h >= self.height) else cv2.INTER_LINEAR
+        canonical = cv2.resize(strip_bgr, (self.width, self.height), interpolation=interp) if (w, h) != (self.width, self.height) else strip_bgr
+        gray = cv2.cvtColor(canonical, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (self.blur_ksize, self.blur_ksize), 0)
+        dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=self.sobel_ksize)
+        dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=self.sobel_ksize)
+        feat = cv2.magnitude(dx, dy)
+
+        anchors_hit: dict[str, tuple[int, int, float]] = {}
+        for anchor in self.cfg["anchors"]:
+            name = anchor["name"]
+            sx1, sy1, sx2, sy2 = anchor["search_box"]
+            sx1, sy1 = max(0, sx1), max(0, sy1)
+            sx2, sy2 = min(self.width, sx2), min(self.height, sy2)
+            roi = feat[sy1:sy2, sx1:sx2]
+            best_score = -1.0
+            best_xy = (0, 0)
+            for tpl in self._templates.get(name, ()):
+                th, tw = tpl.shape[:2]
+                if roi.shape[0] < th or roi.shape[1] < tw:
+                    continue
+                res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                if max_val > best_score:
+                    best_score = float(max_val)
+                    best_xy = (sx1 + int(max_loc[0]), sy1 + int(max_loc[1]))
+            thresh = float(anchor["min_score"])
+            if "assisted_by" in anchor and any(a in anchors_hit for a in anchor["assisted_by"]):
+                thresh = float(anchor.get("assisted_min_score", thresh))
+            if best_score >= thresh:
+                anchors_hit[name] = (best_xy[0], best_xy[1], best_score)
+
+        crops: dict[str, np.ndarray] = {}
+        for fspec in self.cfg["fields"]:
+            aname = fspec["anchor"]
+            if aname not in anchors_hit:
+                continue
+            ax, ay, _ = anchors_hit[aname]
+            ox1, oy1, ox2, oy2 = fspec["bbox"]
+            x1 = max(0, min(self.width, ax + int(ox1)))
+            y1 = max(0, min(self.height, ay + int(oy1)))
+            x2 = max(x1, min(self.width, ax + int(ox2)))
+            y2 = max(y1, min(self.height, ay + int(oy2)))
+            if x2 - x1 < 4 or y2 - y1 < 4:
+                continue
+            mapped = _CANONICAL_FIELD_MAP.get(fspec["name"], fspec["name"])
+            crops[mapped] = canonical[y1:y2, x1:x2]
+        return crops
+
+
+_CROPPER_LOCK = threading.Lock()
+_CROPPER_CACHE: CanonicalHudCropper | None | bool = False
+
+
+def get_canonical_hud_cropper() -> CanonicalHudCropper | None:
+    global _CROPPER_CACHE
+    with _CROPPER_LOCK:
+        if _CROPPER_CACHE is not False:
+            return _CROPPER_CACHE if isinstance(_CROPPER_CACHE, CanonicalHudCropper) else None
+    try:
+        inst: CanonicalHudCropper | None = CanonicalHudCropper()
+    except Exception:
+        inst = None
+    with _CROPPER_LOCK:
+        _CROPPER_CACHE = inst
+    return inst
+

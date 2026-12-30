@@ -69,6 +69,7 @@ import game_accounts
 import game_window
 import layout
 import match_recording
+import match_replay_buffer
 import modes
 import game_lang
 import ranks
@@ -1798,6 +1799,39 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
     in_match = InMatchWatcher(hud, post, log, name_cfg, save=save_hud,
                               keep_all=keep_screens, before_hand_over=before_hud_hand_over,
                               before_next_match=checkpoints.before_next_match)
+    replay_buf = match_replay_buffer.SealedMatchBuffer()
+    replay_sealed_for_round = False
+
+    def _seal_replay_if_ready(reason):
+        nonlocal replay_sealed_for_round
+        if replay_sealed_for_round or not replay_buf.is_recording:
+            return
+        if reason == "lobby" and not in_match.saw_start and not in_match.done:
+            replay_buf.discard()
+            return
+        try:
+            weapons_rows = [
+                {"weapon": w, "start_s": round(s, 2), "end_s": round(e, 2)}
+                for w, s, e in in_match.weapons.holds()
+            ] if hasattr(in_match.weapons, "holds") else []
+            meta = {
+                "mode": post.info.get("mode"),
+                "map": post.info.get("map"),
+                "legend": in_match.legend,
+            }
+            published = replay_buf.seal_and_publish(
+                reason,
+                hud=hud,
+                match_meta=meta,
+                weapon_holds=weapons_rows,
+            )
+            if published is not None:
+                replay_sealed_for_round = True
+                out_path, payload = published
+                s = payload.get("summary") or {}
+                log(f"赛后复盘：已封存上一局 {out_path.name}（交火 {s.get('fights_count', 0)} 波 / 伤害 {s.get('final_damage')}）")
+        except Exception as err:
+            log(f"赛后复盘：封存失败已跳过（{err}）")
     lobby = LobbyWatcher(LobbyReader(engine, load_config("lobby.json", lang)), post, conn, log,
                          on_official=partial(note_official, "lobby"))
     seasons = SeasonWatcher(engine, conn, post, log)  # 录入历史赛季数据（设置页的按钮）
@@ -2298,6 +2332,23 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
                 slow.lap("对局中的数据")
                 if not recording_failed:
                     recording_step("更新", recording.update, phase, in_match, frame)
+                try:
+                    if phase in ("champion", "summary", "xp", "lobby", "match_start"):
+                        _seal_replay_if_ready(phase)
+                        if phase == "match_start":
+                            replay_sealed_for_round = False
+                    elif in_match.active and new_picture:
+                        replay_sealed_for_round = False
+                        replay_buf.record_tick(
+                            tick,
+                            frame,
+                            hud,
+                            state=in_match.state,
+                            spectating=bool(in_match.spectator_view or (view and view[1])),
+                            game_ratio=game_ratio,
+                        )
+                except Exception as err:
+                    log(f"赛后复盘：局内轻量采样异常已跳过（{err}）")
                 slow.lap("录像")
                 # 仅非对局态提前结算本局占用 避免下一局 match_start 在 post.finish 前清掉上一局 pending
                 if not in_match.active:
@@ -2438,6 +2489,7 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
         step("放掉留着的对局截图", live_cal.discard_hud_frames)
         if recording is not None:
             recording_step("停录像、拼 MP4", recording.close, closing=True)  # 强杀时先保战绩
+        step("清空未结束复盘缓存", replay_buf.discard)
         step("收占用统计", lambda: meter.finish(total(), match_id=latest_match_id))
         step("收游戏画面比例", aspect.reset)
         step("收赛季", partial(seasons.stop, now))
