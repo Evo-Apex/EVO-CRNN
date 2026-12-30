@@ -1,0 +1,63 @@
+# Evo 匿名统计的接收程序（Cloudflare Worker），说明见 worker.js。部署：cd server/stats && wrangler deploy
+name = "evo-stats"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+workers_dev = false  # 只用自己的域名（国内连不上 workers.dev）
+preview_urls = false
+
+routes = [
+  { pattern = "stats.evotracker.cn", custom_domain = true },
+]
+
+[triggers]
+crons = ["7 * * * *", "* * * * *"]  # 每小时第 7 分钟增量更新全体玩家汇总的中间结果，每个 UTC 日子第一次（0 点第 7 分钟）出汇总（2026-11-19 改成增量算，见 worker.js 的 refreshSummary；以前从头算，2026-10-29 从每小时改成每 6 小时，2026-11-08 额度超限后改成每天一次）；每分钟看一眼地图轮换要不要重新取（到了换图的时间才去取，见 worker.js 的 refreshMaps）；同一个每分钟的定时任务也看猎杀线要不要重新取（存着的超过 30 分钟才去取，见 predator.js）、训练赛积分要不要再问（离上次超过 3 分钟才问，见 scrims.js；赛事通知 3 分钟、每周总结 5 分钟，见 scrims_extra.js）
+
+# 训练赛积分的开关（2026-12-01，见 scrims.js）："on" 时每 3 分钟去薄荷佬的网站问一次、Evo 能看到；他的赛事通知、每周总结
+# （2026-12-05，见 scrims_extra.js）也看这一个开关。合作暂停、终止或者他要求下线时改成 "off" 再 wrangler deploy：
+# 不再去他那里取，所有玩家下次打开那几页就看不到了
+[vars]
+SCRIMS = "on"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "evo-stats"
+database_id = "909dfd16-857d-45fa-96cd-bc828da97e29"  # 2026-10-22 建的，在亚太地区（APAC）
+
+# 玩家在 Evo 设置页点「发送日志」发来的压缩包（2026-11-29，见 logs.js）：不公开的存储桶，30 天自动删除（生命周期规则）。
+# 第一次：wrangler r2 bucket create evo-logs --location apac，再 wrangler r2 bucket lifecycle add evo-logs expire-30d --expire-days 30
+[[r2_buckets]]
+binding = "LOGS"
+bucket_name = "evo-logs"
+
+# 发送日志的限速：同一个 IP 一分钟最多 3 次（只在 Cloudflare 那边计数，不存；IPv6 按 /64 算）
+[[ratelimits]]
+name = "LOG_LIMITER"
+namespace_id = "1001"
+simple = { limit = 3, period = 60 }
+
+# 反馈版（2026-11-30，见 feedback.js）的限速：同一个 IP 发帖一分钟最多 2 次，顶和举报一分钟最多 30 次（只在 Cloudflare 那边计数，不存）
+[[ratelimits]]
+name = "FEEDBACK_POST_LIMITER"
+namespace_id = "1002"
+simple = { limit = 2, period = 60 }
+
+[[ratelimits]]
+name = "FEEDBACK_VOTE_LIMITER"
+namespace_id = "1003"
+simple = { limit = 30, period = 60 }
+
+# 推荐主播（2026-12-08，反馈版 #136，见 recommend.js）的限速：同一个 IP 一分钟最多推荐 5 次（只在 Cloudflare 那边计数，不存）
+[[ratelimits]]
+name = "RECOMMEND_LIMITER"
+namespace_id = "1005"
+simple = { limit = 5, period = 60 }
+
+# 匿名统计 /v1/report、/v1/delete 的限速（2026-12-04 安全修复）：同一个 IP 一分钟最多 30 次（很多人共用一个 IPv4，
+# 第一次开统计的人一次要发好几批；被挡了 Evo 下次再发，不丢）。IPv6 按 /64 算，见 server/relay/client_ip.js 的 rateKey
+[[ratelimits]]
+name = "REPORT_LIMITER"
+namespace_id = "1004"
+simple = { limit = 30, period = 60 }
+
+[observability]
+enabled = false  # 不记请求日志（里面会有 IP 地址）

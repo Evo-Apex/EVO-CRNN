@@ -1,0 +1,608 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, beta]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [beta]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - "PRIVACY.md"
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+# 同 PR 重推与 beta 连合只跑最新提交；手动触发按 run_id 独立分组不互相取消
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  server-tests:
+    name: Server Worker Tests (Node)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Run all server/*.mjs test suites
+        id: tests
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import time
+
+          t0 = time.monotonic()
+          root = pathlib.Path(".")
+          entrypoints = sorted(
+              [
+                  *root.glob("server/account/test*.mjs"),
+                  *root.glob("server/community/test*.mjs"),
+                  *root.glob("server/pool/test*.mjs"),
+                  *root.glob("server/stats/test*.mjs"),
+                  *root.glob("server/team/test.mjs"),
+              ]
+          )
+          # Include any future server/<service>/test*.mjs entrypoints automatically
+          known_team_modules = {p.name for p in root.glob("server/team/test_*.mjs")}
+          team_runner = (root / "server/team/test.mjs").read_text(encoding="utf-8")
+          missing_imports = sorted(
+              m for m in known_team_modules
+              if not re.search(rf"""import\(\s*["']\./{re.escape(m)}["']\s*\)""", team_runner)
+          )
+          if missing_imports:
+              msg = f"server/team/test.mjs 缺少导入：{missing_imports}"
+              print(f"ERROR: {msg}", file=sys.stderr)
+              pathlib.Path("ci-report-server.json").write_text(
+                  json.dumps({
+                      "job": "server-tests",
+                      "name": "Server Worker Tests (Node)",
+                      "status": "failed",
+                      "summary": msg,
+                      "duration_sec": round(time.monotonic() - t0, 1),
+                      "details": [f"[失败] {msg}"],
+                  }, ensure_ascii=False, indent=2),
+                  encoding="utf-8",
+              )
+              sys.exit(1)
+
+          other_tests = sorted(
+              p for p in root.glob("server/*/test*.mjs")
+              if p.parent.name not in ("account", "community", "pool", "stats", "team")
+          )
+          all_runners = entrypoints + other_tests
+          print(f"Running {len(all_runners)} server test entrypoints (covering all {len(list(root.glob('server/*/test*.mjs')))} server/*/test*.mjs files):")
+          failed = []
+          for runner in all_runners:
+              rel = runner.as_posix()
+              print(f"\n==> node {rel}", flush=True)
+              proc = subprocess.run(["node", rel], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+              if proc.stdout:
+                  print(proc.stdout, end="")
+              if proc.stderr:
+                  print(proc.stderr, end="", file=sys.stderr)
+              if proc.returncode != 0:
+                  print(f"FAILED: {rel} (exit {proc.returncode})", file=sys.stderr)
+                  combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()[-20:]
+                  failed.append((rel, proc.returncode, combined))
+          if failed:
+              failed_names = ", ".join(rel for rel, _, _ in failed)
+              summary = f"{len(failed)}/{len(all_runners)} 个服务端测试入口失败：{failed_names}"
+              details = [
+                  f"[失败] {rel}（退出码 {rc}）：\n" + "\n".join(tail)
+                  for rel, rc, tail in failed
+              ]
+              print(f"\nServer tests finished with {len(failed)} failure(s): {failed_names}", file=sys.stderr)
+              pathlib.Path("ci-report-server.json").write_text(
+                  json.dumps({
+                      "job": "server-tests",
+                      "name": "Server Worker Tests (Node)",
+                      "status": "failed",
+                      "summary": summary,
+                      "duration_sec": round(time.monotonic() - t0, 1),
+                      "details": details,
+                  }, ensure_ascii=False, indent=2),
+                  encoding="utf-8",
+              )
+              sys.exit(1)
+          print("\nAll server test suites passed.")
+          pathlib.Path("ci-report-server.json").write_text(
+              json.dumps({
+                  "job": "server-tests",
+                  "name": "Server Worker Tests (Node)",
+                  "status": "passed",
+                  "summary": f"{len(all_runners)} 个服务端测试入口全部通过",
+                  "duration_sec": round(time.monotonic() - t0, 1),
+                  "details": [],
+              }, ensure_ascii=False, indent=2),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Ensure server test report exists
+        if: always()
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          p = pathlib.Path("ci-report-server.json")
+          if not p.exists():
+              outcome = os.environ.get("TESTS_OUTCOME", "failure")
+              job_status = os.environ.get("JOB_STATUS", "")
+              if outcome == "failure":
+                  status = "failed"
+                  summary = f"服务端测试结束（步骤状态：{outcome}）"
+              elif outcome == "cancelled" or job_status == "cancelled":
+                  status = "cancelled"
+                  summary = "运行已取消，非代码失败"
+              elif outcome == "success":
+                  status = "passed"
+                  summary = "服务端测试已通过"
+              else:
+                  status = "failed"
+                  summary = f"服务端测试结束（步骤状态：{outcome}）"
+              p.write_text(
+                  json.dumps({
+                      "job": "server-tests",
+                      "name": "Server Worker Tests (Node)",
+                      "status": status,
+                      "summary": summary,
+                      "duration_sec": 0.0,
+                      "details": [],
+                  }, ensure_ascii=False, indent=2),
+                  encoding="utf-8",
+              )
+          PY
+
+      - name: Upload server test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-report-server
+          path: ci-report-server.json
+          retention-days: 3
+
+  repo-hygiene:
+    name: Repo Hygiene & Static Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Record job start time
+        run: echo "CI_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install PyYAML and Ruff
+        run: python -m pip install --no-cache-dir "pyyaml>=6,<7" "ruff>=0.11,<1"
+
+      - name: Validate PR title format
+        id: title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+
+          title = os.environ.get("PR_TITLE", "").strip()
+          structured_pattern = re.compile(
+              r"^(feat|fix|perf|refactor|test|docs|build|ci|chore)(\([a-z0-9/_-]+\))?: .+"
+          )
+          legacy_pattern = re.compile(r"^[^：:]{1,24}[：:]\s*\S+")
+          if not (structured_pattern.match(title) or legacy_pattern.match(title)):
+              print(
+                  f"::warning title=PR 标题格式建议::PR 标题建议使用 `<模块>：<说明>`（也可以用 `type(scope): <说明>`）格式（当前：{title!r}）。"
+                  "示例：战绩页：修复按赛季筛选时的空值处理 / fix(panel): 修复设置页按钮错位。只是提示，不影响合并。"
+              )
+              sys.exit(0)
+          print(f"OK: PR title matches convention: {title!r}")
+          PY
+
+      - name: Validate YAML workflows, labels, and GitHub Issue Forms
+        id: yaml
+        run: |
+          python - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import yaml
+
+          root = pathlib.Path(".")
+          yaml_files = sorted(
+              list(root.glob(".github/workflows/*.yml"))
+              + list(root.glob(".github/workflows/*.yaml"))
+              + list(root.glob(".github/ISSUE_TEMPLATE/*.yml"))
+              + list(root.glob(".github/ISSUE_TEMPLATE/*.yaml"))
+              + ([root / ".github/labels.yml"] if (root / ".github/labels.yml").exists() else [])
+          )
+          if not yaml_files:
+              print("ERROR: No YAML files found under .github/", file=sys.stderr)
+              sys.exit(1)
+
+          valid_field_types = {"markdown", "textarea", "input", "dropdown", "checkboxes"}
+          defined_labels = set()
+          labels_path = root / ".github/labels.yml"
+          if labels_path.exists():
+              lbl_data = yaml.safe_load(labels_path.read_text(encoding="utf-8"))
+              if not isinstance(lbl_data, list) or not lbl_data:
+                  print(f"ERROR: {labels_path} must be a non-empty YAML list", file=sys.stderr)
+                  sys.exit(1)
+              for idx, lbl in enumerate(lbl_data):
+                  if not isinstance(lbl, dict) or not lbl.get("name") or not lbl.get("description"):
+                      print(f"ERROR: {labels_path}[{idx}] must define name and description", file=sys.stderr)
+                      sys.exit(1)
+                  if lbl["name"] in defined_labels:
+                      print(f"ERROR: {labels_path} duplicate label name: {lbl['name']!r}", file=sys.stderr)
+                      sys.exit(1)
+                  defined_labels.add(lbl["name"])
+                  if not re.fullmatch(r"[0-9a-fA-F]{6}", str(lbl.get("color", ""))):
+                      print(f"ERROR: {labels_path}[{idx}] color must be 6-digit hex: {lbl.get('color')!r}", file=sys.stderr)
+                      sys.exit(1)
+              print(f"OK: {labels_path.as_posix()} ({len(defined_labels)} labels)")
+
+          for path in yaml_files:
+              if path.name == "labels.yml":
+                  continue
+              data = yaml.safe_load(path.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  print(f"ERROR: {path} did not parse to a YAML mapping", file=sys.stderr)
+                  sys.exit(1)
+
+              if path.parent.name == "ISSUE_TEMPLATE":
+                  if path.name == "config.yml":
+                      if not isinstance(data.get("blank_issues_enabled"), bool):
+                          print(f"ERROR: {path} must define boolean blank_issues_enabled", file=sys.stderr)
+                          sys.exit(1)
+                      links = data.get("contact_links")
+                      if links is not None:
+                          if not isinstance(links, list):
+                              print(f"ERROR: {path} contact_links must be a list", file=sys.stderr)
+                              sys.exit(1)
+                          for idx, link in enumerate(links):
+                              for key in ("name", "url", "about"):
+                                  if not isinstance(link, dict) or not link.get(key):
+                                      print(f"ERROR: {path} contact_links[{idx}] missing {key}", file=sys.stderr)
+                                      sys.exit(1)
+                  else:
+                      for key in ("name", "description"):
+                          if not isinstance(data.get(key), str) or not data[key].strip():
+                              print(f"ERROR: {path} missing non-empty {key}", file=sys.stderr)
+                              sys.exit(1)
+                      form_labels = data.get("labels", [])
+                      if defined_labels and form_labels:
+                          unknown = [l for l in form_labels if l not in defined_labels]
+                          if unknown:
+                              print(f"ERROR: {path} references undefined labels: {unknown}", file=sys.stderr)
+                              sys.exit(1)
+                      body = data.get("body")
+                      if not isinstance(body, list) or not body:
+                          print(f"ERROR: {path} body must be a non-empty list", file=sys.stderr)
+                          sys.exit(1)
+                      seen_ids = set()
+                      for idx, item in enumerate(body):
+                          if not isinstance(item, dict):
+                              print(f"ERROR: {path} body[{idx}] must be a mapping", file=sys.stderr)
+                              sys.exit(1)
+                          ftype = item.get("type")
+                          attrs = item.get("attributes")
+                          if ftype not in valid_field_types or not isinstance(attrs, dict):
+                              print(f"ERROR: {path} body[{idx}] invalid type/attributes: {ftype!r}", file=sys.stderr)
+                              sys.exit(1)
+                          if ftype == "markdown":
+                              if not attrs.get("value"):
+                                  print(f"ERROR: {path} body[{idx}] markdown missing value", file=sys.stderr)
+                                  sys.exit(1)
+                          else:
+                              fid = item.get("id")
+                              if not isinstance(fid, str) or not fid.strip() or fid in seen_ids:
+                                  print(f"ERROR: {path} body[{idx}] invalid or duplicate id: {fid!r}", file=sys.stderr)
+                                  sys.exit(1)
+                              seen_ids.add(fid)
+                              if not attrs.get("label"):
+                                  print(f"ERROR: {path} body[{idx}] missing attributes.label", file=sys.stderr)
+                                  sys.exit(1)
+                              if ftype in ("dropdown", "checkboxes") and not isinstance(attrs.get("options"), list):
+                                  print(f"ERROR: {path} body[{idx}] {ftype} missing options list", file=sys.stderr)
+                                  sys.exit(1)
+              print(f"OK: {path.as_posix()}")
+          PY
+
+      - name: Check code/ never imports tests/
+        id: code_no_tests
+        run: python .github/scripts/ci_checks.py code-no-tests
+
+      - name: Check evo_tester isolation
+        id: tester_isolation
+        run: python .github/scripts/ci_checks.py tester-isolation
+
+      - name: Check supply-chain risks
+        id: supply_chain
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            python .github/scripts/ci_checks.py supply-chain --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
+          else
+            python .github/scripts/ci_checks.py supply-chain
+          fi
+
+      - name: Run Ruff checks
+        id: ruff
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            python .github/scripts/ci_checks.py ruff --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
+          else
+            python .github/scripts/ci_checks.py ruff
+          fi
+
+      - name: Advisory scan for AGENTS.md red-line APIs in code/ PR diff
+        id: redline
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          pattern = re.compile(r"\b(SendInput|pynput|keyboard|pyautogui|SetWindowsHookEx|ReadProcessMemory|WriteProcessMemory|keybd_event|mouse_event)\b")
+          diff = subprocess.run(
+              ["git", "diff", "--unified=0", f"{base_sha}...{head_sha}", "--", "code/"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+              check=True,
+          ).stdout
+
+          cur_file = None
+          cur_line = 0
+          hits = 0
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  cur_file = line[6:]
+              elif line.startswith("@@ "):
+                  m = re.search(r"\+(\d+)", line)
+                  cur_line = int(m.group(1)) if m else 1
+              elif line.startswith("+") and not line.startswith("+++"):
+                  content = line[1:]
+                  match = pattern.search(content)
+                  if match and cur_file:
+                      hits += 1
+                      print(
+                          f"::warning file={cur_file},line={cur_line}::"
+                          f"Detected potential AGENTS.md red-line API `{match.group(1)}` in added code/ line. "
+                          "Verify compliance with the read-only screen capture policy."
+                      )
+                  cur_line += 1
+          print(f"Advisory red-line scan finished ({hits} warning(s) emitted).")
+          PY
+
+      - name: Write repo hygiene report
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          OUTCOME_YAML: ${{ steps.yaml.outcome }}
+          OUTCOME_CODE_NO_TESTS: ${{ steps.code_no_tests.outcome }}
+          OUTCOME_TESTER_ISOLATION: ${{ steps.tester_isolation.outcome }}
+          OUTCOME_SUPPLY_CHAIN: ${{ steps.supply_chain.outcome }}
+          OUTCOME_RUFF: ${{ steps.ruff.outcome }}
+          OUTCOME_REDLINE: ${{ steps.redline.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import time
+
+          start_ts = float(os.environ.get("CI_JOB_START") or time.time())
+          duration = max(0.0, round(time.time() - start_ts, 1))
+          checks = [
+              ("YAML & Issue Forms", os.environ.get("OUTCOME_YAML", "")),
+              ("code-no-tests", os.environ.get("OUTCOME_CODE_NO_TESTS", "")),
+              ("tester-isolation", os.environ.get("OUTCOME_TESTER_ISOLATION", "")),
+              ("supply-chain", os.environ.get("OUTCOME_SUPPLY_CHAIN", "")),
+              ("ruff", os.environ.get("OUTCOME_RUFF", "")),
+              ("red-line scan", os.environ.get("OUTCOME_REDLINE", "")),
+          ]
+          failed_checks = [name for name, out in checks if out == "failure"]
+          passed_count = sum(1 for _, out in checks if out == "success")
+          job_status = os.environ.get("JOB_STATUS", "failure")
+          if failed_checks:
+              status = "failed"
+              summary = f"检查失败：{', '.join(failed_checks)}"
+              details = [f"[失败] {name}（{out}）" for name, out in checks if out not in ("success", "skipped", "")]
+          elif job_status == "cancelled":
+              status = "cancelled"
+              summary = "运行已取消，非代码失败"
+              details = []
+          elif job_status != "success":
+              status = "failed"
+              summary = f"检查失败：{job_status}"
+              details = [f"[失败] {name}（{out}）" for name, out in checks if out not in ("success", "skipped", "")]
+          else:
+              status = "passed"
+              summary = f"{passed_count} 项静态与规范检查全部通过"
+              details = []
+
+          pathlib.Path("ci-report-hygiene.json").write_text(
+              json.dumps({
+                  "job": "repo-hygiene",
+                  "name": "Repo Hygiene & Static Checks",
+                  "status": status,
+                  "summary": summary,
+                  "duration_sec": duration,
+                  "details": details,
+              }, ensure_ascii=False, indent=2),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload repo hygiene report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-report-hygiene
+          path: ci-report-hygiene.json
+          retention-days: 3
+
+  python-tests:
+    name: Python Unit Tests (Windows, No-Captures)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Record job start time
+        shell: pwsh
+        run: |
+          $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "CI_JOB_START=$ts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Check if Python tests are needed
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || '' }}
+        run: |
+          if ($env:BASE_SHA -and $env:HEAD_SHA) {
+            python .github/scripts/ci_checks.py run-python-tests --check-only --base-sha $env:BASE_SHA --head-sha $env:HEAD_SHA --base-ref $env:BASE_REF
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { exit $LASTEXITCODE }
+            exit 0
+          } else {
+            "should_run=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "mode=full" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Setup Node.js
+        if: steps.scope.outputs.mode == 'full'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install Python dependencies
+        if: steps.scope.outputs.mode == 'full'
+        run: python -m pip install -r requirements.txt "pyyaml>=6,<7" "ruff>=0.11,<1"
+
+      - name: Install CI test dependencies
+        if: steps.scope.outputs.mode == 'ci_only'
+        run: python -m pip install "pyyaml>=6,<7" "ruff>=0.11,<1"
+
+      - name: Run Python test suites (without captures)
+        if: steps.scope.outputs.mode != 'skip'
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || '' }}
+        run: |
+          if ($env:BASE_SHA -and $env:HEAD_SHA) {
+            python .github/scripts/ci_checks.py run-python-tests --base-sha $env:BASE_SHA --head-sha $env:HEAD_SHA --base-ref $env:BASE_REF --report-json ci-report-python.json
+          } else {
+            python .github/scripts/ci_checks.py run-python-tests --report-json ci-report-python.json
+          }
+
+      - name: Ensure Python test report exists
+        if: always()
+        shell: pwsh
+        env:
+          SHOULD_RUN: ${{ steps.scope.outputs.should_run }}
+          MODE: ${{ steps.scope.outputs.mode }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          @'
+          import json
+          import os
+          import pathlib
+          import time
+
+          p = pathlib.Path("ci-report-python.json")
+          if not p.exists():
+              start_ts = float(os.environ.get("CI_JOB_START") or time.time())
+              duration = max(0.0, round(time.time() - start_ts, 1))
+              should_run = os.environ.get("SHOULD_RUN", "")
+              mode = os.environ.get("MODE", "")
+              job_status = os.environ.get("JOB_STATUS", "")
+              if mode == "skip" or should_run == "false":
+                  status = "skipped"
+                  summary = "未涉及代码或配置，跳过 Python 单测"
+              elif job_status == "cancelled":
+                  status = "cancelled"
+                  summary = "运行已取消，非代码失败"
+              elif job_status == "success":
+                  status = "passed"
+                  summary = "Python 单元测试已完成"
+              else:
+                  status = "failed"
+                  summary = f"Python 单元测试异常结束（状态：{job_status or 'failure'}）"
+              p.write_text(
+                  json.dumps({
+                      "job": "python-tests",
+                      "name": "Python Unit Tests (Windows)",
+                      "status": status,
+                      "summary": summary,
+                      "duration_sec": duration,
+                      "details": [],
+                  }, ensure_ascii=False, indent=2),
+                  encoding="utf-8",
+              )
+          '@ | python -
+
+      - name: Upload Python test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-report-python
+          path: ci-report-python.json
+          retention-days: 3

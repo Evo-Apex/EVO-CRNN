@@ -1,0 +1,558 @@
+{% extends "base.html" %}
+{% from "_legend.html" import legend_icon %}
+{% from "_rec_icons.html" import ev_icon %}
+{% block title %}{{ item.title }} · 录像 · Evo{% endblock %}
+
+{# 放一个录像（panel_recordings.watch）：播放器、自己画的时间轴（事件、断掉的那几段）、事件列表、高光片段、显示文件、删除。
+   高光片段（2026-11-21）也在这一页放：标题后面写片段的名字（击杀 1），下面"高光片段"里是这一局的每一段，正在放的那段标出来；
+   整局录像上"保存高光"（已经存过的不能再点，用户定的） #}
+
+{% block content %}
+{# 列表的筛选条件（list_args：只看收藏、类型、日期、传奇、模式、地图、名次 / 击杀 / 伤害区间）这一页的链接、表单都带着，
+   点"‹ 录像"回去还是同样的筛选 #}
+{% macro list_fields() %}{% for key, value in list_args.items() %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}{% endmacro %}
+<section class="card rec-watch" aria-labelledby="h-watch">
+  <div class="rec-watch-head">
+    <a class="btn-text rec-back" href="{{ url_for('recordings.page', **list_args) }}">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg>
+      录像
+    </a>
+    <div class="rec-watch-title">
+      <h2 id="h-watch"><span class="legend-label">{{ legend_icon(item.legend_icon) }}{{ item.title }}</span>{% if item.clip %}<span class="rec-watch-clip"> · {{ item.clip.name }}</span>{% endif %}{% if item.unfinished %} <span class="rec-tag inline">未完成</span>{% endif %}{% if item.black %} <span class="rec-tag inline">黑屏</span>{% endif %}</h2>
+      <p class="note">{{ item.subtitle }}{% if item.clip %} · 整局的 <span class="num">{{ item.clip.range }}</span>{% endif %} · <span class="num">{{ item.clock }}</span> · <span class="num">{{ item.size_text }}</span></p>
+    </div>
+    {% if item.match or edit or duo_eligible %}
+    <div class="rec-watch-side">
+      {% if item.match %}
+      <a class="rec-match" href="{{ url_for('matches', open=item.match.id) }}">
+        <span class="badge {{ item.badge }}">{{ '#' ~ item.match.placement if item.match.placement else '—' }}</span>
+        <span>击杀 <span class="num">{{ item.match.kills if item.match.kills is not none else '—' }}</span></span>
+        <span>伤害 <span class="num">{{ '{:,}'.format(item.match.damage) if item.match.damage is not none else '—' }}</span></span>
+        <span class="rec-match-go">在战绩里看</span>
+      </a>
+      {% endif %}
+      {% if duo_eligible %}
+      <a class="btn rec-watch-soft-btn" id="rec-duo-jump" href="{{ url_for('recordings.duo', a=item.id, from='watch', **list_args) }}">双视角复盘</a>
+      <button type="button" class="btn rec-watch-soft-btn" id="rec-share-friend-btn">发给朋友</button>
+      {% endif %}
+      {% if edit %}
+      <button type="button" class="btn rec-edit-toggle" id="rec-edit-toggle" aria-expanded="false" aria-controls="rec-edit" hidden>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><path d="M20 4L8.12 15.88"></path><path d="M14.47 14.48L20 20"></path><path d="M8.12 8.12L12 12"></path></svg>
+        快速剪辑
+      </button>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+
+  {% if item.black %}
+  {# 录完抽帧看出整段全黑（obs_control.ObsRecording.finish，2026-12-05 方案 D）：说为什么、怎么办。内置 OBS 和玩家自己的 OBS 说法不同 #}
+  <div class="banner-warn rec-black-note" id="rec-black-note">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3 L22 20 L2 20 Z"></path><path d="M12 10 L12 14"></path><path d="M12 17 L12 17.5"></path></svg>
+    {% if item.embedded %}
+    <p class="grow">这段录像画面是黑的（声音没问题），录的时候没抓到画面。Evo 开录时会检查内置 OBS 用的显卡，用错了会自动换；之后录的还是黑的，请到<a class="banner-link" href="{{ url_for('feedback.page') }}">反馈页</a>发一下日志。</p>
+    {% else %}
+    <p class="grow">这段录像画面是黑的（声音没问题），OBS 录的时候没抓到画面。请在 OBS 里看看预览有没有画面；笔记本上录整个屏幕黑屏，多半是 OBS 跑在了没接屏幕的显卡上：在 Windows 设置 → 系统 → 屏幕 → 显示卡 里把 OBS 设成「节能」再试。</p>
+    {% endif %}
+  </div>
+  {% endif %}
+  <div class="rec-video">
+    <video id="rec-video"{% if item.black %} aria-describedby="rec-black-note"{% endif %} controls preload="metadata" src="{{ url_for('recordings.video', v=item.id) }}"
+           aria-label="{{ item.title }} 的录像"></video>
+    <script>
+      (function () {
+        var video = document.getElementById("rec-video");
+        var audioKey = "evo-recording-audio";
+        var volume = 1, muted = false;
+        try {
+          var audio = JSON.parse(localStorage.getItem(audioKey));
+          if (audio && Number.isFinite(audio.volume) && audio.volume >= 0 && audio.volume <= 1) {
+            volume = audio.volume;
+            muted = audio.muted === true;
+          }
+        } catch (e) {}
+        video.volume = volume;
+        video.muted = muted;
+        video.addEventListener("volumechange", function () {
+          if (video.volume === volume && video.muted === muted) return;
+          volume = video.volume;
+          muted = video.muted;
+          try {
+            localStorage.setItem(audioKey, JSON.stringify({ volume: volume, muted: muted }));
+          } catch (e) {}
+        });
+      })();
+    </script>
+  </div>
+
+{% macro render_marks(marks) %}
+      {# 每个标记是一个圆，里面是事件的图标（_rec_icons.html），居中叠在音轨上并完整落在选区框内部（悬停显示事件、点击从前几秒开始放）。
+         挨得很近的事件合成一个标记（panel_recordings.group_marks）：画其中最要紧的那个的图标、角上写个数 #}
+      {% for m in marks %}
+      {% if m.events | length == 1 %}{% set e = m.events[0] %}
+      <button type="button" class="rec-mark {{ e.css }}" style="left: {{ '%.3f' | format(m.left) }}%" data-t="{{ m.t }}"
+              data-label="{{ m.label }}" aria-label="{{ e.label }}，{{ e.clock }}，从前 {{ lead }} 秒开始放">{{ ev_icon(e.css, 12) }}</button>
+      {% else %}
+      <button type="button" class="rec-mark rec-mark-group {{ m.css }}" style="left: {{ '%.3f' | format(m.left) }}%" data-t="{{ m.t }}"
+              data-label="{{ m.label }}"
+              aria-label="{{ m.events | length }} 个事件：{% for e in m.events %}{{ e.label }} {{ e.clock }}{{ '，' if not loop.last }}{% endfor %}；从前 {{ lead }} 秒开始放">
+        {{ ev_icon(m.css, 12) }}
+        <span class="rec-mark-count num" aria-hidden="true">{{ m.events | length }}</span>
+      </button>
+      {% endif %}
+      {% endfor %}
+{% endmacro %}
+  <div class="rec-timeline" id="rec-timeline" data-duration="{{ item.duration }}" data-lead="{{ lead }}"
+       data-v="{{ item.id }}" data-token="{{ token }}"
+       data-waveform-url="{{ url_for('recordings.waveform', v=item.id, t=token) }}"
+       data-waveform-cancel-url="{{ url_for('recordings.waveform_cancel') }}"
+       {% if start is not none %}data-start="{{ start }}"{% endif %}>
+    <div class="rec-track" id="rec-track">
+      <canvas class="rec-wf-canvas rec-track-wf" id="rec-track-wf" aria-hidden="true"></canvas>
+      <span class="rec-played" aria-hidden="true"></span>
+      {% for o in item.outages %}
+      <span class="rec-gap" style="left: {{ '%.3f' | format(o.left) }}%; width: {{ '%.3f' | format(o.width) }}%" title="这 {{ '%.0f' | format(o.seconds) }} 秒没录到（切窗口等）" aria-hidden="true"></span>
+      {% endfor %}
+      <span class="rec-head-line" aria-hidden="true"></span>
+      {{ render_marks(item.marks) }}
+    </div>
+    {% if edit %}
+    {# 全片综合剪辑轨：打开快速剪辑时原位取代普通时间轴，事件图标居中，波形与选区同轨显示；空白处拖拉选段、轻点跳播，选中段可拖左右边缘或进下方微调条精修 #}
+    <div class="rec-lane-wrap" id="rec-lane-wrap" hidden>
+      <div class="rec-lane" id="rec-lane" role="region" aria-label="剪辑轨：按住拖拉添加片段，点击片段选中微调">
+        <canvas class="rec-wf-canvas rec-lane-wf" id="rec-lane-wf" aria-hidden="true"></canvas>
+        <span class="rec-lane-played" id="rec-lane-played" aria-hidden="true"></span>
+        {% for o in item.outages %}
+        <span class="rec-gap" style="left: {{ '%.3f' | format(o.left) }}%; width: {{ '%.3f' | format(o.width) }}%" title="这 {{ '%.0f' | format(o.seconds) }} 秒没录到（切窗口等）" aria-hidden="true"></span>
+        {% endfor %}
+        <div class="rec-lane-marks" id="rec-lane-marks">{{ render_marks(item.marks) }}</div>
+        <span class="rec-lane-hint" id="rec-lane-hint" aria-hidden="true"><span class="rec-lane-hint-pill">在此按住拖拉选一段，或点下方“添加当前片段”</span></span>
+        <span class="rec-lane-head" id="rec-lane-head" aria-hidden="true"></span>
+      </div>
+    </div>
+    {% endif %}
+    <div class="rec-ticks num" aria-hidden="true"><span>0:00</span><span class="rec-ticks-mid"><span id="rec-now">0:00</span><span class="rec-wf-status" id="rec-wf-status" role="status" aria-live="polite" hidden> · 波形生成中…</span></span><span>{{ item.clock }}</span></div>
+  </div>
+
+{% include "_recordings_watch_edit.html" %}
+
+  {% if item.events %}
+  <ol class="rec-events" aria-label="这局的事件（点了从前 {{ lead }} 秒开始放）">
+    {% for e in item.events %}
+    <li><button type="button" class="rec-event {{ e.css }}" data-t="{{ e.t }}">{{ ev_icon(e.css, 16) }}<span class="num">{{ e.clock }}</span> {{ e.label }}</button></li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="note rec-no-events">这一局没有记下事件（倒地、成盒、冠军这些发生时才有）。</p>
+  {% endif %}
+
+{% include "_recordings_watch_clips.html" %}
+
+  <div class="actions rec-actions">
+    <form method="post" action="{{ url_for('recordings.show') }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="v" value="{{ item.id }}">
+      <input type="hidden" name="next" value="{{ request.full_path }}">
+      <button type="submit" class="btn">在资源管理器中显示</button>
+    </form>
+    {% if item.clip %}{# 删一段高光（或一个剪辑）：回到整局，整局删了回到这一局别的片段 #}
+    {% set others = clips | rejectattr('id', 'equalto', item.id) | list %}
+    <form method="post" action="{{ url_for('recordings.delete') }}" id="rec-delete" data-busy="正在删除…"
+          data-confirm="{{ ('确定删除这个剪辑吗？' if item.clip.edit else '确定删除这一段高光吗？') ~ item.path.name ~ '（' ~ item.size_text ~ '）会从电脑上删掉，不能恢复。' }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="v" value="{{ item.id }}">
+      {{ list_fields() }}
+      {% if full_id or others %}<input type="hidden" name="back" value="{{ full_id or others[0].id }}">{% endif %}
+      <button type="submit" class="btn btn-danger">{{ '删除这个剪辑' if item.clip.edit else '删除这一段' }}</button>
+    </form>
+    {% else %}
+    <form method="post" action="{{ url_for('recordings.delete') }}" id="rec-delete" data-busy="正在删除…"
+          data-confirm="{{ '确定删除这个录像吗？' ~ item.path.name ~ '（' ~ item.size_text ~ '）会从电脑上删掉，不能恢复。' ~ ('高光片段不删，还留着。' if clips else '') }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="v" value="{{ item.id }}">
+      {{ list_fields() }}
+      <button type="submit" class="btn btn-danger">删除</button>
+    </form>
+    {% endif %}
+  </div>
+
+  {% if duo_eligible %}
+  <dialog id="rec-share-friend-dialog" class="dialog rec-share-dialog" closedby="any" aria-labelledby="rec-share-title"
+          data-v="{{ item.id }}"
+          data-token="{{ token }}"
+          data-duration="{{ item.duration }}"
+          data-size="{{ item.size }}"
+          data-default-name="{{ share_pack_default_name }}"
+          data-save-path-url="{{ url_for('recordings.share_pack_save_path') }}"
+          data-start-url="{{ url_for('recordings.share_pack_start') }}"
+          data-status-url="{{ url_for('recordings.share_pack_status') }}"
+          data-cancel-url="{{ url_for('recordings.share_pack_cancel') }}"
+          data-reveal-url="{{ url_for('recordings.share_pack_reveal') }}">
+    <div class="rec-share-body">
+      <div class="rec-share-head">
+        <h2 id="rec-share-title" tabindex="-1" autofocus>发给朋友复盘</h2>
+        <button type="button" class="btn-text rec-share-close" id="rec-share-close" aria-label="关闭弹窗">关闭</button>
+      </div>
+
+      <div class="rec-share-field">
+        <span class="rec-share-label">打包范围</span>
+        <div class="rec-share-seg" role="group" aria-label="打包范围">
+          <button type="button" class="on" data-share-mode="clip" aria-pressed="true">自由选段（推荐，真无损秒切）</button>
+          <button type="button" data-share-mode="full" aria-pressed="false">整局录像</button>
+        </div>
+      </div>
+
+      <div class="rec-share-clip-panel" id="rec-share-clip-panel">
+        <div class="rec-share-slider-row">
+          <label for="rec-share-start-range">起点（秒）</label>
+          <input type="range" id="rec-share-start-range" min="0" max="{{ item.duration }}" step="1" value="0">
+          <input type="number" class="num" id="rec-share-start-num" min="0" max="{{ item.duration }}" step="1" value="0" aria-label="片段起点秒数">
+        </div>
+        <div class="rec-share-slider-row">
+          <label for="rec-share-length-range">时长（秒）</label>
+          <input type="range" id="rec-share-length-range" min="30" max="300" step="1" value="90">
+          <input type="number" class="num" id="rec-share-length-num" min="30" max="300" step="1" value="90" aria-label="片段时长秒数">
+        </div>
+        <p class="note rec-share-window" id="rec-share-window-text"></p>
+
+        {% if share_pack_events %}
+        <div class="rec-share-field">
+          <span class="rec-share-label">事件快捷定位</span>
+          <div class="rec-share-pills" id="rec-share-events">
+            {% for e in share_pack_events %}
+            <button type="button" class="rec-share-pill {{ e.css }}" data-share-ev-t="{{ e.t }}">{{ e.clock }} {{ e.label }}</button>
+            {% endfor %}
+          </div>
+          <p class="note rec-share-hint">事件仅作快捷参考，不准可随时拖动调整</p>
+        </div>
+        {% endif %}
+
+        <div class="rec-share-field">
+          <span class="rec-share-label">前后缓冲</span>
+          <div class="rec-share-pills" role="group" aria-label="前后缓冲">
+            <button type="button" class="rec-share-pill" data-share-pad="0" aria-pressed="false">0 秒</button>
+            <button type="button" class="rec-share-pill on" data-share-pad="15" aria-pressed="true">15 秒（推荐）</button>
+            <button type="button" class="rec-share-pill" data-share-pad="30" aria-pressed="false">30 秒</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="rec-share-field">
+        <span class="rec-share-label">画质与体积</span>
+        <div class="rec-share-seg" role="group" aria-label="画质与体积">
+          <button type="button" class="on" data-share-quality="lossless" aria-pressed="true">原画无损（推荐，秒级）</button>
+          <button type="button" data-share-quality="compact" aria-pressed="false">省流量 720p30（体积更小）</button>
+        </div>
+        <p class="note rec-share-estimate" id="rec-share-estimate"></p>
+      </div>
+
+      <p class="rec-share-privacy">打包文件已自动移除你的游戏名、本机路径、数据库名与平台账号摘要；但录像画面与声音仍可能包含游戏内聊天、浮窗或语音，请仅发给信任的队友。</p>
+
+      <div class="rec-share-progress-wrap" id="rec-share-progress-wrap" hidden>
+        <progress id="rec-share-progress" max="100" value="0"></progress>
+        <p class="note rec-share-status" id="rec-share-status" role="status" aria-live="polite"></p>
+        <p class="rec-share-error" id="rec-share-error" role="alert" hidden></p>
+      </div>
+
+      <div class="dialog-actions rec-share-actions">
+        <button type="button" class="btn rec-share-soft-btn" id="rec-share-reveal" hidden>在文件夹中显示</button>
+        <button type="button" class="btn rec-share-soft-btn" id="rec-share-cancel">取消</button>
+        <button type="button" class="btn btn-primary rec-share-soft-btn" id="rec-share-submit">选择保存位置并打包</button>
+      </div>
+    </div>
+  </dialog>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  // 记下看的是哪一局（整局和它的高光片段是同一张卡片）：回到列表时停在原来翻到的地方、滚到这一局（recordings.html）
+  try { sessionStorage.setItem("evo-rec-watched", {{ item.group | tojson }}); } catch (e) {}
+</script>
+<script src="{{ url_for('static', filename='recording_waveform.js', v=asset_tag) }}"></script>
+{% if duo_eligible %}
+<script src="{{ url_for('static', filename='recording_share_pack.js', v=asset_tag) }}"></script>
+{% endif %}
+<script>
+  (function () {
+    var video = document.getElementById("rec-video");
+    var box = document.getElementById("rec-timeline");
+    var track = document.getElementById("rec-track");
+    var trackWf = document.getElementById("rec-track-wf");
+    var wfStatusEl = document.getElementById("rec-wf-status");
+    var played = track.querySelector(".rec-played");
+    var head = track.querySelector(".rec-head-line");
+    var now = document.getElementById("rec-now");
+    var lead = parseFloat(box.dataset.lead) || 0;
+    var duration = parseFloat(box.dataset.duration) || 0;
+    var wfApi = window.EvoRecordingWaveform || null;
+    // 页面级共享波形状态：主时间轴、全片综合剪辑轨与局部微调条共用同一份峰值与未来音频模型叠加层（零重复抽流）
+    var wf = { status: "idle", data: null, overlays: null, candidates: null, request: null, raf: 0 };
+    var onWaveformPaint = null, onWaveformStatus = null;
+
+    function syncWaveformStatus() {
+      if (wfStatusEl) wfStatusEl.hidden = wf.status !== "loading";
+      if (onWaveformStatus) onWaveformStatus(wf.status);
+    }
+    function paintTrackWaveform() {
+      if (!wfApi || !trackWf) return;
+      var dur = length();
+      if (track.hidden || wf.status !== "ready" || !wf.data || !(dur > 0)) {
+        wfApi.clearWaveform(trackWf);
+        return;
+      }
+      wfApi.paintTimelineTrack(trackWf, {
+        wave: wf.data,
+        view: { lo: 0, hi: dur },
+        segments: [],
+        topZoneCss: 4,
+        overlays: wf.overlays,
+        candidates: wf.candidates
+      });
+    }
+    function paintAllWaveforms() {
+      paintTrackWaveform();
+      if (onWaveformPaint) onWaveformPaint(wf);
+    }
+    function scheduleWaveformPaint() {
+      if (!wfApi || wf.raf) return;
+      wf.raf = requestAnimationFrame(function () {
+        wf.raf = 0;
+        paintAllWaveforms();
+      });
+    }
+    function ensureWaveform() {
+      if (!wfApi || wf.status !== "idle" || !box.dataset.waveformUrl) return;
+      wf.status = "loading";
+      syncWaveformStatus();
+      var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      // 刷新和前进/后退时，旧页面的取消通知可能比新请求更晚到达。
+      var id = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (n) {
+        return n.toString(16).padStart(2, "0");
+      }).join("");
+      var url = new URL(box.dataset.waveformUrl, location.href);
+      url.searchParams.set("request_id", id);
+      wf.request = { id: id, ctrl: ctrl };
+      var opts = { headers: { "X-Evo-Fetch": "1" }, cache: "no-store" };
+      if (ctrl) opts.signal = ctrl.signal;
+      fetch(url, opts)
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (!wf.request || wf.request.id !== id) return;
+          wf.request = null;
+          if (!data || !data.ok) {
+            wf.status = data && data.reason === "cancelled" ? "idle" : "unavailable";
+            wf.data = null;
+            syncWaveformStatus();
+            scheduleWaveformPaint();
+            return;
+          }
+          var peaks = wfApi.decodePeaksBase64(data.peaks);
+          var step = parseFloat(data.step);
+          var dur = parseFloat(data.duration);
+          if (!peaks || !(step > 0)) {
+            wf.status = "unavailable";
+            wf.data = null;
+            syncWaveformStatus();
+            scheduleWaveformPaint();
+            return;
+          }
+          wf.data = { peaks: peaks, step: step, duration: isFinite(dur) && dur > 0 ? dur : peaks.length * step };
+          wf.status = "ready";
+          syncWaveformStatus();
+          scheduleWaveformPaint();
+        })
+        .catch(function () {
+          if (!wf.request || wf.request.id !== id) return;
+          wf.request = null;
+          wf.status = "unavailable";
+          wf.data = null;
+          syncWaveformStatus();
+          scheduleWaveformPaint();
+        });
+    }
+    function cancelWaveform() {
+      if (wf.status !== "loading") return;
+      wf.status = "idle";
+      var id = wf.request.id, ctrl = wf.request.ctrl;
+      wf.request = null;
+      if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+      syncWaveformStatus();
+      if (box.dataset.waveformCancelUrl && navigator.sendBeacon) {
+        var body = new FormData();
+        body.append("token", box.dataset.token);
+        body.append("v", box.dataset.v);
+        body.append("request_id", id);
+        try { navigator.sendBeacon(box.dataset.waveformCancelUrl, body); } catch (e) {}
+      }
+    }
+    var trackWidth = track.clientWidth, lastNow = now ? now.textContent : "";
+    var resizeObserver = null, themeObserver = null;
+    function clock(s) {
+      s = Math.max(0, Math.floor(s));
+      var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+      return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
+    }
+    function length() { return isFinite(video.duration) && video.duration > 0 ? video.duration : duration; }
+    function jump(t, play) {
+      video.currentTime = Math.max(0, Math.min(t, length() - 0.1));
+      if (play) video.play().catch(function () {});
+    }
+    // 播放的位置：已放过的一段（scaleX）和竖线（translate3d，避免触发重排）；拖的时候画手指着的位置，不画播放器的
+    var drag = null, scrubWant = null, onPaint = null;
+    function paintAt(t) {
+      var f = length() ? Math.max(0, Math.min(1, t / length())) : 0;
+      if (trackWidth <= 0) trackWidth = track.clientWidth;
+      var w = trackWidth;
+      played.style.transform = "scaleX(" + f + ")";
+      head.style.transform = "translate3d(" + (f * w) + "px, 0, 0)";
+      var label = clock(t);
+      if (label !== lastNow) { lastNow = label; now.textContent = label; }
+      if (onPaint) onPaint(t);
+    }
+    function paint() { paintAt(scrubWant !== null ? scrubWant : video.currentTime); }
+    function onTrackResize() {
+      if (track.clientWidth > 0) trackWidth = track.clientWidth;
+      paint();
+      scheduleWaveformPaint();
+    }
+    function attachObservers() {
+      if (typeof ResizeObserver === "function") {
+        if (!resizeObserver) {
+          resizeObserver = new ResizeObserver(onTrackResize);
+          resizeObserver.observe(box);
+          resizeObserver.observe(track);
+        }
+      } else {
+        window.addEventListener("resize", onTrackResize);
+      }
+      if (typeof MutationObserver === "function" && !themeObserver) {
+        themeObserver = new MutationObserver(scheduleWaveformPaint);
+        themeObserver.observe(document.documentElement, {
+          attributes: true, attributeFilter: ["data-theme"]
+        });
+      }
+    }
+    function detachObservers() {
+      if (wf.raf) { cancelAnimationFrame(wf.raf); wf.raf = 0; }
+      if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+      else window.removeEventListener("resize", onTrackResize);
+      if (themeObserver) { themeObserver.disconnect(); themeObserver = null; }
+    }
+    window.addEventListener("pagehide", function () { cancelWaveform(); detachObservers(); });
+    window.addEventListener("pageshow", function (e) {
+      if (e.persisted) { attachObservers(); onTrackResize(); ensureWaveform(); }
+    });
+    attachObservers();
+    function scrubVideo(t) {
+      var clamped = Math.max(0, Math.min(t, Math.max(0, length() - 0.05)));
+      scrubWant = clamped;
+      paintAt(clamped);
+      if (!video.seeking) video.currentTime = clamped;
+    }
+    function endScrub() {
+      var finalT = scrubWant;
+      scrubWant = null;
+      if (finalT !== null && Math.abs(finalT - video.currentTime) > 0.05) video.currentTime = finalT;
+      if (finalT !== null) paintAt(finalT);
+    }
+    video.addEventListener("timeupdate", paint);
+    video.addEventListener("seeked", function () {
+      if (scrubWant !== null && Math.abs(scrubWant - video.currentTime) > 0.05) video.currentTime = scrubWant;
+      paint();
+    });
+    video.addEventListener("loadedmetadata", function () {
+      trackWidth = track.clientWidth;
+      if (box.dataset.start) jump(parseFloat(box.dataset.start), false);
+      paint();
+      scheduleWaveformPaint();
+    });
+    ensureWaveform();
+    // 点事件（时间轴上的标记、下面的列表）：从它前几秒开始放
+    document.querySelectorAll(".rec-mark, .rec-event").forEach(function (b) {
+      b.addEventListener("click", function (e) {
+        e.stopPropagation();
+        jump(parseFloat(b.dataset.t) - lead, true);
+      });
+    });
+    // 点时间轴的空白处：跳到那里
+    function timeAt(x) {
+      var r = track.getBoundingClientRect();
+      return Math.max(0, Math.min(1, (x - r.left) / r.width)) * length();
+    }
+    track.addEventListener("click", function (e) {
+      if (track.dataset.dragged) { delete track.dataset.dragged; return; }  // 刚拖完松手，不算点
+      jump(timeAt(e.clientX), !video.paused);
+    });
+    // 拖时间轴（2026-11-21 用户要的）：按住移动超过 4 像素才算拖（只点一下照旧是点：标记从事件前几秒放，空白处跳过去）。
+    // 拖的时候先暂停，竖线、"已放过"和中间的时间跟着手走，画面也跟着换（上一次跳完了才跳下一次，免得一直解码跟不上）；
+    // 松手跳到那里，原来在放就接着放。拖出时间轴外也照样跟着（按住时把指针"抓"在时间轴上）
+    track.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0 || !length()) return;
+      drag = { id: e.pointerId, x: e.clientX, t: timeAt(e.clientX), moved: false, playing: !video.paused };
+    });
+    track.addEventListener("pointermove", function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      if (!drag.moved) {
+        if (Math.abs(e.clientX - drag.x) < 4) return;
+        drag.moved = true;
+        track.setPointerCapture(e.pointerId);
+        track.classList.add("dragging");
+        video.pause();
+      }
+      drag.t = timeAt(e.clientX);
+      scrubVideo(drag.t);
+    });
+    function endDrag(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var done = drag;
+      drag = null;
+      if (!done.moved) return;
+      track.classList.remove("dragging");
+      track.dataset.dragged = "1";  // 松手后浏览器还会补一个 click，跳过它
+      setTimeout(function () { delete track.dataset.dragged; }, 0);
+      scrubWant = null;
+      jump(done.t, done.playing);
+      paintAt(done.t);
+    }
+    track.addEventListener("pointerup", endDrag);
+    track.addEventListener("pointercancel", endDrag);
+{% include "_recordings_watch_edit_render.html" %}
+{% include "_recordings_watch_edit_preview.html" %}
+
+{% include "_recordings_watch_edit_drag.html" %}
+{% include "_recordings_watch_edit_keys.html" %}
+{% include "_recordings_watch_merge.html" %}
+    // 保存高光：要几秒（整局里找关键帧、一段一段地切），按钮先变成"正在保存…"，不让再点
+    var save = document.getElementById("rec-save-clips");
+    if (save) save.addEventListener("submit", function () {
+      var b = save.querySelector("button");
+      b.disabled = true;
+      b.textContent = "正在保存…";
+      save.setAttribute("aria-busy", "true");
+    });
+    function releaseVideo() {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+    // 此处有意为之 面板动态页已设 no-store 禁用 BFCache 离开时直接释放解码缓冲无需恢复
+    window.addEventListener("pagehide", releaseVideo);
+    // 删除：先确认；删之前先让播放器放开文件（正在播放的文件 Windows 删不掉）
+    var del = document.getElementById("rec-delete");
+    del.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var ok = await window.evoConfirm({
+        title: "删除录像",
+        message: del.dataset.confirm,
+        confirmText: "删除",
+        danger: true
+      });
+      if (!ok) return;
+      releaseVideo();
+      del.submit();
+    });
+  })();
+</script>
+{% endblock %}

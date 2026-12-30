@@ -1,0 +1,111 @@
+"""排位段位（规则在 config/ranks.json）：段位名、哪些段位分段、把"段位 + 段 + 段内进度"换算成一条连续的分数线。
+
+面板（走势图、段位卡片）和经验值页识别（由"下一段位"推当前段位）都从这里取，不各写一份。
+只用标准库：面板和托盘程序也会导入它，不能带上识别引擎（见 tests/test_light.py）。
+"""
+
+import json
+from functools import lru_cache
+
+import game_lang
+from paths import CONFIG_DIR
+
+_CFG = json.loads((CONFIG_DIR / "ranks.json").read_text(encoding="utf-8"))
+DIVISIONS = _CFG["divisions"]  # 每个段位里的段从低到高：IV → I
+TIERS = [t["name"] for t in _CFG["tiers"]]  # 段位从低到高（简体，存进数据库、面板上显示的就是这些名字）
+_BY_NAME = {t["name"]: t for t in _CFG["tiers"]}
+
+
+@lru_cache(maxsize=None)
+def tier_names(lang=None):
+    """游戏画面上的段位名 → 简体段位名（读大厅、经验值页用）。简体就是段位名本身；
+    别的语言写在 config/lang/<语言>.json 的 "ranks.json" → "names"（如 {"Diamond": "钻石"}）。"""
+    if lang in (None, game_lang.DEFAULT):
+        return {t: t for t in TIERS}
+    names = game_lang.load("ranks.json", lang).get("names")
+    if not names:
+        raise ValueError(f"config/lang/{lang}.json 里没有段位名（ranks.json → names）")
+    return game_lang.aliases(names)
+
+
+def has_divisions(tier):
+    """这个段位分不分段（大师、猎杀者不分）。"""
+    return "starts" in _BY_NAME[tier]
+
+
+def rank_name(tier, division):
+    """面板上显示的段位名：钻石 II；不分段的只写段位名（大师）。"""
+    return f"{tier} {division}" if division and has_divisions(tier) else tier
+
+
+def score(tier, division, progress):
+    """换算成连续的分数（用来画走势图）：这一段的起点 + 段内进度。读不全或对不上返回 None。
+    不分段的段位（大师）：进度比起点小，就当作超出起点的部分；否则当作总分（还没见过样本，见 config/ranks.json）。"""
+    if tier not in _BY_NAME or progress is None:
+        return None
+    t = _BY_NAME[tier]
+    if not has_divisions(tier):
+        return progress if progress >= t["start"] else t["start"] + progress
+    if division not in DIVISIONS:
+        return None
+    return t["starts"][DIVISIONS.index(division)] + progress
+
+
+def rank_at(total):
+    """score 反过来：连续分数 → (段位, 段, 段内进度)，如 6989 → ("黄金", "III", 739)。
+    只算分段的段位：到了大师（不分段，分数写法还没核实）、比最低一段还低都返回 None（大厅校准补段位时用，见 calibration.py）。"""
+    found = None
+    for t in _CFG["tiers"]:
+        if not has_divisions(t["name"]):
+            return None if total >= t["start"] else found
+        for start, division in zip(t["starts"], DIVISIONS):
+            if total >= start:
+                found = (t["name"], division, total - start)
+    return found
+
+
+def neighbor_divisions(tier, division):
+    """同一个段位里和 division 挨着的段（白银 III → II、IV）。不分段的、读不全的返回空列表。"""
+    if tier not in _BY_NAME or not has_divisions(tier) or division not in DIVISIONS:
+        return []
+    i = DIVISIONS.index(division)
+    return [DIVISIONS[j] for j in (i - 1, i + 1) if 0 <= j < len(DIVISIONS)]
+
+
+def misread_division(tier, division, progress, expected):
+    """经验值页读到的段位和按前后推出来的总分 expected 比：同一个段位、段正好差一段、段内进度一样 → 是段数读错了
+    （"▶ 白银 Ⅱ"读成"ⅡI"，当前段位往回推成白银 IV；2026-12-01 日志 SYWKJG，白银 III 的 8 局全错），返回应该是哪一段；
+    对得上、差得不是这样（升段奖励、降段保护、中间有没记下的局）都返回 None。只看分段的段位。"""
+    near = neighbor_divisions(tier, division)
+    if expected is None or progress is None or not near:
+        return None
+    got = rank_at(expected)
+    if got is None or got[0] != tier or got[2] != progress or got[1] not in near:
+        return None
+    return got[1]
+
+
+def division_size(tier, division):
+    """这一段满分多少（白银 II：750）= 分数线上下一段的起点 - 这一段的起点。不分段的、读不全的、最高一段返回 None。"""
+    start = score(tier, division, 0)
+    if start is None or not has_divisions(tier):
+        return None
+    above = [s for s, _ in boundaries() if s > start]
+    return min(above) - start if above else None
+
+
+def boundaries():
+    """分数线上每一段的起点，从低到高：[(分数, "钻石 IV"), ..., (16000, "大师")]。
+    几个段位起点相同时（大师和猎杀者）只留低的那个。"""
+    out = []
+    for t in _CFG["tiers"]:
+        if has_divisions(t["name"]):
+            out += [(s, rank_name(t["name"], d)) for s, d in zip(t["starts"], DIVISIONS)]
+        else:
+            out.append((t["start"], t["name"]))
+    seen, unique = set(), []
+    for s, name in out:
+        if s not in seen:
+            seen.add(s)
+            unique.append((s, name))
+    return sorted(unique)

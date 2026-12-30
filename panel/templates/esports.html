@@ -1,0 +1,897 @@
+{% extends "base.html" %}
+{% from "_esports_follow.html" import star, follow_dialog %}
+{% from "_esports_nav.html" import esports_nav %}
+{% from "_esports_recommend.html" import recommend_dialog %}
+{% block title %}电竞 · Evo{% endblock %}
+
+{# "电竞"页面（panel_esports.py，2026-11-17 用户定的；0.6.0、0.6.1 里叫"赛事"）：正在进行（卡片）、主播（名单里开直播的选手）、即将开始、最近结束（一行一场）。
+   赛程是开发者手动维护的 esports.json；"几位选手在播"晚一点才到（下面的脚本问 /esports/live），位置先留好，不让卡片跳 #}
+
+{# 即将开始、最近结束的一行：日期和钟点、名称和阶段、队伍数、右边一句话。
+   即将开始的（watch）右边换成"看名单和直播"按钮（2026-11-17 用户要求：没开始也能点进去，赛前练习、打排位也值得看）；
+   描边的按钮，比正在进行的红色"看直播"低一级。按钮上的字每行一样，所以读屏软件念的名字里带上赛事名和时间 #}
+{% macro row(e, note, watch=false) %}
+<li class="es-row">
+  <div>
+    <div class="es-row-day">{{ e.day }} {{ e.weekday }}</div>
+    <time class="es-row-time num" datetime="{{ e.start }}">{{ e.time }}</time>
+  </div>
+  <div class="es-row-main">
+    <div class="es-row-name es-ell">{{ e.name }}</div>
+    <div class="es-row-sub es-ell">{{ e.type }}{% if e.stage %} · {{ e.stage }}{% endif %}</div>
+  </div>
+  <div class="es-row-teams"><span class="num">{{ e.teams }}</span> 支队伍</div>
+  <div class="es-row-note">
+    {%- if watch %}<a class="btn es-row-btn" href="{{ url_for('esports.watch', event_id=e.id) }}"
+       aria-label="看名单和直播：{{ e.name }}，{{ e.day }} {{ e.time }} 开始">{{ note }}</a>
+    {%- else %}{{ note }}{% endif -%}
+  </div>
+</li>
+{% endmacro %}
+
+{% block content %}
+{# 左边一栏子页（赛事和直播 / 训练赛积分，_esports_nav.html），下面的内容都在右边那一列 #}
+<div class="es-layout">
+{{ esports_nav('live') }}
+<div class="es-main">
+{% if not loaded %}
+{% if refreshing %}
+<div id="es-boot-skel" class="es-main" aria-busy="true" aria-label="正在加载赛程">
+  <section class="es-section">
+    <div class="es-section-head es-live-head"><h2>正在进行</h2><span class="es-count" role="status">正在获取赛程…</span></div>
+    <div class="es-live-grid">
+      {% for _ in range(2) %}
+      <article class="card es-card es-skel-card" aria-hidden="true">
+        <div class="es-card-top"><span class="es-skel es-skel-pill"></span><span class="es-skel es-skel-pill"></span></div>
+        <div class="es-skel es-skel-line w-lg"></div>
+        <div class="es-skel es-skel-line w-md"></div>
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+  <section class="es-section">
+    <div class="es-section-head"><h2>主播</h2></div>
+    <ul class="es-st-grid">
+      {% for _ in range(8) %}
+      <li>
+        <div class="card es-st es-skel-card" aria-hidden="true">
+          <span class="es-skel es-skel-avatar"></span>
+          <span class="es-st-main"><span class="es-skel es-skel-line w-md"></span><span class="es-skel es-skel-line w-sm"></span></span>
+          <span class="es-skel es-skel-pill"></span>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+</div>
+{% endif %}
+<section class="card empty-card es-boot-error" id="es-boot-error" role="status"{% if refreshing %} hidden{% endif %}>
+  <p class="es-empty-title">赛事信息没有读到</p>
+  <p class="small"><span id="es-boot-err-text">可能是网络连不上。</span><a class="text-link" href="{{ url_for('esports.page') }}">再试一次</a></p>
+</section>
+{% else %}
+{% if stale %}
+<div class="banner-info" role="status">
+  <span class="grow">这次没连上，下面是{{ read_at }}读到的赛程，可能不是最新的。</span>
+  <a class="banner-link" href="{{ url_for('esports.page') }}">再试一次</a>
+</div>
+{% endif %}
+
+{# 关注没保存上、满了：在这里说一句，几秒后自己收起来 #}
+<div class="banner-info" id="es-fav-msg" role="status" hidden><span class="grow" id="es-fav-msg-text"></span></div>
+
+{# 我关注的（2026-11-20 用户要的，放在最上面单独一块；没关注任何人时不显示）：
+   - 关注的主播的卡片：就是下面"主播"一块里的那几张，由脚本挪上来（在播的排前面），不画两遍
+   - 关注了、但不开直播的选手：一排小标签（"主播"一块里没有他们）
+   - 正在进行、即将开始的赛事里有关注的人参赛的那几场，写着是哪几位，点了进看直播页先看他
+   右上角的开关：关注的主播开播时用 Windows 通知提醒（托盘里的 Evo 在后台查，第一次关注时问过一次）。
+   内容都由下面的脚本照 window.evoFollow 的数据画：关注、取消以后不用重新打开页面 #}
+<section class="es-section es-fav" id="es-fav" aria-labelledby="h-es-fav" hidden>
+  <div class="es-section-head">
+    <h2 id="h-es-fav">我关注的</h2>
+    <span class="es-count" id="es-fav-count"></span>
+    <span class="es-fav-notify">
+      <span id="es-fav-notify-name">开播时通知我</span>
+      <button type="button" class="switch" id="es-fav-notify" role="switch" aria-checked="false" aria-labelledby="es-fav-notify-name"
+              title="关注的主播开播时用 Windows 通知提醒。打开以后 Evo 每 5 分钟向直播平台问一次，只问你关注的主播；Apex 开着时不问">
+        <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+        <span class="switch-state" aria-hidden="true">已关闭</span>
+      </button>
+    </span>
+  </div>
+  <ul class="es-st-grid" id="es-fav-grid" hidden></ul>
+  <ul class="es-fav-idle" id="es-fav-idle" aria-label="关注了、不开直播的选手" hidden></ul>
+  <p class="es-fav-hint" id="es-fav-hint" hidden>关注的人现在不在名单里（可能换了名单），等他们回来会重新出现。</p>
+  <div id="es-fav-events-box" hidden>
+    <h3 class="es-fav-sub" id="h-es-fav-events">关注的选手有比赛</h3>
+    <ul class="card es-list" id="es-fav-events" aria-labelledby="h-es-fav-events"></ul>
+  </div>
+</section>
+
+<section class="es-section" aria-labelledby="h-es-live">
+  <div class="es-section-head es-live-head">
+    <h2 id="h-es-live">正在进行</h2>
+    {# 推荐主播（2026-12-08，反馈版 #136，用户定的位置："赛事管理员：毛毛"的左边）：弹窗在 _esports_recommend.html，
+       赛管在后台审。有主播名单（下面"主播"一块）时才有，和弹窗一样 #}
+    {% if streamers %}
+    <button type="button" class="btn-text es-rec-btn" data-recommend aria-haspopup="dialog">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>推荐主播</button>
+    {% endif %}
+    <span class="es-admin">赛事管理员：毛毛</span>
+  </div>
+  {% if live %}
+  <div class="es-live-grid">
+    {% for e in live %}
+    <article class="card es-card" aria-labelledby="es-name-{{ loop.index }}">
+      <div class="es-card-top">
+        <span class="es-live-tag"><span class="es-live-dot" aria-hidden="true"></span>进行中</span>
+        <span class="es-tag">{{ e.type }}</span>
+        <span class="es-when">{{ e.day }} <time class="num" datetime="{{ e.start }}">{{ e.time }}</time> 开始</span>
+      </div>
+      <div>
+        <h3 id="es-name-{{ loop.index }}">{{ e.name }}</h3>
+        <p class="es-card-sub">{{ e.sub }}</p>
+      </div>
+      <div class="es-card-foot">
+        {# 一句完整的话（"12 位选手在播"），到了以后读屏软件念一次；不只放一个数字 #}
+        <span class="es-count" role="status" aria-atomic="true" data-es-count="{{ e.id }}">正在看谁在播…</span>
+        <a class="watch-btn" href="{{ url_for('esports.watch', event_id=e.id) }}">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"></path></svg>看直播
+        </a>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="card es-none">现在没有正在进行的赛事{% if upcoming %}，下一场 {{ upcoming[0].day }} <span class="num">{{ upcoming[0].time }}</span> 开始{% endif %}。</p>
+  {% endif %}
+</section>
+
+
+{# 主播（2026-11-19 用户要的：除了比赛，也列主播的日常直播）。列的是名单里所有开直播的选手，后面接赛程文件里另外加的主播；
+   一位都没有就没有这一块。卡片框默认直接渲染并显示骨架脉冲，谁在播由脚本优先流式消费 /esports/live-stream（失败回退 /esports/live）
+   原地点亮，查询期间不自动重排跳动。只在打开这一页、点"刷新"时查，不定时查。平台一直写在名字下面 #}
+{% if streamers %}
+<section class="es-section" aria-labelledby="h-es-streamers">
+  <div class="es-section-head">
+    <h2 id="h-es-streamers">主播</h2>
+    <span class="es-count" id="es-st-count" role="status" aria-atomic="true">正在看谁在播…</span>
+    <span class="es-st-tools">
+      <input type="search" class="es-st-search" id="es-st-search" placeholder="搜索主播、队伍、平台…" aria-label="搜索主播" autocomplete="off" spellcheck="false">
+      <button type="button" class="es-st-tool" id="es-st-only-live" aria-pressed="false">只看开播</button>
+      <button type="button" class="es-st-tool" id="es-st-pin-live">开播置顶</button>
+      <button type="button" class="btn-text es-st-refresh" id="es-st-refresh">刷新</button>
+    </span>
+  </div>
+  <p class="card es-none" id="es-st-none" hidden>现在没有人在播。</p>
+  <ul class="es-st-grid" id="es-st-grid">
+    {% for s in streamers %}
+    <li>
+      <button type="button" class="es-st-pick" data-pick="{{ s.id }}" aria-pressed="false" aria-label="选择 {{ s.name }} 加入多视角" title="加入多视角"><span class="es-st-pick-dot" aria-hidden="true"></span></button>
+      {# 右边的星星：关注（和卡片这个链接并排，不放在链接里面） #}
+      {{ star(s.id, s.name, "es-st-star") }}
+      <a class="card es-st" href="{{ s.watch }}" data-streamer="{{ s.id }}" data-name="{{ s.name }}" data-initial="{{ s.initial }}"
+         data-team="{{ s.team }}" data-platform="{{ s.platform_name }}" data-watch="{{ s.watch }}" data-room="{{ s.url }}">
+        <span class="es-avatar es-st-avatar" data-avatar aria-hidden="true">{{ s.initial }}</span>
+        <span class="es-st-main">
+          <span class="es-st-top"><span class="es-st-name es-ell">{{ s.name }}</span>{% if s.team %}<span class="es-st-team es-ell">{{ s.team }}</span>{% endif %}</span>
+          <span class="es-st-sub"><span class="es-dot pf-{{ s.platform }}" aria-hidden="true"></span><span class="es-st-plat">{{ s.platform_name }}</span><span class="es-st-title es-ell" data-title></span></span>
+        </span>
+        <span class="es-st-state es-st-skel" data-state><span class="es-skel es-skel-pill" aria-hidden="true"></span></span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  <div class="card es-pick-bar" id="es-pick-bar" role="region" aria-label="多视角选择栏" hidden>
+    <span class="es-pick-info">已选 <span class="num"><span id="es-pick-count">0</span><span class="es-pick-max"> / 9</span></span> 位</span>
+    <span class="es-pick-hint" id="es-pick-hint" role="status" aria-live="polite" hidden></span>
+    <button type="button" class="btn-text es-pick-clear" id="es-pick-clear">清空</button>
+    <a id="es-pick-go" class="watch-btn es-pick-go" href="/esports/custom/watch">进入多视角</a>
+  </div>
+</section>
+{% endif %}
+
+{% if upcoming %}
+<section class="es-section" aria-labelledby="h-es-upcoming">
+  <h2 id="h-es-upcoming">即将开始</h2>
+  <ul class="card es-list">
+    {% for e in upcoming %}{{ row(e, "看名单和直播", watch=true) }}{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if recent %}
+<section class="es-section" aria-labelledby="h-es-recent">
+  <h2 id="h-es-recent">最近结束</h2>
+  <ul class="card es-list es-ended">
+    {% for e in recent %}{{ row(e, "已结束") }}{% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<p class="es-foot">赛事、队伍和每位选手的直播间由 Evo 统一维护。</p>
+{% endif %}
+</div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+{% if not loaded and refreshing %}
+<script>
+  (function () {
+    var skel = document.getElementById("es-boot-skel"), errBox = document.getElementById("es-boot-error");
+    var errText = document.getElementById("es-boot-err-text"), started = Date.now(), url = "{{ url_for('esports.bootstrap') }}";
+    var pageSignal = window.__evoPageSignal || null, pollTimer = null, disposed = false;
+    function isStopped() { return disposed || !!(pageSignal && pageSignal.aborted); }
+    if (Array.isArray(window.__evoPageCleanup)) {
+      window.__evoPageCleanup.push(function () {
+        disposed = true;
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      });
+    }
+    function fail(msg) {
+      if (isStopped()) return;
+      if (skel) skel.hidden = true;
+      if (msg && errText) errText.textContent = String(msg).replace(/[。.]+$/, "") + "。";
+      if (errBox) errBox.hidden = false;
+    }
+    function poll() {
+      if (isStopped()) return;
+      if (Date.now() - started >= 25000) { fail("加载超时"); return; }
+      var opts = { cache: "no-store" };
+      if (pageSignal) opts.signal = pageSignal;
+      fetch(url, opts)
+        .then(function (r) { return r.json(); })
+        .then(function (r) {
+          if (isStopped()) return;
+          if (r && r.loaded) { location.reload(); return; }
+          if (!r || !r.refreshing) { fail(r && r.error); return; }
+          pollTimer = setTimeout(poll, 1200);
+        })
+        .catch(function (e) {
+          if (isStopped() || (e && e.name === "AbortError")) return;
+          fail("可能是网络连不上");
+        });
+    }
+    pollTimer = setTimeout(poll, 1200);
+  })();
+</script>
+{% endif %}
+{% if loaded %}
+{{ follow_dialog(follow) }}
+{% if streamers %}{{ recommend_dialog(rec) }}{% endif %}
+<script>
+  // "我关注的"一块：照 window.evoFollow 的数据画（关注的主播的卡片由下面"主播"的脚本挪上来，window.esRegroup）
+  (function () {
+    var F = window.evoFollow, cfg = F.state;
+    function $(id) { return document.getElementById(id); }
+    function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
+    var section = $("es-fav"), idle = $("es-fav-idle"), box = $("es-fav-events-box"), list = $("es-fav-events");
+    var sw = $("es-fav-notify"), msg = $("es-fav-msg"), hideMsg = null, disposed = false;
+    if (Array.isArray(window.__evoPageCleanup)) {
+      window.__evoPageCleanup.push(function () {
+        disposed = true;
+        clearTimeout(hideMsg);
+        hideMsg = null;
+        if (window.esFavRender === render) window.esFavRender = null;
+      });
+    }
+    function eventRow(e) {
+      var live = e.state === "live", li = el("li", "es-row es-fav-row");
+      var when = el("div"), time = el("time", "es-row-time num", e.time);
+      time.dateTime = e.start;
+      if (live) {
+        var tag = el("span", "es-live-tag");
+        tag.append(el("span", "es-live-dot"), "进行中");
+        when.append(tag);
+      } else {
+        when.append(el("div", "es-row-day", e.day + " " + e.weekday), time);
+      }
+      var main = el("div", "es-row-main");
+      main.append(el("div", "es-row-name es-ell", e.name), el("div", "es-row-sub es-ell", e.type + (e.stage ? " · " + e.stage : "")));
+      var who = el("div", "es-fav-who es-ell", "关注的：" + e.names.join("、"));
+      who.title = e.names.join("、");
+      var note = el("div", "es-row-note"), go = el("a", live ? "watch-btn" : "btn es-row-btn", live ? "看直播" : "看名单和直播");
+      go.href = e.watch;
+      go.setAttribute("aria-label", (live ? "看直播：" : "看名单和直播：") + e.name + "，有你关注的 " + e.names.join("、")
+                                    + (live ? "，进行中" : "，" + e.day + " " + e.time + " 开始"));
+      note.append(go);
+      li.append(when, main, who, note);
+      return li;
+    }
+    function render() {
+      if (disposed) return;
+      section.hidden = cfg.ids.length === 0;
+      var on = cfg.notify === true;
+      sw.setAttribute("aria-checked", on ? "true" : "false");
+      sw.querySelector(".switch-state").textContent = on ? "已开启" : "已关闭";
+      idle.replaceChildren.apply(idle, cfg.idle.map(function (p) {
+        var li = el("li", "es-fav-chip");
+        li.append(el("span", "es-fav-chip-name", p.name));
+        if (p.team) li.append(el("span", "es-fav-chip-team", p.team));
+        li.append(el("span", "es-fav-chip-note", "不直播"), F.star(p.id, p.name));
+        return li;
+      }));
+      idle.hidden = cfg.idle.length === 0;
+      list.replaceChildren.apply(list, cfg.events.map(eventRow));
+      box.hidden = cfg.events.length === 0;
+      if (window.esRegroup) window.esRegroup();
+      var shown = document.querySelectorAll("#es-fav-grid > li").length + cfg.idle.length;
+      $("es-fav-count").textContent = shown ? "关注了 " + shown + " 位" : "";
+      $("es-fav-hint").hidden = cfg.ids.length === 0 || shown > 0;
+    }
+    sw.addEventListener("click", function () {
+      sw.disabled = true;
+      F.setNotify(cfg.notify !== true).then(function () { sw.disabled = false; });
+    });
+    F.onChange(render);
+    F.onFail(function (text) {
+      if (disposed) return;
+      $("es-fav-msg-text").textContent = text;
+      msg.hidden = false;
+      clearTimeout(hideMsg);
+      hideMsg = setTimeout(function () { msg.hidden = true; }, 8000);
+    });
+    window.esFavRender = render;
+    render();
+  })();
+</script>
+{% endif %}
+{% if live or streamers %}
+<script>
+  // 流式查开播状态 优先 /esports/live-stream NDJSON 逐批原地点亮 不支持或失败回退 /esports/live
+  (function () {
+    var streamUrl = "{{ url_for('esports.live_stream') }}";
+    var fallbackUrl = "{{ url_for('esports.live') }}";
+    var slots = document.querySelectorAll("[data-es-count]");
+    function showEvent(el, info, isFinal) {
+      el.textContent = "";
+      if (info && info.live > 0) {
+        var n = document.createElement("span");
+        n.className = "num";
+        n.textContent = info.live;
+        el.append(n, " 位选手在播");
+      } else if (info && info.unknown === 0 && (info.total === 0 || info.checked === info.total)) {
+        el.textContent = "现在没人在播";
+      } else if (!isFinal && info && (info.checked === undefined || info.checked < info.total)) {
+        el.textContent = "正在看谁在播…";
+      } else {
+        el.textContent = "没查到谁在播";
+      }
+    }
+    function updateEvents(events, isFinal) {
+      slots.forEach(function (el) {
+        showEvent(el, events ? events[el.dataset.esCount] : null, !!isFinal);
+      });
+    }
+
+    var grid = document.getElementById("es-st-grid"), favGrid = document.getElementById("es-fav-grid");
+    var favSection = document.getElementById("es-fav"), searchInput = document.getElementById("es-st-search");
+    var none = document.getElementById("es-st-none"), count = document.getElementById("es-st-count");
+    var btnRefresh = document.getElementById("es-st-refresh"), btnOnly = document.getElementById("es-st-only-live");
+    var btnPin = document.getElementById("es-st-pin-live");
+    var pickBar = document.getElementById("es-pick-bar"), pickCount = document.getElementById("es-pick-count");
+    var pickHint = document.getElementById("es-pick-hint"), pickClear = document.getElementById("es-pick-clear");
+    var pickGo = document.getElementById("es-pick-go"), mainRoot = document.querySelector(".es-main");
+    var pageSignal = window.__evoPageSignal || null;
+    var activeReader = null, rafId = 0, searchTimer = null, pickHintTimer = null, disposed = false;
+    var cardById = new Map(), cards = [], searchTextById = new Map(), failedAvatars = new Set();
+    var MAX_PICK = 9, PICK_KEY = "evo-esports-custom-ids", pickedIds = [];
+    function collectCards(list) {
+      if (!list) return;
+      Array.prototype.forEach.call(list.querySelectorAll(".es-st"), function (c) {
+        var id = c.dataset.streamer;
+        if (id && !cardById.has(id)) { cardById.set(id, c); cards.push(c); }
+      });
+    }
+    collectCards(favGrid);
+    collectCards(grid);
+    function buildSearchText(card, liveTitle) {
+      var parts = [card.dataset.name || "", card.dataset.team || "", card.dataset.platform || ""];
+      if (liveTitle) parts.push(liveTitle);
+      return parts.join(" ").toLowerCase();
+    }
+    cards.forEach(function (card) {
+      searchTextById.set(card.dataset.streamer, buildSearchText(card, ""));
+    });
+    var known = {}, seenIds = {}, lastEvents = null, lastChecked = null, finished = false, onlyLive = false, activeRun = 0, sawAny = false;
+    var pendingStreamers = Object.create(null), pendingEvents = null, hasPending = false, lastCountKey = "", searchTerms = [];
+    var extIcon = (function () {
+      var ns = "http://www.w3.org/2000/svg";
+      var svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("width", "14");
+      svg.setAttribute("height", "14");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "2");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+      svg.setAttribute("aria-hidden", "true");
+      ["M14 4h6v6M20 4l-9 9", "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"].forEach(function (d) {
+        var p = document.createElementNS(ns, "path");
+        p.setAttribute("d", d);
+        svg.appendChild(p);
+      });
+      return svg;
+    })();
+    function isAborted() { return disposed || !!(pageSignal && pageSignal.aborted); }
+    function cancelReader(reader) {
+      if (!reader) return;
+      try { Promise.resolve(reader.cancel()).catch(function () {}); } catch (_) {}
+    }
+    function fetchOpts() {
+      var o = { cache: "no-store" };
+      if (pageSignal) o.signal = pageSignal;
+      return o;
+    }
+    if (Array.isArray(window.__evoPageCleanup)) {
+      window.__evoPageCleanup.push(function () {
+        disposed = true;
+        activeRun++;
+        if (activeReader) {
+          cancelReader(activeReader);
+          activeReader = null;
+        }
+        if (rafId) {
+          if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        clearTimeout(searchTimer); searchTimer = null;
+        clearTimeout(pickHintTimer); pickHintTimer = null;
+        if (window.esRegroup === regroup) window.esRegroup = null;
+      });
+    }
+    function followed(card) { return !!window.evoFollow && window.evoFollow.has(card.dataset.streamer); }
+    function minutes(since) { return since ? Math.max(0, Math.floor((Date.now() / 1000 - since) / 60)) : null; }
+    function el(cls, text) { var n = document.createElement("span"); n.className = cls; if (text !== undefined) n.textContent = text; return n; }
+    function avatar(node, card, src) {
+      if (src && failedAvatars.has(src)) src = "";
+      if ((node.dataset.src || "") === src) return;
+      node.dataset.src = src;
+      node.textContent = "";
+      if (!src) { node.textContent = card.dataset.initial; return; }
+      var img = document.createElement("img");
+      img.alt = "";
+      img.width = 36;
+      img.height = 36;
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", function () {
+        failedAvatars.add(src);
+        if (node.dataset.src === src) { node.dataset.src = ""; node.textContent = card.dataset.initial; }
+      });
+      img.src = src;
+      node.appendChild(img);
+    }
+    function paint(card, info) {
+      var live = !!info && info.state === "live", knownState = !!info && info.state !== "error";
+      var state = card.querySelector("[data-state]"), title = card.querySelector("[data-title]");
+      var name = card.dataset.name + (card.dataset.team ? "（" + card.dataset.team + "）" : ""), platform = card.dataset.platform;
+      var m = live ? minutes(info.since) : null;
+      searchTextById.set(card.dataset.streamer, buildSearchText(card, live ? (info.title || "") : ""));
+      state.classList.remove("es-st-skel");
+      card.classList.toggle("live", live);
+      card.classList.toggle("off", !live);
+      avatar(card.querySelector("[data-avatar]"), card, live && info.avatar ? info.avatar : "");
+      title.textContent = live ? (info.title || "直播中") : knownState ? "未开播" : "没查到";
+      state.textContent = "";
+      if (live) {
+        card.href = card.dataset.watch;
+        card.removeAttribute("target");
+        card.removeAttribute("rel");
+        state.append(el("es-live-dot"), el("num", m === null ? "在播" : Math.floor(m / 60) + ":" + String(m % 60).padStart(2, "0")));
+        card.setAttribute("aria-label", "看 " + name + " 的直播，" + platform + (m === null ? "，在播" : "，开播 " + (m >= 60 ? Math.floor(m / 60) + " 小时 " : "") + (m % 60) + " 分") + (info.title ? "：" + info.title : ""));
+        card.title = info.title || "";
+      } else {
+        card.href = card.dataset.room;
+        card.target = "_blank";
+        card.rel = "noopener noreferrer";
+        state.appendChild(extIcon.cloneNode(true));
+        card.setAttribute("aria-label", name + (knownState ? "，未开播" : "，没查到在不在播") + "，用浏览器打开" + platform + "直播间");
+        card.title = "用浏览器打开 " + card.dataset.name + " 的" + platform + "直播间";
+      }
+      return live ? "live" : knownState ? "offline" : "error";
+    }
+    function parseQuery(raw) {
+      var q = String(raw || "").trim().toLowerCase();
+      return q ? q.split(/\s+/) : [];
+    }
+    function cardMatches(card, isLive) {
+      if (onlyLive && !isLive) return false;
+      if (!searchTerms.length) return true;
+      var hay = searchTextById.get(card.dataset.streamer) || "";
+      for (var i = 0; i < searchTerms.length; i++) {
+        if (hay.indexOf(searchTerms[i]) < 0) return false;
+      }
+      return true;
+    }
+    function applyFilter() {
+      if (!grid) return;
+      var favVisible = 0, totalVisible = 0;
+      cards.forEach(function (card) {
+        var info = known[card.dataset.streamer];
+        var isLive = !!info && info.state === "live";
+        var show = cardMatches(card, isLive);
+        var li = card.parentNode;
+        var hide = !show;
+        if (li && li.hidden !== hide) li.hidden = hide;
+        if (show) {
+          totalVisible++;
+          if (favGrid && favGrid.contains(li)) favVisible++;
+        }
+      });
+      var hasFavs = !!(window.evoFollow && window.evoFollow.state && window.evoFollow.state.ids.length > 0);
+      var filtering = onlyLive || searchTerms.length > 0;
+      if (favGrid) favGrid.hidden = favVisible === 0;
+      if (favSection) favSection.hidden = !hasFavs || (filtering && favVisible === 0);
+      if (none) {
+        if (searchTerms.length > 0 && totalVisible === 0) {
+          none.textContent = "没有匹配的主播";
+          none.hidden = false;
+        } else if (onlyLive && finished && totalVisible === 0) {
+          none.textContent = "现在没有人在播。";
+          none.hidden = false;
+        } else {
+          none.hidden = true;
+        }
+      }
+    }
+    function runSearchNow() {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+      searchTerms = parseQuery(searchInput ? searchInput.value : "");
+      applyFilter();
+    }
+    function updateCount(failed) {
+      if (!count) return;
+      var liveCount = 0, seenCount = 0;
+      cards.forEach(function (card) {
+        var id = card.dataset.streamer;
+        var info = known[id];
+        if (Object.prototype.hasOwnProperty.call(seenIds, id)) seenCount++;
+        if (info && info.state === "live") liveCount++;
+      });
+      var key, hhmm = "";
+      if (failed && seenCount === 0) {
+        key = "err";
+      } else if (finished && lastChecked) {
+        var at = new Date(lastChecked * 1000);
+        hhmm = String(at.getHours()).padStart(2, "0") + ":" + String(at.getMinutes()).padStart(2, "0");
+        key = "done:" + liveCount + ":" + cards.length + ":" + hhmm;
+      } else {
+        key = "prog:" + seenCount + ":" + cards.length + ":" + liveCount;
+      }
+      if (key === lastCountKey) return;
+      lastCountKey = key;
+      count.textContent = "";
+      if (key === "err") {
+        count.textContent = "没查到谁在播，可能是网络连不上";
+      } else if (finished && lastChecked) {
+        count.append("在播 ", el("num", liveCount), " / ", String(cards.length), " 位，", el("num", hhmm), " 查的");
+      } else {
+        count.append("正在看谁在播…（已查 ", el("num", seenCount), " / ", String(cards.length), "，在播 ", el("num", liveCount), "）");
+      }
+    }
+    function fill(list, wanted) {
+      if (!list) return false;
+      var now = Array.prototype.map.call(list.children, function (li) { return li.querySelector(".es-st"); });
+      if (now.length === wanted.length && wanted.every(function (card, i) { return card === now[i]; })) return false;
+      var frag = document.createDocumentFragment();
+      wanted.forEach(function (card) { frag.appendChild(card.parentNode); });
+      list.appendChild(frag);
+      return true;
+    }
+    function regroup() {
+      if (!grid || !favGrid) return;
+      var focused = document.activeElement;
+      var mine = [], rest = [];
+      cards.forEach(function (card) { (followed(card) ? mine : rest).push(card); });
+      var movedFav = fill(favGrid, mine);
+      var movedGrid = fill(grid, rest);
+      applyFilter();
+      if ((movedFav || movedGrid) && focused && (grid.contains(focused) || favGrid.contains(focused)) && focused.offsetParent) focused.focus();
+    }
+    function pinLiveTop() {
+      if (!grid || !favGrid) return;
+      function byLive(list) {
+        var items = Array.prototype.slice.call(list.children);
+        var sorted = items.slice().sort(function (a, b) {
+          var ca = a.querySelector(".es-st"), cb = b.querySelector(".es-st");
+          var la = ca && known[ca.dataset.streamer] && known[ca.dataset.streamer].state === "live" ? 0 : 1;
+          var lb = cb && known[cb.dataset.streamer] && known[cb.dataset.streamer].state === "live" ? 0 : 1;
+          return la - lb;
+        });
+        if (sorted.every(function (li, i) { return li === items[i]; })) return;
+        var frag = document.createDocumentFragment();
+        sorted.forEach(function (li) { frag.appendChild(li); });
+        list.appendChild(frag);
+      }
+      byLive(favGrid);
+      byLive(grid);
+    }
+    function savePicked() {
+      try { sessionStorage.setItem(PICK_KEY, JSON.stringify(pickedIds)); } catch (_) {}
+    }
+    function loadPicked() {
+      var raw = null;
+      try { raw = JSON.parse(sessionStorage.getItem(PICK_KEY) || "[]"); } catch (_) { raw = []; }
+      if (!Array.isArray(raw)) raw = [];
+      var seen = new Set(), clean = [];
+      raw.forEach(function (id) {
+        if (typeof id !== "string" || !cardById.has(id) || seen.has(id) || clean.length >= MAX_PICK) return;
+        seen.add(id);
+        clean.push(id);
+      });
+      pickedIds = clean;
+      savePicked();
+    }
+    function hidePickHint() {
+      clearTimeout(pickHintTimer);
+      pickHintTimer = null;
+      if (pickHint) { pickHint.hidden = true; pickHint.textContent = ""; }
+    }
+    function showPickHint(text) {
+      if (!pickHint) return;
+      clearTimeout(pickHintTimer);
+      pickHint.textContent = text;
+      pickHint.hidden = false;
+      pickHintTimer = setTimeout(function () {
+        pickHintTimer = null;
+        if (pickHint) { pickHint.hidden = true; pickHint.textContent = ""; }
+      }, 3000);
+    }
+    function syncPickCard(card, on) {
+      if (!card) return;
+      var li = card.parentNode;
+      if (!li) return;
+      li.classList.toggle("picked", on);
+      var btn = li.querySelector(".es-st-pick[data-pick]");
+      if (btn) {
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+        btn.setAttribute("aria-label", (on ? "取消选择 " : "选择 ") + card.dataset.name + (on ? "，移出多视角" : " 加入多视角"));
+        btn.title = on ? "移出多视角" : "加入多视角";
+      }
+    }
+    function syncPickBar() {
+      if (pickCount) pickCount.textContent = String(pickedIds.length);
+      if (pickBar) pickBar.hidden = pickedIds.length === 0;
+      if (pickGo) {
+        pickGo.href = pickedIds.length
+          ? "/esports/custom/watch?ids=" + pickedIds.map(encodeURIComponent).join(",")
+          : "/esports/custom/watch";
+      }
+    }
+    function flushPending() {
+      if (rafId) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (isAborted()) {
+        pendingStreamers = Object.create(null);
+        pendingEvents = null;
+        hasPending = false;
+        return;
+      }
+      if (!hasPending) return;
+      var batch = pendingStreamers, ev = pendingEvents;
+      pendingStreamers = Object.create(null);
+      pendingEvents = null;
+      hasPending = false;
+      if (ev) { lastEvents = ev; updateEvents(ev, false); }
+      var keys = Object.keys(batch);
+      if (keys.length && cardById.size) {
+        var touched = false;
+        keys.forEach(function (id) {
+          var card = cardById.get(id);
+          if (!card) return;
+          known[id] = batch[id];
+          seenIds[id] = true;
+          paint(card, batch[id]);
+          touched = true;
+        });
+        if (touched) {
+          applyFilter();
+          updateCount(false);
+        }
+      }
+    }
+    function applyBatch(streamers, events) {
+      if (isAborted()) return;
+      sawAny = true;
+      if (events) pendingEvents = events;
+      if (streamers) {
+        Object.keys(streamers).forEach(function (id) {
+          if (cardById.has(id)) pendingStreamers[id] = streamers[id];
+        });
+      }
+      hasPending = true;
+      if (!rafId) {
+        if (typeof requestAnimationFrame === "function") {
+          rafId = requestAnimationFrame(flushPending);
+        } else {
+          flushPending();
+        }
+      }
+    }
+    function finalize(checked, events) {
+      if (isAborted()) return;
+      flushPending();
+      finished = true;
+      lastChecked = checked || (Date.now() / 1000);
+      if (events) lastEvents = events;
+      updateEvents(events || lastEvents, true);
+      cards.forEach(function (card) {
+        var id = card.dataset.streamer;
+        if (!Object.prototype.hasOwnProperty.call(known, id)) {
+          known[id] = null;
+          paint(card, null);
+        }
+      });
+      applyFilter();
+      updateCount(!sawAny);
+      if (btnRefresh) btnRefresh.disabled = false;
+    }
+    function runFallback(runId) {
+      if (isAborted() || runId !== activeRun) return;
+      return fetch(fallbackUrl, fetchOpts())
+        .then(function (r) { if (!r.ok) throw new Error("fallback failed"); return r.json(); })
+        .then(function (r) {
+          if (isAborted() || runId !== activeRun) return;
+          applyBatch(r.streamers || {}, r.events || {});
+          finalize(r.checked, r.events || {});
+        })
+        .catch(function (e) {
+          if (isAborted() || runId !== activeRun || (e && e.name === "AbortError")) return;
+          finished = true;
+          updateEvents(null, true);
+          updateCount(true);
+          if (btnRefresh) btnRefresh.disabled = false;
+        });
+    }
+    function ask(fresh) {
+      if (isAborted()) return;
+      if (activeReader) {
+        cancelReader(activeReader);
+        activeReader = null;
+      }
+      if (rafId) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      pendingStreamers = Object.create(null);
+      pendingEvents = null;
+      hasPending = false;
+      if (fresh) failedAvatars.clear();
+      var runId = ++activeRun;
+      finished = false;
+      sawAny = false;
+      seenIds = {};
+      lastEvents = null;
+      if (btnRefresh) btnRefresh.disabled = true;
+      var url = streamUrl + (fresh ? "?fresh=1" : "");
+      if (typeof ReadableStream === "undefined" || typeof TextDecoder === "undefined") {
+        runFallback(runId);
+        return;
+      }
+      fetch(url, fetchOpts()).then(function (res) {
+        if (isAborted() || runId !== activeRun) return;
+        if (!res.ok || !res.body || !res.body.getReader) throw new Error("stream unavailable");
+        var reader = res.body.getReader(), decoder = new TextDecoder("utf-8"), buf = "";
+        activeReader = reader;
+        function pump() {
+          return reader.read().then(function (chunk) {
+            if (isAborted() || runId !== activeRun) {
+              if (activeReader === reader) activeReader = null;
+              cancelReader(reader);
+              return;
+            }
+            if (chunk.done) {
+              if (activeReader === reader) activeReader = null;
+              buf += decoder.decode();
+              if (buf.trim()) handleLine(buf.trim());
+              if (!finished) {
+                if (!sawAny) {
+                  finished = true;
+                  updateEvents(null, true);
+                  updateCount(true);
+                  if (btnRefresh) btnRefresh.disabled = false;
+                } else {
+                  finalize(lastChecked, null);
+                }
+              }
+              return;
+            }
+            buf += decoder.decode(chunk.value, { stream: true });
+            var idx;
+            while ((idx = buf.indexOf("\n")) >= 0) {
+              var line = buf.slice(0, idx).trim();
+              buf = buf.slice(idx + 1);
+              if (line) handleLine(line);
+            }
+            return pump();
+          });
+        }
+        function handleLine(line) {
+          var msg;
+          try { msg = JSON.parse(line); } catch (_) { return; }
+          if (msg.done) { sawAny = true; finalize(msg.checked, msg.events); return; }
+          applyBatch(msg.streamers, msg.events);
+        }
+        return pump();
+      }).catch(function (e) {
+        if (activeReader && runId === activeRun) activeReader = null;
+        if (isAborted() || runId !== activeRun || (e && e.name === "AbortError")) return;
+        runFallback(runId);
+      });
+    }
+    if (searchInput) {
+      searchInput.addEventListener("input", function () {
+        if (!searchInput.value.trim()) { runSearchNow(); return; }
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(runSearchNow, 60);
+      });
+      searchInput.addEventListener("search", runSearchNow);
+    }
+    if (mainRoot && grid) {
+      mainRoot.addEventListener("click", function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest(".es-st-pick[data-pick]") : null;
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var id = btn.dataset.pick;
+        if (!cardById.has(id)) return;
+        var idx = pickedIds.indexOf(id);
+        if (idx >= 0) {
+          pickedIds.splice(idx, 1);
+          hidePickHint();
+          syncPickCard(cardById.get(id), false);
+        } else {
+          if (pickedIds.length >= MAX_PICK) {
+            showPickHint("最多选择 9 位主播");
+            return;
+          }
+          pickedIds.push(id);
+          hidePickHint();
+          syncPickCard(cardById.get(id), true);
+        }
+        savePicked();
+        syncPickBar();
+      });
+    }
+    if (pickClear) {
+      pickClear.addEventListener("click", function () {
+        var prevIds = pickedIds.slice();
+        pickedIds = [];
+        hidePickHint();
+        prevIds.forEach(function (id) { syncPickCard(cardById.get(id), false); });
+        savePicked();
+        syncPickBar();
+      });
+    }
+    if (btnRefresh) btnRefresh.addEventListener("click", function () {
+      lastCountKey = "";
+      if (count) count.textContent = "正在看谁在播…";
+      ask(true);
+    });
+    if (btnOnly) btnOnly.addEventListener("click", function () {
+      onlyLive = !onlyLive;
+      btnOnly.setAttribute("aria-pressed", onlyLive ? "true" : "false");
+      applyFilter();
+    });
+    if (btnPin) btnPin.addEventListener("click", pinLiveTop);
+    window.esRegroup = regroup;
+    if (grid) {
+      loadPicked();
+      pickedIds.forEach(function (id) { syncPickCard(cardById.get(id), true); });
+      syncPickBar();
+    }
+    regroup();
+    if (window.esFavRender) window.esFavRender();
+    ask(false);
+  })();
+</script>
+{% endif %}
+{% endblock %}

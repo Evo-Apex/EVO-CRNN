@@ -1,0 +1,1250 @@
+"""「工具」页（panel_tools.py、tools.html，2026-12-02 用户定的：一个长期的百宝箱）和第一个工具「启动项」
+（launch_options.py、tools_launch.html）。
+
+- 侧边栏在"电竞"下面多一项"工具"；工具页一页卡片，「启动项」那张点了进 /tools/launch-options
+- 启动项页上侧边栏的"工具"照样是选中的（读屏念"当前一组"），左上角"← 工具"
+- 清单本身：每项的 id 不重复（存在玩家电脑上）、参数里的 {数字} 都有对应的输入框、默认值在范围里、
+  "选一个"的组至少两项；核实过已经没用或说法不对的（DX12 那条、-resX、-freq……）不在里面（用户定的：不放）
+- 页面上：每一项的参数、要填数字的默认值；右边的框、复制、贴到哪儿（Steam、EA App）；最下面感谢 shengerq，
+  点名字用浏览器打开他的 GitHub
+- 启动项清单、工具页路由里不直接读写文件、不打开程序、不读注册表（launch_options.py、panel_tools.py）；
+  游戏设置的本机读写在 apex_config_files.py 等里，要玩家预览确认、退出游戏才写，写前备份到数据文件夹的
+  data/apex-config-backups（只留最近 20 次）；只读文件、链接（符号链接、目录联接）里的配置不碰，短文件名路径照常读。
+  Steam 启动项只读（2026-12-05 用户定的：只读取 + 复制），没有预览、写入的接口
+- 匿名统计的页面时长里有这两页
+
+- 模板拆成了这些片段（只改其中某个片段时，run_all --quick 靠这一行认出来要跑这组）：`_tools_launch_mine.html`、`_tools_launch_copy.html`、`_tools_launch_dialogs.html`、`_tools_launch_pick_script.html`、`_tools_launch_copy_script.html`、`_tools_launch_tips_script.html`
+
+运行：python tests/test_panel_tools.py
+"""
+
+import ctypes
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
+from _bootstrap import panel_css
+
+import launch_options
+import panel_app
+import panel_tools
+import paths
+import steam_nicknames
+import game_aspect
+import apex_config_edit
+from apex_config_files import ConfigFile, write_changes
+from apex_config_edit import ConfigError
+import storage
+import telemetry
+
+ROOT = Path(__file__).resolve().parent.parent
+GONE = ("-eac_launcher_settings", "-resX", "-resY", "-freq", "-forcenovsync", "-high", "+r_drawparticles",
+        "+cl_ragdoll_collide", "+miles_channels", "-noforcem", "-dev",
+        # 反馈版 #94 提的：游戏程序里没有这几个参数（12-04 在 r5apex_dx12.exe 里搜过）
+        "-threads", "-preload", "-maxthreads", "+m_rawinput")  # 核实下来没用、有风险或说不清的
+
+
+def text(html):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+
+
+def checks():
+    out = {}
+    client = panel_app.app.test_client()
+
+    nav = [label for _, label in panel_app.NAV]
+    out["侧边栏：\"工具\"在\"电竞\"下面"] = nav.index("工具") == nav.index("电竞") + 1
+
+    tools = client.get("/tools")
+    html = tools.get_data(as_text=True)
+    side = re.search(r'<a href="/tools"[^>]*>', html)
+    out["工具页能打开，侧边栏的\"工具\"是当前页"] = tools.status_code == 200 and bool(side) and 'aria-current="page"' in side.group(0)
+    out["工具页：「启动项」卡片链到 /tools/launch-options"] = 'href="/tools/launch-options"' in html and "启动项" in text(html)
+    duo_page = client.get("/tools/duo-review")
+    out["工具页：「双视角复盘」卡片链到 /tools/duo-review 且可正常打开"] = (
+        'href="/tools/duo-review"' in html and "双视角复盘" in text(html) and duo_page.status_code == 200)
+    for path, label in (("apex-settings", "游戏设置方案"), ("apex-help", "语音包与启动排查")):
+        route = f"/tools/{path}"
+        detail = client.get(route)
+        detail_html = detail.get_data(as_text=True)
+        detail_side = re.search(r'<a href="/tools"[^>]*>', detail_html)
+        out[f"{label}：工具卡片、子页和侧边栏"] = (
+            f'href="{route}"' in html and detail.status_code == 200 and label in text(detail_html)
+            and bool(detail_side) and 'aria-current="true"' in detail_side.group(0))
+    out["游戏设置方案的脚本可以加载"] = client.get("/static/tools_apex_settings.js").status_code == 200
+
+    detail = client.get("/tools/apex-settings")
+    out["游戏设置方案：打开页面时不出现 Steam 账号和启动项"] = (
+        b'id="apex-steam-read"' not in detail.data and b'name="launch"' not in detail.data)
+    script = (ROOT / "panel" / "static" / "tools_apex_settings.js").read_text(encoding="utf-8")
+    out["游戏设置方案：分辨率下面说明菜单里没有的会被改回去、拉伸分辨率要把 videoconfig.txt 设成只读"] = (
+        "游戏菜单里没有的分辨率" in script and "videoconfig.txt 设成只读" in script)
+    source = r'''"users"
+    {
+        "76561197960265729" { "AccountName" "private" "PersonaName" "中文 \"昵称\"" }
+        "76561197960265730" { "PersonaName" "中文 \"昵称\"" }
+        "76561197960265731" { "PersonaName" "另一位" }
+    }'''
+    out["Steam 登录列表：保留昵称和引号，同名账号可分别选择"] = (
+        steam_nicknames._accounts(source) == {"1": '中文 "昵称"', "2": '中文 "昵称"', "3": "另一位"})
+    with TemporaryDirectory() as directory:
+        out.update(local_config_checks(client, Path(directory)))
+    out.update(apex_settings_frontend_checks())
+
+    page = client.get("/tools/launch-options")
+    html = page.get_data(as_text=True)
+    out.update(launch_community_frontend_checks(html))
+    out["Steam 启动项：启动项页有读取账号、选账号、读取启动项，没有\"应用到 Steam\"和写入确认弹窗（只读取 + 复制）"] = (
+        all(f'id="{name}"' in html for name in ("apex-steam-read", "apex-steam-dialog", "apex-steam-account", "apex-steam-load"))
+        and not any(name in html for name in ("apex-steam-apply", "apex-config-dialog", "应用到 Steam")))
+    words = text(html)
+    side = re.search(r'<a href="/tools"[^>]*>', html)
+    out["启动项页能打开，侧边栏的\"工具\"选中（当前一组）"] = (
+        page.status_code == 200 and bool(side) and "active" in side.group(0) and 'aria-current="true"' in side.group(0))
+    out["启动项页：左上角\"← 工具\"回到工具页"] = re.search(r'class="back-link" href="/tools">.*?工具</a>', html, re.S) is not None
+
+    ids = [item["id"] for _, _, item in launch_options.entries()]
+    out["清单：每项的 id 不重复"] = len(ids) == len(set(ids)) and len(ids) >= 10
+    fields_ok = True
+    for _, _, item in launch_options.entries():
+        keys = [f["key"] for f in item.get("fields", ())]
+        if sorted(launch_options.FIELD.findall(item["args"])) != sorted(keys):
+            fields_ok = False
+        for f in item.get("fields", ()):
+            if not (f["min"] <= f["default"] <= f["max"]):
+                fields_ok = False
+    out["清单：参数里的 {数字} 都有输入框，默认值在范围里"] = fields_ok
+    sets = [s for g in launch_options.GROUPS for s in g["sets"]]
+    out["清单：\"选一个\"的组至少两项"] = all(len(s["options"]) >= 2 for s in sets) and len(sets) >= 3
+    every = " ".join(item["args"] for _, _, item in launch_options.entries())
+    out["清单：核实下来没用、有风险的不在里面（DX12 那条、-resX、-freq……）"] = not any(bad in every for bad in GONE)
+    out["清单：分辨率用 -w / -h，中文配音是 mandarin（游戏文件夹里有 general_mandarin.mstr）"] = (
+        "-w {w} -h {h}" in every and "+miles_language mandarin" in every)
+    voice_set = next(s for g in launch_options.GROUPS for s in g["sets"] if s["id"] == "voice")
+    out["清单与页面：配音语言精简说明并链到「语音包与启动排查」，三个选项不写文件名"] = (
+        "语音包与启动排查" in voice_set["note"] and "进不了游戏" in voice_set["note"] and "删掉" in voice_set["note"]
+        and '<a class="text-link" href="/tools/apex-help">语音包与启动排查</a>' in html
+        and all(".mstr" not in opt["note"] and "audio\\ship" not in opt["note"] for opt in voice_set["options"]))
+    help_html = client.get("/tools/apex-help").get_data(as_text=True)
+    steam_voice_section = re.search(r"<section[^>]*>\s*<h2>Steam 语音包</h2>.*?</section>", help_html, re.S)
+    steam_voice_text = text(steam_voice_section.group(0)) if steam_voice_section else ""
+    out["语音包与启动排查：Steam 栏说明切回语言会删刚下的语音文件、备份 general_japanese .mstr 及更新后先删启动项"] = (
+        bool(steam_voice_section)
+        and "切回语言后 Steam 会删掉刚下的语音文件" in steam_voice_text
+        and "audio\\ship" in steam_voice_text and "general_japanese" in steam_voice_text and ".mstr" in steam_voice_text
+        and "先删掉配音启动项" in steam_voice_text
+        and "验证文件完整性" not in steam_voice_text)
+    out["清单：N 卡低延迟写对了（gfx_nvnUseLowLatency 中间是下划线，反馈版 #94 写成了空格）"] = (
+        "+gfx_nvnUseLowLatency 1" in every and "+gfx nvn" not in every)
+    out["清单：视野是\"选一个\"，约 120 是 1.7、约 116 是 1.6325（12-04 用户同意加）"] = (
+        html.count('data-set="fov"') == 2 and "+cl_fovScale 1.7" in every and "+cl_fovScale 1.6325" in every)
+
+    out["页面：每一项都在、写着参数（要填数字的先填默认值）"] = all(
+        f'data-id="{item["id"]}"' in html and item["preview"] in html for _, _, item in launch_options.entries())
+    fps = next(item for _, _, item in launch_options.entries() if item["id"] == "fps_cap")
+    out["页面：锁帧默认 144，输入框限 30–1000"] = (fps["preview"] == "+fps_max 144"
+                                            and re.search(r'value="144" data-min="30" data-max="1000"', html) is not None)
+    out["页面：\"选一个\"的组标出来了，同组的几项带同一个 data-set"] = (
+        "选一个" in words and html.count('data-set="window"') == 3 and html.count('data-set="voice"') == 3)
+    out["页面：右边的框（已选几项、清空、复制、自己加）"] = all(
+        f'id="{name}"' in html for name in ("lo-count", "lo-clear", "lo-cmd", "lo-copy", "lo-extra"))
+    out["页面：启动项可以粘贴导入，有撤销入口"] = all(
+        f'id="{name}"' in html for name in ("lo-import-form", "lo-import", "lo-import-undo"))
+    out["页面：贴到哪儿写了 Steam 和 EA App"] = "贴到哪儿" in words and "启动选项" in words and "高级启动选项" in words
+    credit = re.search(r'<p class="lo-credit">.*?</p>', html, re.S)
+    out["页面最下面：感谢 shengerq，点名字用浏览器打开他的 GitHub"] = bool(credit) and (
+        'href="https://github.com/shengerq" target="_blank" rel="noopener noreferrer"' in credit.group(0)
+        and "感谢" in credit.group(0))
+    out["页面：选了什么记在 localStorage 的 evo-launch，读写都包了 try"] = (
+        'var KEY = "evo-launch"' in html and html.count("try {") >= 2)
+
+    code = (Path(launch_options.__file__).read_text(encoding="utf-8")
+            + Path(panel_tools.__file__).read_text(encoding="utf-8"))
+    out["启动项清单、工具页路由里不直接读写文件、不打开程序、不读注册表（本机配置都交给 apex_config_files，要先预览确认）"] = not re.search(
+        r"\bopen\(|read_text|write_text|subprocess|os\.startfile|Path\(|winreg", code)
+
+    out["匿名统计：工具页和启动项页算页面时长"] = (
+        telemetry.PAGES.get("tools.page") == "tools" and telemetry.PAGES.get("tools.launch") == "launch_options")
+    css = panel_css()
+    out["样式：要填数字的输入框没选上时藏起来（.lo-fields[hidden] 不被 display: flex 盖掉）"] = re.search(
+        r"\.lo-fields\[hidden\]\s*\{\s*display:\s*none", css) is not None
+    return out
+
+
+def local_config_checks(client, root):
+    out = {}
+    video = root / "local" / "videoconfig.txt"
+    profile = root / "profile" / "profile.cfg"
+    settings = video.with_name("settings.cfg")
+    steam = root / "Steam" / "userdata" / "123" / "config" / "localconfig.vdf"
+    for file in (video, profile, steam):
+        file.parent.mkdir(parents=True)
+    video.write_bytes('"VideoConfig"\r\n{\r\n\t"setting.configversion" "10"\r\n\t"setting.sound_volume" "0.50"\r\n}\x00'.encode("utf-16"))
+    profile.write_bytes(b'reticle_color ""\r\n')
+    settings.write_bytes(b'bind_US_standard "MOUSE2" "+toggle_zoom" 0\r\nmouse_sensitivity "2"\r\nuntouched "yes"\r\n')
+    steam.write_bytes(b'"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "42" { "LaunchOptions" "other" }'
+                      b' "1172470" { "LaunchOptions" "-novid +custom \\"two  spaces\\" C:\\\\test" } } } } } }')
+    token = panel_app.app.config["TOKEN"]
+
+    def post(scope, action, **data):
+        return client.post(f"/tools/apex-settings/local/{scope}/{action}", data={"token": token, **data})
+
+    backup_root = root / "backups"
+    with (patch.object(game_aspect, "VIDEO_CONFIG", video), patch.object(paths, "DB_DIR", backup_root),
+          patch.object(steam_nicknames, "login_list", return_value=(root / "Steam", {"123": "测试昵称"})),
+          patch("game_detect.process_names", return_value={"explorer.exe"}) as processes):
+        out["本机配置：读到音量和灵敏度"] = post("game", "read").json["values"] == {
+            "masterVolume": 50, "mouseSens": 2, "mouseAim": "切换"}
+        requested = json.dumps({"mouseSens": 1.25, "masterVolume": 60, "reticle": "#ff1000", "mouseAim": "按住"})
+        preview = post("game", "preview", changes=requested).json
+        original = {path.name: path.read_bytes() for path in (video, profile, settings)}
+        out["本机配置：预览给出差异，执行需要有效预览"] = (
+            len(preview["changes"]) == 4 and post("game", "apply", preview="invalid").status_code == 400
+            and not backup_root.exists())
+        processes.return_value = {"r5apex.exe"}
+        out["本机配置：游戏运行时禁止写入"] = post("game", "apply", preview=preview["preview"]).status_code == 400
+        processes.return_value = {"explorer.exe"}
+        settings.write_bytes(original[settings.name] + b'changed "1"\r\n')
+        out["本机配置：预览后文件有变化时拒绝应用"] = post("game", "apply", preview=preview["preview"]).status_code == 400
+        settings.write_bytes(original[settings.name])
+        applied = post("game", "apply", preview=preview["preview"])
+        updated = post("game", "read").json
+        out["本机配置：应用后读回一致，保留未知项、编码和尾部 NUL，原件已备份"] = (
+            applied.status_code == 200 and updated["values"] == {"masterVolume": 60, "mouseSens": 1.25, "mouseAim": "按住"}
+            and updated["colors"] == {"reticle": "#ff1000"} and b'untouched "yes"\r\n' in settings.read_bytes()
+            and video.read_bytes() == original[video.name].replace('"0.50"'.encode("utf-16-le"), '"0.6"'.encode("utf-16-le"))
+            and all((Path(applied.json["backup"]) / name).read_bytes() == raw for name, raw in original.items()))
+        out["本机配置：原件备份在数据文件夹的 data/apex-config-backups 里"] = (
+            Path(applied.json["backup"]).parent == backup_root / "apex-config-backups")
+        out["本机配置：拒绝未知字段和非法数值"] = all(
+            post("game", "preview", changes=json.dumps(changes)).status_code == 400
+            for changes in ({"arbitrary": 1}, {"mouseSens": 100}, {"mouseSens": True}))
+
+        selection = post("steam", "read").json["accounts"][0]
+        selected = selection["key"]
+        old_steam = steam.read_bytes()
+        out["Steam 启动项：列出账号只给昵称和加了密的编号，读出选中账号的 Apex 那一行（不是别的游戏的）"] = (
+            set(selection) == {"key", "name"} and selected != "123" and selection["name"] == "测试昵称"
+            and post("steam", "read", account=selected).json == {"launch": r'-novid +custom "two  spaces" C:\test'}
+            and post("steam", "read", account="not-a-key").status_code == 400)
+        # 2026-12-05 用户定的：Steam 只读取 + 复制，Evo 不写 Steam 的文件
+        refused = [post("steam", action, account=selected, changes=json.dumps({"launch": "-novid"}), preview="x")
+                   for action in ("preview", "apply")]
+        out["Steam 启动项：只读，没有预览、写入的接口，Steam 的文件一个字节没变"] = (
+            all(response.status_code == 404 for response in refused) and steam.read_bytes() == old_steam
+            and not (backup_root / "apex-config-backups" / "steam").exists())
+
+    from apex_config_files import KEEP_BACKUPS
+    prune_root = root / "prune"
+    with patch("apex_config_files.KEEP_BACKUPS", 3):
+        made = [Path(write_changes([(ConfigFile.read(settings), settings.read_bytes())], prune_root, lambda: None))
+                for _ in range(5)]
+    kept = sorted(prune_root.glob("backup-*"))
+    out[f"本机配置：备份只留最近 {KEEP_BACKUPS} 次（这里改成 3 次试：写 5 次留最后 3 个）"] = (
+        KEEP_BACKUPS == 20 and kept == sorted(made[-3:]))
+
+    originals = [ConfigFile.read(path) for path in (video, settings)]
+    from apex_config_files import _atomic
+
+    def fail_second(path, raw):
+        if path == settings:
+            raise OSError("test")
+        _atomic(path, raw)
+
+    with patch("apex_config_files._atomic", side_effect=fail_second):
+        try:
+            write_changes([(item, b"new") for item in originals], backup_root / "rollback", lambda: None)
+        except ConfigError:
+            out["本机配置：第二个文件写入失败时恢复第一个文件"] = all(item.path.read_bytes() == item.raw for item in originals)
+        else:
+            out["本机配置：第二个文件写入失败时恢复第一个文件"] = False
+
+    before = settings.read_bytes()
+    settings.chmod(stat.S_IREAD)
+    try:
+        write_changes([(ConfigFile.read(settings), b"new")], backup_root / "readonly", lambda: None)
+    except ConfigError as error:
+        message = str(error)
+    else:
+        message = ""
+    finally:
+        settings.chmod(stat.S_IREAD | stat.S_IWRITE)
+    out["本机配置：只读文件不改，提示可能是为拉伸分辨率设的、要先取消只读"] = (
+        settings.read_bytes() == before and "settings.cfg 被设成了只读" in message
+        and "拉伸分辨率" in message and "取消只读" in message)
+    out.update(link_checks(root))
+    out.update(measured_checks(client, root))
+    return out
+
+
+# 2026-12-04 在游戏里逐档调整后读 videoconfig.txt 的实测值（docs/面板.md「游戏设置的实测数值」）
+MEASURED_ADAPTIVE = {10: (95000, 98000), 25: (38000, 39200), 30: (31668, 32667), 60: (15834, 16333), 100: (9500, 9800)}
+MEASURED_TEXTURE = {"无": ("0", "2"), "很低": ("160000", "1"), "低": ("300000", "0"), "中": ("600000", "0"),
+                    "高": ("1000000", "0"), "很高": ("2000000", "0"), "超高": ("3000000", "0")}
+MEASURED_EFFECTS = {"低": ("0", "3", "2"), "中": ("1", "0", "1.75"), "高": ("2", "0", "1")}
+
+
+def measured_checks(client, root):
+    out = {}
+    out["自适应分辨率：目标 → 帧时间和实测的 5 组一致，反过来也读得回；对不上的值留空"] = (
+        all(apex_config_edit.adaptive_frame_times(t) == pair for t, pair in MEASURED_ADAPTIVE.items())
+        and all(apex_config_edit.adaptive_target(str(lo), str(hi)) == t for t, (lo, hi) in MEASURED_ADAPTIVE.items())
+        and apex_config_edit.adaptive_target("15000", "16500") is None
+        and apex_config_edit.adaptive_target("", "9800") is None)
+    out["纹理串流预算、特效细节的数值表和实测一致（不碰 dynamic_streaming_budget）"] = (
+        apex_config_edit.TEXTURE == MEASURED_TEXTURE
+        and "setting.dynamic_streaming_budget" not in apex_config_edit.TEXTURE_KEYS
+        and {label: (raw, *apex_config_edit.PARTICLE_FALLBACK[raw]) for raw, label in
+             apex_config_edit._enum(apex_config_edit.ENUMS["effects"][2]).items()} == MEASURED_EFFECTS)
+
+    folder = root / "measured" / "local"
+    folder.mkdir(parents=True)
+    video = folder / "videoconfig.txt"
+    keys = {"configversion": "10", "mat_antialias_mode": "12", "mat_vsync_mode": "0", "mat_backbuffer_count": "1",
+            "dvs_enable": "0", "dvs_gpuframetime_min": "15000", "dvs_gpuframetime_max": "16500",
+            "stream_memory": "600000", "mat_picmip": "0", "dynamic_streaming_budget": "1",
+            "particle_cpu_level": "0", "cl_particle_fallback_base": "3", "cl_particle_fallback_multiplier": "2"}
+    video.write_text('"VideoConfig"\n{\n' + "".join(f'\t"setting.{k}"\t\t"{v}"\n' for k, v in keys.items()) + "}\n",
+                     encoding="utf-8")
+    token = panel_app.app.config["TOKEN"]
+
+    def post(action, **data):
+        return client.post(f"/tools/apex-settings/local/game/{action}", data={"token": token, **data})
+
+    with (patch.object(game_aspect, "VIDEO_CONFIG", video), patch.object(paths, "DB_DIR", root / "measured-backups"),
+          patch("game_detect.process_names", return_value={"explorer.exe"})):
+        before = post("read").json["values"]
+        preview = post("preview", changes=json.dumps({"adaptiveFps": 30, "texture": "很低", "effects": "中"})).json
+        applied = post("apply", preview=preview["preview"])
+        after = post("read").json["values"]
+    text_after = video.read_text(encoding="utf-8")
+    out["本机配置：写自适应 30、纹理很低、特效中，写进去的就是游戏实测的值，读回一致"] = (
+        before.get("adaptiveFps") == 0 and before.get("texture") == "中" and before.get("effects") == "低"
+        and applied.status_code == 200
+        and all(f'"setting.{k}"\t\t"{v}"' in text_after for k, v in {
+            "dvs_enable": "1", "dvs_gpuframetime_min": "31668", "dvs_gpuframetime_max": "32667",
+            "stream_memory": "160000", "mat_picmip": "1", "dynamic_streaming_budget": "1", "particle_cpu_level": "1",
+            "cl_particle_fallback_base": "0", "cl_particle_fallback_multiplier": "1.75"}.items())
+        and after.get("adaptiveFps") == 30 and after.get("texture") == "很低" and after.get("effects") == "中")
+    return out
+
+
+def link_checks(root):
+    """路径检查：上层文件夹是目录联接时拒绝（提示写出是哪一级）；Windows 短文件名（XXXXXX~1）的路径照常读。"""
+    out = {}
+    real = root / "real-saved-games"
+    (real / "Apex" / "local").mkdir(parents=True)
+    raw = b'"VideoConfig"\r\n{\r\n}\r\n'
+    (real / "Apex" / "local" / "videoconfig.txt").write_bytes(raw)
+    link = root / "linked-saved-games"
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], capture_output=True).returncode == 0
+    try:
+        message = ""
+        if made:
+            try:
+                ConfigFile.read(link / "Apex" / "local" / "videoconfig.txt")
+            except ConfigError as error:
+                message = str(error)
+        out["本机配置：上层文件夹是目录联接时不读，提示里写出是哪一级（「linked-saved-games」）"] = (
+            made and "「linked-saved-games」" in message and "目录联接" in message)
+    finally:
+        if link.is_junction():
+            os.rmdir(link)  # 只删联接本身，不碰里面的东西
+
+    folder = root / "a long folder name for short path"
+    folder.mkdir()
+    target = folder / "videoconfig.txt"
+    target.write_bytes(raw)
+    buffer = ctypes.create_unicode_buffer(1024)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(target), buffer, len(buffer))
+    short = buffer.value if 0 < length < len(buffer) else ""
+    if not short or short.casefold() == str(target).casefold():
+        print("  ⏭ 跳过：这个盘没有 Windows 短文件名（8.3 名字关掉了），没法试短文件名路径")
+    else:
+        try:
+            ok = ConfigFile.read(Path(short)).raw == raw
+        except ConfigError:
+            ok = False
+        out[f"本机配置：路径里有 Windows 短文件名（{Path(short).parent.name}）时照常读，不误判成链接"] = ok
+    return out
+
+
+def _run_apex_settings_node_contract(case_code):
+    node = shutil.which("node")
+    if not node:
+        return None, "未找到 node"
+    harness = r"""
+import assert from "node:assert/strict";
+
+function createHarness() {
+  const byId = new Map();
+  const named = new Map();
+  const listeners = (target) => {
+    const map = new Map();
+    target.addEventListener = (type, fn) => {
+      if (!map.has(type)) map.set(type, []);
+      map.get(type).push(fn);
+    };
+    target.dispatch = (type, event = {}) => {
+      const fns = map.get(type) || [];
+      return Promise.all(fns.map((fn) => fn(event)));
+    };
+  };
+  const makeEl = (tag, props = {}) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      dataset: {},
+      classList: { add() {}, remove() {} },
+      _value: "",
+      defaultValue: "",
+      textContent: "",
+      disabled: false,
+      options: [],
+      setAttribute() {},
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && typeof n === "object") n.parentElement = this;
+          this.children.push(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        this.children = [];
+        this.options = [];
+        this.append(...nodes);
+      },
+      add(opt) { this.options.push(opt); },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.tagName === sel.toUpperCase()) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      get firstChild() {
+        return {
+          get textContent() { return el.textContent; },
+          set textContent(v) { el.textContent = v; },
+        };
+      },
+      get value() { return this._value; },
+      set value(v) { this._value = v === undefined || v === null ? "" : String(v); },
+      get valueAsNumber() {
+        return this._value === "" ? Number.NaN : Number(this._value);
+      },
+      ...props,
+    };
+    listeners(el);
+    if (el.id) byId.set(el.id, el);
+    return el;
+  };
+
+  const groups = {
+    video: makeEl("div"),
+    controls: makeEl("div"),
+    audio: makeEl("div"),
+  };
+  const nameInput = makeEl("input", { name: "name", type: "text" });
+  const bindingsInput = makeEl("textarea", { name: "bindings" });
+  named.set("name", nameInput);
+  named.set("bindings", bindingsInput);
+
+  const registerTree = (node) => {
+    if (node?.name) named.set(node.name, node);
+    for (const child of node?.children || []) registerTree(child);
+  };
+  for (const container of Object.values(groups)) {
+    const origAppend = container.append.bind(container);
+    container.append = (...nodes) => {
+      origAppend(...nodes);
+      for (const n of nodes) registerTree(n);
+    };
+  }
+
+  const form = makeEl("form", {
+    id: "apex-plan",
+    dataset: {
+      configUrl: "/tools/apex-settings/local/game/action",
+      token: "test-token",
+      appliedFields: JSON.stringify(["fov", "mouseSens", "masterVolume", "reticle"]),
+    },
+    _valid: true,
+    reportValidity() { return this._valid; },
+    reset() {
+      for (const input of named.values()) input.value = input.defaultValue || "";
+    },
+    querySelector(sel) {
+      const m = sel.match(/^\[data-apex-fields="([^"]+)"\]$/);
+      return m ? groups[m[1]] : null;
+    },
+    querySelectorAll() { return []; },
+    elements: {
+      namedItem(key) { return named.get(key) || null; },
+      get bindings() { return bindingsInput; },
+    },
+  });
+
+  makeEl("select", { id: "apex-plan-history" });
+  makeEl("select", { id: "apex-plan-preset" });
+  makeEl("input", { id: "apex-plan-file", files: [] });
+  makeEl("textarea", { id: "apex-plan-output" });
+  const status = makeEl("p", { id: "apex-plan-status" });
+  makeEl("p", { id: "apex-plan-file-status" });
+  makeEl("p", { id: "apex-plan-copy-status" });
+  makeEl("p", { id: "apex-plan-rgb" });
+  const reticle = makeEl("input", {
+    id: "apex-reticle", type: "color", _value: "#80ff40", defaultValue: "#80ff40",
+    dataset: { default: "true" },
+  });
+  makeEl("input", {
+    id: "apex-laser", type: "color", _value: "#ff3030", defaultValue: "#ff3030",
+    dataset: { default: "true" },
+  });
+  const readBtn = makeEl("button", { id: "apex-config-read" });
+  const applyBtn = makeEl("button", { id: "apex-config-apply" });
+  const dialog = makeEl("dialog", {
+    id: "apex-config-dialog",
+    open: false,
+    returnValue: "",
+    showModal() { this.open = true; },
+    async closeWith(val) {
+      this.open = false;
+      this.returnValue = val;
+      await this.dispatch("close");
+    },
+  });
+  makeEl("ul", { id: "apex-config-diff" });
+
+  const importBtn = makeEl("button");
+  globalThis.Option = class Option {
+    constructor(text, value) { this.textContent = text; this.value = value; }
+  };
+  globalThis.localStorage = { getItem() { return "[]"; }, setItem() {} };
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = {
+    getElementById(id) { return byId.get(id) || null; },
+    querySelector(sel) { return sel.includes("import") ? importBtn : null; },
+    querySelectorAll() { return []; },
+    createElement(tag) { return makeEl(tag); },
+  };
+
+  const pendingFetches = [];
+  globalThis.fetch = (url, opts) => new Promise((resolve, reject) => {
+    const action = url.split("/").pop();
+    const body = Object.fromEntries(new URLSearchParams(opts?.body || ""));
+    pendingFetches.push({
+      action,
+      body,
+      ok(payload) { resolve({ ok: true, async json() { return payload; } }); },
+      fail(payload, statusCode = 400) {
+        resolve({ ok: false, status: statusCode, async json() { return payload; } });
+      },
+      reject,
+    });
+  });
+
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  return { form, named, status, reticle, readBtn, applyBtn, dialog, pendingFetches, flush };
+}
+
+const h = createHarness();
+await import("./panel/static/tools_apex_settings.js");
+""" + case_code
+    res = subprocess.run(
+        [node, "--input-type=module", "-e", harness],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+
+def apex_settings_frontend_checks():
+    out = {}
+    if not shutil.which("node"):
+        print("  ⏭ 跳过：本机未找到 node，跳过游戏设置方案前端契约测试")
+        return out
+
+    case_read_oob = r"""
+// 表单存在越界值时仍可读取本机配置并保留非应用字段
+h.named.get("fov").value = "999";
+h.named.get("mouseDpi").value = "800";
+h.named.get("name").value = "测试方案";
+
+const firstClick = h.readBtn.dispatch("click");
+assert.equal(h.pendingFetches.length, 1, "越界输入不应阻断读取请求");
+assert.equal(h.pendingFetches[0].action, "read");
+h.pendingFetches.shift().ok({
+  values: { fov: 104, mouseSens: 1.5 },
+  colors: { reticle: "#00ff88" },
+});
+await firstClick;
+
+assert.equal(h.named.get("fov").value, "104");
+assert.equal(h.named.get("mouseSens").value, "1.5");
+assert.equal(h.named.get("mouseDpi").value, "800");
+assert.equal(h.named.get("name").value, "测试方案");
+assert.equal(h.reticle.value, "#00ff88");
+assert.equal(h.reticle.dataset.default, "false");
+assert.equal(h.status.textContent, "已读取当前游戏设置");
+assert.equal(String(h.status.dataset.error), "false");
+
+// 读取中途修改表单仍应拦截覆盖
+h.named.get("fov").value = "999";
+const secondClick = h.readBtn.dispatch("click");
+assert.equal(h.pendingFetches.length, 1);
+h.named.get("name").value = "中途改名";
+h.pendingFetches.shift().ok({ values: { fov: 90 }, colors: {} });
+await secondClick;
+
+assert.equal(h.named.get("fov").value, "999");
+assert.equal(h.status.textContent, "表单刚被修改，请重新读取当前设置");
+assert.equal(String(h.status.dataset.error), "true");
+"""
+    ok_read, _ = _run_apex_settings_node_contract(case_read_oob)
+    out["游戏设置方案前端：表单存在越界值时仍可读取当前设置并保留中途改表拦截"] = bool(ok_read)
+
+    case_lock_and_status = r"""
+// 1. 读取期间输出等待提示且互斥禁用双按钮
+const readDone = h.readBtn.dispatch("click");
+assert.equal(h.readBtn.disabled, true);
+assert.equal(h.applyBtn.disabled, true);
+assert.ok(h.status.textContent.includes("正在读取"), "读取中应显示等待提示");
+assert.equal(h.pendingFetches.length, 1);
+h.pendingFetches.shift().ok({ values: { fov: 100 }, colors: {} });
+await readDone;
+assert.equal(h.readBtn.disabled, false);
+assert.equal(h.applyBtn.disabled, false);
+
+// 2. 前置校验未通过时不进入忙碌态且不发请求
+h.form._valid = false;
+await h.applyBtn.dispatch("click");
+assert.equal(h.pendingFetches.length, 0);
+assert.equal(h.readBtn.disabled, false);
+assert.equal(h.applyBtn.disabled, false);
+h.form._valid = true;
+
+// 3. 预览期间互斥禁用双按钮并显示等待提示，取消弹窗后清理提示且不触发写盘
+const previewCancel = h.applyBtn.dispatch("click");
+assert.equal(h.readBtn.disabled, true);
+assert.equal(h.applyBtn.disabled, true);
+assert.ok(h.status.textContent.includes("正在生成"), "预览中应显示等待提示");
+assert.equal(h.pendingFetches.length, 1);
+assert.equal(h.pendingFetches[0].action, "preview");
+h.pendingFetches.shift().ok({
+  preview: "tok-cancel",
+  changes: [{ key: "fov", before: 90, after: 100 }],
+});
+await previewCancel;
+assert.equal(h.dialog.open, true);
+assert.equal(h.readBtn.disabled, false);
+assert.equal(h.applyBtn.disabled, false);
+assert.ok(!h.status.textContent.includes("正在生成"));
+await h.dialog.closeWith("cancel");
+assert.equal(h.pendingFetches.length, 0);
+assert.equal(h.status.textContent, "");
+assert.equal(h.readBtn.disabled, false);
+assert.equal(h.applyBtn.disabled, false);
+
+// 4. 确认应用写盘期间互斥禁用双按钮并显示等待提示，成功后解锁
+const previewApply = h.applyBtn.dispatch("click");
+h.pendingFetches.shift().ok({
+  preview: "tok-ok",
+  changes: [{ key: "fov", before: 90, after: 100 }],
+});
+await previewApply;
+const applyDone = h.dialog.closeWith("allow");
+assert.equal(h.readBtn.disabled, true);
+assert.equal(h.applyBtn.disabled, true);
+assert.ok(h.status.textContent.includes("正在应用"), "写盘中应显示等待提示");
+assert.equal(h.pendingFetches.length, 1);
+assert.equal(h.pendingFetches[0].action, "apply");
+h.pendingFetches.shift().ok({ backup: "data/apex-config-backups/b1" });
+await applyDone;
+assert.equal(h.readBtn.disabled, false);
+assert.equal(h.applyBtn.disabled, false);
+assert.ok(h.status.textContent.includes("已应用"));
+assert.ok(h.status.textContent.includes("data/apex-config-backups/b1"));
+
+// 5. 写盘失败与读取失败路径均正确解锁并提示错误
+const previewFail = h.applyBtn.dispatch("click");
+h.pendingFetches.shift().ok({
+  preview: "tok-fail",
+  changes: [{ key: "fov", before: 90, after: 100 }],
+});
+await previewFail;
+const applyFailDone = h.dialog.closeWith("allow");
+assert.equal(h.readBtn.disabled, true);
+assert.equal(h.applyBtn.disabled, true);
+h.pendingFetches.shift().fail({ error: "游戏正在运行" }, 400);
+await applyFailDone;
+assert.equal(h.readBtn.disabled, false);
+assert.equal(h.applyBtn.disabled, false);
+assert.equal(h.status.textContent, "游戏正在运行");
+assert.equal(String(h.status.dataset.error), "true");
+
+const readFailDone = h.readBtn.dispatch("click");
+assert.equal(h.readBtn.disabled, true);
+assert.equal(h.applyBtn.disabled, true);
+h.pendingFetches.shift().fail({ error: "读取失败" }, 500);
+await readFailDone;
+assert.equal(h.readBtn.disabled, false);
+assert.equal(h.applyBtn.disabled, false);
+assert.equal(h.status.textContent, "读取失败");
+assert.equal(String(h.status.dataset.error), "true");
+"""
+    ok_lock, _ = _run_apex_settings_node_contract(case_lock_and_status)
+    out["游戏设置方案前端：读取、预览与确认应用全程输出等待提示并互斥锁定双按钮"] = bool(ok_lock)
+    return out
+
+
+def _extract_launch_script(html, marker):
+    for block in re.findall(r"<script>(.*?)</script>", html, re.S):
+        if marker in block:
+            return block
+    return ""
+
+
+def _run_launch_community_node_contract(script_js, case_code):
+    node = shutil.which("node")
+    if not node:
+        return None, "未找到 node"
+    harness = r"""
+import assert from "node:assert/strict";
+
+const SCRIPT_JS = __SCRIPT_JS__;
+
+function createDom() {
+  const byId = new Map();
+  const allEls = [];
+  const makeEl = (tag, id) => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classes = new Set();
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: id || "",
+      get className() { return Array.from(classes).join(" "); },
+      set className(v) {
+        classes.clear();
+        String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+      },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c); else classes.add(c);
+          } else if (force) classes.add(c); else classes.delete(c);
+        },
+      },
+      dataset: {},
+      children: [],
+      _text: "",
+      get textContent() { return this._text; },
+      set textContent(v) {
+        this._text = String(v ?? "");
+        if (this._text === "") this.children = [];
+      },
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      title: "",
+      type: "",
+      value: "",
+      maxLength: 100,
+      checked: false,
+      tabIndex: 0,
+      parentElement: null,
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      },
+      replaceWith(other) {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) {
+          other.parentElement = this.parentElement;
+          this.parentElement.children[idx] = other;
+        }
+        if (other.id) byId.set(other.id, other);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+        this.parentElement = null;
+      },
+      focus() {},
+      select() {},
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event = {}) {
+        const fns = listeners.get(type) || [];
+        return Promise.all(fns.map((fn) => fn(event)));
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const c of node.children) {
+            if (matches(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    if (el.id) byId.set(el.id, el);
+    allEls.push(el);
+    return el;
+  };
+
+  function matchSingle(node, sel) {
+    if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
+    if (sel.startsWith("#")) return node.id === sel.slice(1);
+    const attrM = sel.match(/^([a-z0-9]*)?\[([^\]=]+)(?:="([^"]*)")?\]$/i);
+    if (attrM) {
+      const [, tag, attr, val] = attrM;
+      if (tag && node.tagName !== tag.toUpperCase()) return false;
+      if (attr.startsWith("data-")) {
+        const key = attr.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        if (!(key in node.dataset)) return false;
+        return val === undefined ? true : String(node.dataset[key]) === val;
+      }
+      const got = node.getAttribute(attr);
+      if (got === null) return false;
+      return val === undefined ? true : got === val;
+    }
+    return node.tagName === sel.toUpperCase();
+  }
+
+  function matches(node, sel) {
+    const parts = sel.trim().split(/\s+/);
+    if (parts.length === 1) return matchSingle(node, parts[0]);
+    if (!matchSingle(node, parts[parts.length - 1])) return false;
+    let cur = node.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (cur && !matchSingle(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  const root = makeEl("div", "__root");
+  const add = (tag, id, parent = root, cls = "") => {
+    const e = makeEl(tag, id);
+    if (cls) e.className = cls;
+    parent.appendChild(e);
+    return e;
+  };
+
+  // 非官方 DOM
+  add("div", "lo-tips-list");
+  add("div", "lo-tips-state");
+  add("p", "lo-tips-state-text");
+  add("button", "lo-tips-retry");
+  add("p", "lo-tips-msg");
+  add("details", "lo-tips-promoted");
+  add("div", "lo-tips-promoted-list");
+  add("span", "lo-tips-promoted-count");
+  add("div", "lo-tips-mine");
+  add("ul", "lo-tips-mine-list");
+  add("span", "lo-tips-mine-count");
+  const tipDialog = add("dialog", "lo-tip-dialog");
+  const tipForm = add("form", "lo-tip-form", tipDialog);
+  add("input", "lo-tip-args", tipForm);
+  add("input", "lo-tip-effect", tipForm);
+  add("p", "lo-tip-args-err", tipForm);
+  add("p", "lo-tip-effect-err", tipForm);
+  add("span", "lo-tip-args-len", tipForm);
+  add("span", "lo-tip-effect-len", tipForm);
+  add("p", "lo-tip-err", tipForm);
+  add("button", "lo-tip-go", tipForm);
+
+  // 抄作业 DOM
+  add("button", "lo-tab-mine");
+  add("button", "lo-tab-copy");
+  add("div", "lo-panel-mine");
+  add("section", "lo-panel-copy");
+  const sortWrap = add("div", "", root, "lo-sort");
+  const sortHot = add("button", "sort-hot", sortWrap);
+  sortHot.dataset.sort = "hot";
+  const sortNew = add("button", "sort-new", sortWrap);
+  sortNew.dataset.sort = "new";
+  add("ul", "lo-cards");
+  add("div", "lo-state");
+  add("p", "lo-state-text");
+  add("button", "lo-retry");
+  add("div", "lo-msg");
+  add("span", "lo-msg-text");
+  add("button", "lo-msg-undo");
+  add("a", "lo-msg-login");
+  add("section", "lo-mine");
+  add("ul", "lo-mine-list");
+  add("span", "lo-mine-count");
+  const shareDialog = add("dialog", "lo-share-dialog");
+  const shareForm = add("form", "lo-share-form", shareDialog);
+  add("input", "lo-share-name", shareForm);
+  add("span", "lo-share-len", shareForm);
+  add("p", "lo-share-err", shareForm);
+  add("button", "lo-share-go", shareForm);
+  const signNo = add("input", "", shareForm);
+  signNo.setAttribute("name", "lo-signed");
+  signNo.setAttribute("value", "0");
+  signNo.checked = true;
+  add("input", "lo-sign-yes", shareForm);
+  add("span", "lo-sign-desc", shareForm);
+
+  class FakeFormData {
+    constructor() { this._data = {}; }
+    append(k, v) { this._data[k] = String(v); }
+  }
+
+  let confirmResult = true;
+  let confirmCalls = 0;
+  const pendingFetches = [];
+  globalThis.FormData = FakeFormData;
+  globalThis.setTimeout = () => 1;
+  globalThis.clearTimeout = () => {};
+  globalThis.location = { hash: "", pathname: "/tools/launch-options", search: "" };
+  globalThis.history = { replaceState() {} };
+  globalThis.window = {
+    EvoLaunch: {
+      syncTips() { return []; },
+      onTips() {},
+      tipOn() { return false; },
+      toggleTip() {},
+      picked() { return []; },
+      tipCount() { return 0; },
+      extra() { return ""; },
+      state() { return { on: [], vals: {}, extra: "", tips: [] }; },
+      has() { return true; },
+      apply() {},
+    },
+    evoConfirm: async () => { confirmCalls += 1; return confirmResult; },
+  };
+  globalThis.document = {
+    body: root,
+    getElementById(id) { return byId.get(id) || null; },
+    createElement(tag) { return makeEl(tag); },
+    querySelector(sel) { return root.querySelector(sel); },
+    querySelectorAll(sel) { return root.querySelectorAll(sel); },
+  };
+  globalThis.fetch = (url, opts) => new Promise((resolve, reject) => {
+    pendingFetches.push({
+      url,
+      method: (opts && opts.method) || "GET",
+      fields: opts && opts.body && opts.body._data ? opts.body._data : {},
+      ok(payload) {
+        resolve({ ok: true, status: 200, async json() { return payload; } });
+      },
+      httpHtml(statusCode, htmlBody = "<html>Forbidden</html>") {
+        resolve({
+          ok: statusCode >= 200 && statusCode < 300,
+          status: statusCode,
+          async json() { throw new SyntaxError("Unexpected token < in JSON: " + htmlBody); },
+        });
+      },
+      reject(err = new Error("network")) { reject(err); },
+    });
+  });
+
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  return {
+    byId, root, sortHot, sortNew, pendingFetches, flush,
+    setConfirm(v) { confirmResult = v; },
+    getConfirmCalls() { return confirmCalls; },
+  };
+}
+
+const h = createDom();
+new Function(SCRIPT_JS)();
+""" + case_code
+    harness = harness.replace("__SCRIPT_JS__", json.dumps(script_js))
+    # 经 stdin 传入脚本 避免超长命令行触发 Windows WinError 206
+    res = subprocess.run(
+        [node, "--input-type=module", "-"],
+        input=harness,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+
+def launch_community_frontend_checks(html):
+    out = {}
+    if not shutil.which("node"):
+        print("  ⏭ 跳过：本机未找到 node，跳过启动项社区前端契约测试")
+        return out
+
+    tips_js = _extract_launch_script(html, "/tools/launch-options/tips")
+    copy_js = _extract_launch_script(html, "/tools/launch-options/presets")
+
+    case_tips = r"""
+assert.equal(h.pendingFetches.length, 1);
+const tipOther = { id: 11, args: "-novid", effect: "跳过开场动画", up: 3, down: 1, review: "approved" };
+const tipMine = { id: 12, args: "+fps_max 144", effect: "限制帧率", up: 2, down: 0, review: "approved" };
+h.pendingFetches.shift().ok({
+  ok: true,
+  signed_in: true,
+  tips: [tipOther, tipMine],
+  me: { tips: [tipMine], tip_votes: {}, limits: { tips_per_account: 5 } },
+});
+await h.flush();
+
+// 1. load(true) 遇到 403 非 JSON HTML 时返回刷新提示而非断连文案
+await h.byId.get("lo-tips-retry").dispatch("click");
+assert.equal(h.pendingFetches.length, 1);
+h.pendingFetches.shift().httpHtml(403);
+await h.flush();
+assert.ok(h.byId.get("lo-tips-state-text").textContent.includes("刷新"), "403 列表刷新应提示刷新页面");
+assert.ok(!h.byId.get("lo-tips-state-text").textContent.includes("断开"));
+
+// 2. 投票在途并发锁、403 与断连中文提示、以及本人投稿按钮保持禁用
+const tipBoxes = h.byId.get("lo-tips-list").querySelectorAll(".lo-tip");
+const otherBox = tipBoxes.find((b) => String(b.dataset.tip) === "11");
+const mineBox = tipBoxes.find((b) => String(b.dataset.tip) === "12");
+const otherVotes = otherBox.querySelectorAll(".lo-vote");
+const mineVotes = mineBox.querySelectorAll(".lo-vote");
+assert.equal(mineVotes[0].disabled, true);
+
+await otherVotes[0].dispatch("click");
+assert.equal(h.pendingFetches.length, 1);
+assert.equal(otherVotes[0].disabled, true);
+assert.equal(otherVotes[1].disabled, true);
+assert.equal(otherVotes[0].getAttribute("aria-busy"), "true");
+// 在途连点不应发出重复请求
+await otherVotes[0].dispatch("click");
+assert.equal(h.pendingFetches.length, 1, "投票在途连点不应发出重复请求");
+
+h.pendingFetches.shift().httpHtml(403);
+await h.flush();
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("没投上"), "投票 403 应提示失败");
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("刷新"), "投票 403 应提示刷新页面");
+assert.equal(otherVotes[0].disabled, false);
+assert.equal(otherVotes[0].getAttribute("aria-busy"), null);
+assert.equal(mineVotes[0].disabled, true, "本人投稿按钮不可被误解锁");
+
+await otherVotes[0].dispatch("click");
+assert.equal(h.pendingFetches.length, 1);
+h.pendingFetches.shift().reject();
+await h.flush();
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("没投上"));
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("断开"));
+assert.equal(otherVotes[0].disabled, false);
+assert.equal(mineVotes[0].disabled, true);
+
+// 3. 删除：取消确认不锁不改文案；确认后锁定与忙碌态；403/断连恢复；成功后清理锁并重拉
+const delBtn = h.byId.get("lo-tips-mine-list").querySelector(".lo-mine-del");
+h.setConfirm(false);
+await delBtn.dispatch("click");
+await h.flush();
+assert.equal(h.pendingFetches.length, 0);
+assert.equal(delBtn.disabled, false);
+assert.equal(delBtn.textContent, "删除");
+assert.equal(delBtn.getAttribute("aria-busy"), null);
+
+h.setConfirm(true);
+const delClick = delBtn.dispatch("click");
+await h.flush();
+assert.equal(h.pendingFetches.length, 1);
+assert.equal(delBtn.disabled, true);
+assert.equal(delBtn.getAttribute("aria-busy"), "true");
+assert.equal(delBtn.textContent, "删除中…");
+await delBtn.dispatch("click");
+await h.flush();
+assert.equal(h.pendingFetches.length, 1, "删除在途连点不应重复请求");
+h.pendingFetches.shift().httpHtml(403);
+await delClick;
+await h.flush();
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("没删掉"));
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("刷新"));
+assert.equal(delBtn.disabled, false);
+assert.equal(delBtn.textContent, "删除");
+assert.equal(delBtn.getAttribute("aria-busy"), null);
+
+const delNet = delBtn.dispatch("click");
+await h.flush();
+h.pendingFetches.shift().reject();
+await delNet;
+await h.flush();
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("没删掉"));
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("断开"));
+assert.equal(delBtn.disabled, false);
+assert.equal(delBtn.textContent, "删除");
+
+const delOk = delBtn.dispatch("click");
+await h.flush();
+h.pendingFetches.shift().ok({ ok: true });
+await delOk;
+await h.flush();
+assert.ok(h.byId.get("lo-tips-msg").textContent.includes("删掉了"));
+assert.equal(h.pendingFetches.length, 1, "删除成功后应触发 load(true)");
+assert.ok(h.pendingFetches[0].url.includes("force=1"));
+"""
+    ok_tips, err_tips = _run_launch_community_node_contract(tips_js, case_tips)
+    if not ok_tips:
+        print("  [tips 契约失败详情]", err_tips.splitlines()[-1] if err_tips else "")
+    out["启动项「非官方」前端：403 与断连失败提示、投票/删除在途并发锁与本人禁用态保留"] = bool(ok_tips)
+
+    case_copy = r"""
+// 1. 排序切换防竞态：旧 hot 响应晚于新 new 响应返回时不得覆盖列表
+await h.byId.get("lo-tab-copy").dispatch("click");
+assert.equal(h.pendingFetches.length, 1);
+assert.ok(h.pendingFetches[0].url.includes("sort=hot"));
+const hotReq = h.pendingFetches.shift();
+
+await h.sortNew.dispatch("click");
+assert.equal(h.pendingFetches.length, 1);
+assert.ok(h.pendingFetches[0].url.includes("sort=new"));
+const newReq = h.pendingFetches.shift();
+
+const presetNew = { id: 201, title: "最新方案", command: "-novid", items: [], up: 1, down: 0 };
+const presetMine = { id: 202, title: "我的方案", name: "我的方案", command: "+fps_max 144", items: [], up: 2, down: 0, signed: true };
+newReq.ok({
+  ok: true,
+  signed_in: true,
+  presets: [presetNew, presetMine],
+  me: { presets: [presetMine], votes: {} },
+});
+await h.flush();
+assert.equal(h.byId.get("lo-cards").querySelectorAll(".lo-card")[0].querySelector(".lo-card-title").textContent, "最新方案");
+
+// 过期的 hot 响应晚到，必须被 loadSeq 守卫丢弃
+hotReq.ok({
+  ok: true,
+  signed_in: true,
+  presets: [{ id: 101, title: "旧热门方案", command: "-high", items: [], up: 99, down: 0 }],
+  me: { presets: [], votes: {} },
+});
+await h.flush();
+assert.equal(h.byId.get("lo-cards").querySelectorAll(".lo-card")[0].querySelector(".lo-card-title").textContent, "最新方案");
+
+// 过期请求的错误回调也不能打断更新后的加载态
+await h.sortHot.dispatch("click");
+const staleErrReq = h.pendingFetches.shift();
+await h.sortNew.dispatch("click");
+const freshReq = h.pendingFetches.shift();
+staleErrReq.reject();
+await h.flush();
+assert.equal(h.byId.get("lo-state").getAttribute("aria-busy"), "true");
+freshReq.ok({
+  ok: true,
+  signed_in: true,
+  presets: [presetNew, presetMine],
+  me: { presets: [presetMine], votes: {} },
+});
+await h.flush();
+
+// 2. 投票在途并发锁、403 与断连中文提示、本人方案禁用态保留
+const cards = h.byId.get("lo-cards").querySelectorAll(".lo-card");
+const newVotes = cards[0].querySelectorAll(".lo-vote");
+const mineVotes = cards[1].querySelectorAll(".lo-vote");
+assert.equal(mineVotes[0].disabled, true);
+
+await newVotes[0].dispatch("click");
+assert.equal(h.pendingFetches.length, 1);
+assert.equal(newVotes[0].disabled, true);
+assert.equal(newVotes[1].disabled, true);
+assert.equal(newVotes[0].getAttribute("aria-busy"), "true");
+await newVotes[0].dispatch("click");
+assert.equal(h.pendingFetches.length, 1, "抄作业投票在途连点不应重复请求");
+h.pendingFetches.shift().httpHtml(403);
+await h.flush();
+assert.ok(h.byId.get("lo-msg-text").textContent.includes("没投上"));
+assert.ok(h.byId.get("lo-msg-text").textContent.includes("刷新"));
+assert.equal(newVotes[0].disabled, false);
+assert.equal(mineVotes[0].disabled, true);
+
+await newVotes[0].dispatch("click");
+h.pendingFetches.shift().reject();
+await h.flush();
+assert.ok(h.byId.get("lo-msg-text").textContent.includes("没投上"));
+assert.ok(h.byId.get("lo-msg-text").textContent.includes("断开"));
+assert.equal(newVotes[0].disabled, false);
+assert.equal(mineVotes[0].disabled, true);
+
+// 3. 删除取消不锁、确认后在途锁与失败恢复
+const delBtn = h.byId.get("lo-mine-list").querySelector(".lo-mine-del");
+h.setConfirm(false);
+await delBtn.dispatch("click");
+await h.flush();
+assert.equal(h.pendingFetches.length, 0);
+assert.equal(delBtn.disabled, false);
+assert.equal(delBtn.textContent, "删除");
+
+h.setConfirm(true);
+const delReq = delBtn.dispatch("click");
+await h.flush();
+assert.equal(h.pendingFetches.length, 1);
+assert.equal(delBtn.disabled, true);
+assert.equal(delBtn.getAttribute("aria-busy"), "true");
+assert.equal(delBtn.textContent, "删除中…");
+await delBtn.dispatch("click");
+await h.flush();
+assert.equal(h.pendingFetches.length, 1, "抄作业删除在途连点不应重复请求");
+h.pendingFetches.shift().httpHtml(403);
+await delReq;
+await h.flush();
+assert.ok(h.byId.get("lo-msg-text").textContent.includes("没删掉"));
+assert.ok(h.byId.get("lo-msg-text").textContent.includes("刷新"));
+assert.equal(delBtn.disabled, false);
+assert.equal(delBtn.textContent, "删除");
+
+// 4. 未登录点击投票保留快捷登录入口且不发请求
+await h.byId.get("lo-retry").dispatch("click");
+h.pendingFetches.shift().ok({
+  ok: true,
+  signed_in: false,
+  presets: [presetNew],
+  me: null,
+});
+await h.flush();
+const guestVote = h.byId.get("lo-cards").querySelector(".lo-vote");
+await guestVote.dispatch("click");
+assert.equal(h.pendingFetches.length, 0);
+assert.equal(h.byId.get("lo-msg-login").hidden, false);
+"""
+    ok_copy, err_copy = _run_launch_community_node_contract(copy_js, case_copy)
+    if not ok_copy:
+        print("  [copy 契约失败详情]", err_copy.splitlines()[-1] if err_copy else "")
+    out["启动项「抄作业」前端：排序切换防过期覆盖、403/断连提示与投票删除并发锁"] = bool(ok_copy)
+    return out
+
+
+def main():
+    print("工具页和启动项（侧边栏、卡片、清单、页面、感谢、本机配置读写、页面时长）")
+    db = storage.DB_PATH.parent / "tools-test.db"
+    storage.connect(db).close()
+    panel_app.app.config["DB"] = str(db)
+    return report(checks())
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if main() else 1)

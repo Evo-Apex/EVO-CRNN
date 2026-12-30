@@ -1,0 +1,149 @@
+{# 一键更新的控件（updater.py）：顶部提示条（base.html）和设置页"更新"一栏共用。
+   job 是 updater.state() 的结果，phase：manual 只能去官网 / need_cdk 选了国内渠道、还没填 Mirror酱 CDK /
+   available 可以下载 / downloading（asking：国内渠道正在问 Mirror酱 要下载地址）/ extracting /
+   failed / ready 已下载好（blocked = 现在不能安装的原因）/ installing。
+   job.channel：这次用的渠道（cn 国内 Mirror酱 / global 国际）；job.global_ok：能不能改用国际渠道一键更新。
+   国内渠道没下成时只写原因，"这次改用国际渠道下载"由玩家自己点（2026-11-04 用户决定：不替玩家换渠道）。
+   下载、解压时页面每半秒问一次进度（base.html 里的脚本，看 data-update-poll），阶段变了就重新打开页面；
+   已下载好但因为 Apex 开着暂时不能装时（ready + blocked），每 2 秒及窗口重新聚焦时问一次，游戏关掉后自动刷新解锁按钮。 #}
+
+{% macro hidden(next) -%}
+<input type="hidden" name="token" value="{{ token }}">
+<input type="hidden" name="next" value="{{ next }}">
+{%- endmacro %}
+
+{# 第一条线路（0.4.3 起是国内线路 COS，之前是 dl.evotracker.cn）太慢或断了、换到下一条时，进度后面写"备用线路"（job.mirror，脚本跟着改）。
+   live：顶部提示条里那一份是状态消息，读屏软件在换线路时念一次；设置页那一份不念，免得同一件事念两遍 #}
+{% macro progress(job, live=false) -%}
+{% if job.phase == 'downloading' %}
+<div class="update-progress">
+  <div class="progress" role="progressbar" aria-label="下载进度" aria-valuemin="0" aria-valuemax="100"
+       aria-valuenow="{{ job.percent }}" data-progress><span class="progress-bar" style="width: {{ job.percent }}%"></span></div>
+  <span class="progress-text num" data-progress-text>{% if job.checking %}正在查最新版本…{% elif job.asking %}正在向 Mirror酱 要下载地址…{% else %}{{ job.percent }}% · {{ job.done_mb }} / {{ job.total_mb }} MB{% endif %}</span>
+  <span class="progress-text" data-progress-line{% if live %} role="status" aria-atomic="true"{% endif %}>{{ '备用线路' if job.mirror }}</span>
+</div>
+{% else %}
+{# 解压：不知道还要多久，横条来回走；关了"动画效果"时停在中间（style.css） #}
+<div class="update-progress">
+  <div class="progress progress-busy" role="progressbar" aria-label="正在解压"><span class="progress-bar"></span></div>
+</div>
+{% endif %}
+{%- endmacro %}
+
+{% macro download_button(job, next, label='立即更新', primary=true, channel=none) -%}
+<form method="post" action="{{ url_for('updates.download_update') }}" data-busy="正在开始…">
+  {{ hidden(next) }}
+  {% if channel %}<input type="hidden" name="channel" value="{{ channel }}">{% endif %}
+  <button type="submit" class="btn{{ ' btn-primary' if primary }}">{{ label }}</button>
+</form>
+{%- endmacro %}
+
+{% macro install_button(job, next, describe_id) -%}
+{# Apex 开着时不能装：按钮变灰，原因写在旁边（describe_id 指向那段文字），不只放在悬停提示里 #}
+<form method="post" action="{{ url_for('updates.install_update') }}" data-busy="正在准备安装…" data-allow-foreground>
+  {{ hidden(next) }}
+  <button type="submit" class="btn btn-primary"
+          {% if job.blocked %}disabled aria-describedby="{{ describe_id }}"{% endif %}>安装并重新启动</button>
+</form>
+{%- endmacro %}
+
+{% macro cancel_button(next) -%}
+<form method="post" action="{{ url_for('updates.cancel_update') }}">
+  {{ hidden(next) }}
+  <button type="submit" class="btn-text">取消</button>
+</form>
+{%- endmacro %}
+
+{# ---------- 顶部提示条 ---------- #}
+{% macro banner(offer, job) -%}
+{% set next = request.full_path %}
+<div class="banner-info update-banner" role="{{ 'alert' if job.phase == 'failed' else 'status' }}"
+     {% if job.phase in ('downloading', 'extracting') %}data-update-poll="{{ job.phase }}" data-update-version="{{ job.version }}"{% elif job.phase == 'ready' and job.blocked %}data-update-poll="ready" data-update-version="{{ job.version }}" data-update-blocked="1"{% endif %}>
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 16 V8"></path><path d="M8.5 11.5 L12 8 L15.5 11.5"></path></svg>
+  {% if job.phase == 'manual' %}
+  {# 不能在 Evo 里更新（用源码运行、旧格式的版本信息）：和以前一样，去官网下载 #}
+  <span class="grow">Evo 有新版本 <span class="num">{{ offer.version }}</span>，你现在用的是 <span class="num">{{ version }}</span></span>
+  <a class="banner-link" href="{{ offer.page }}" target="_blank" rel="noopener noreferrer">查看更新内容并下载 ↗</a>
+  {% elif job.phase == 'available' %}
+  <span class="grow">Evo 有新版本 <span class="num">{{ offer.version }}</span>，你现在用的是 <span class="num">{{ version }}</span></span>
+  <a class="banner-link" href="{{ url_for('settings.page') }}#h-update">更新内容</a>
+  {{ download_button(job, next) }}
+  {% elif job.phase == 'need_cdk' %}
+  <span class="grow">Evo 有新版本 <span class="num">{{ offer.version }}</span>。你选的是国内渠道（Mirror酱），要先在设置页填 CDK</span>
+  <a class="banner-link" href="{{ url_for('settings.page') }}#h-update">去填写</a>
+  {% if job.global_ok %}{{ download_button(job, next, '这次用国际渠道下载', primary=false, channel='global') }}{% endif %}
+  {% elif job.phase == 'downloading' %}
+  <span>正在下载 Evo <span class="num">{{ offer.version }}</span></span>
+  {{ progress(job, live=true) }}
+  {{ cancel_button(next) }}
+  {% elif job.phase == 'extracting' %}
+  <span>正在解压 Evo <span class="num">{{ offer.version }}</span>…</span>
+  {{ progress(job) }}
+  {% elif job.phase == 'failed' %}
+  <span class="grow">Evo <span class="num">{{ offer.version }}</span> 没下载成功：<span class="update-error">{{ job.error }}</span></span>
+  {{ download_button(job, next, '重试', primary=false) }}
+  {% if job.channel == 'cn' and job.global_ok %}{{ download_button(job, next, '这次改用国际渠道下载', primary=false, channel='global') }}{% endif %}
+  <a class="banner-link" href="{{ offer.page }}" target="_blank" rel="noopener noreferrer">去官网下载 ↗</a>
+  {% elif job.phase == 'ready' %}
+  <span class="grow">Evo <span class="num">{{ offer.version }}</span> 已下载好{% if job.blocked %}<span class="update-hint" id="update-blocked-top">{{ job.blocked }}</span>{% endif %}</span>
+  {{ install_button(job, next, 'update-blocked-top') }}
+  {% elif job.phase == 'installing' %}
+  <span class="grow">正在安装 Evo <span class="num">{{ offer.version }}</span>：Evo 会关闭几秒钟，装好后自动重新打开</span>
+  {% endif %}
+  {% if job.phase in ('manual', 'need_cdk', 'available', 'failed', 'ready') %}
+  <form method="post" action="{{ url_for('updates.dismiss_update') }}">
+    <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="version" value="{{ offer.version }}">
+    <input type="hidden" name="next" value="{{ next }}">
+    <button type="submit" class="btn-text">以后再说</button>
+  </form>
+  {% endif %}
+</div>
+{%- endmacro %}
+
+{# ---------- 设置页"更新"一栏：版本说明下面的状态行 ---------- #}
+{% macro status(job) -%}
+{% if job and job.phase in ('downloading', 'extracting') %}
+<div class="update-status" data-update-poll="{{ job.phase }}" data-update-version="{{ job.version }}">
+  <div class="setting-desc">{{ ('正在下载…' if job.channel != 'cn' else '正在从 Mirror酱 下载…') if job.phase == 'downloading' else '正在解压…' }}</div>
+  {{ progress(job) }}
+</div>
+{% elif job and job.phase == 'need_cdk' %}
+<div class="update-status setting-desc">你选的是国内渠道（Mirror酱）：在上面填好 CDK 才能一键更新</div>
+{% elif job and job.phase == 'failed' %}
+<div class="update-status update-error" role="alert">没下载成功：{{ job.error }}</div>
+{% elif job and job.phase == 'ready' %}
+<div class="update-status"{% if job.blocked %} data-update-poll="ready" data-update-version="{{ job.version }}" data-update-blocked="1"{% endif %}>
+  <div class="setting-desc">已下载好，点"安装并重新启动"：Evo 会关闭几秒钟，装好后自动重新打开。战绩数据不受影响</div>
+  {% if job.blocked %}<div class="update-hint" id="update-blocked-settings">{{ job.blocked }}</div>{% endif %}
+</div>
+{% elif job and job.phase == 'installing' %}
+<div class="update-status setting-desc">正在安装：Evo 会关闭几秒钟，装好后自动重新打开</div>
+{% endif %}
+{%- endmacro %}
+
+{# ---------- 设置页"更新"一栏：右边的按钮 ---------- #}
+{% macro actions(job, newest) -%}
+{% set next = url_for('settings.page') %}
+{% if job and job.phase == 'manual' %}
+<a class="btn btn-primary" href="{{ newest.page }}" target="_blank" rel="noopener noreferrer">去官网下载 ↗</a>
+{% elif job and job.phase == 'available' %}
+{{ download_button(job, next, '立即更新 · ' ~ (job.size_mb ~ ' MB' if job.size_mb else '国内渠道')) }}
+{% elif job and job.phase == 'need_cdk' %}
+{% if job.global_ok %}{{ download_button(job, next, '这次用国际渠道下载', primary=false, channel='global') }}{% endif %}
+{% elif job and job.phase == 'downloading' %}
+{{ cancel_button(next) }}
+{% elif job and job.phase == 'failed' %}
+{{ download_button(job, next, '重试') }}
+{% if job.channel == 'cn' and job.global_ok %}{{ download_button(job, next, '这次改用国际渠道下载', primary=false, channel='global') }}{% endif %}
+<a class="btn" href="{{ newest.page }}" target="_blank" rel="noopener noreferrer">去官网下载 ↗</a>
+{% elif job and job.phase == 'ready' %}
+{{ install_button(job, next, 'update-blocked-settings') }}
+{% endif %}
+{% if not job or job.phase in ('manual', 'need_cdk', 'available', 'failed', 'ready') %}
+<form method="post" action="{{ url_for('updates.check_update') }}" id="check-form" data-busy="正在检查…">
+  <input type="hidden" name="token" value="{{ token }}">
+  <button type="submit" class="btn" id="check-btn">检查更新</button>
+</form>
+{% endif %}
+{%- endmacro %}

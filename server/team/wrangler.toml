@@ -1,0 +1,57 @@
+# Evo 赛事数据的协作网页（Cloudflare Worker），说明见 worker.js。部署：cd server/team && wrangler deploy
+name = "evo-team"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+workers_dev = false  # 只用自己的域名（国内连不上 workers.dev）
+preview_urls = false
+
+routes = [
+  { pattern = "team.evotracker.cn", custom_domain = true },
+]
+
+# 定时任务：每分钟从 Liquipedia 抓一步（每次最多 1 个请求，一小时最多 50 次，见 lpsync.js；2026-11-25 换成专用的 Key
+# 以前是每 3 分钟、一小时最多 20 次）。「数据」页的统计照旧每 3 分钟看一次（worker.js 的 scheduled）
+[triggers]
+crons = ["* * * * *"]
+
+# 成员和以后的赛事数据都存在这个不公开的存储桶里（不是放安装包的 evotracker，那个是公开的）
+[[r2_buckets]]
+binding = "DATA"
+bucket_name = "evo-team"
+
+# 放安装包的公开存储桶（https://dl.evotracker.cn/）：发布时写 esports.json、esports_test.json 这两个文件（publish.js）、
+# 队徽（esports/logos/，logos.js）、「公告」页写 notice.json（notices.js，2026-12-07），别的一律不碰
+[[r2_buckets]]
+binding = "PUBLIC"
+bucket_name = "evotracker"
+
+# 匿名统计的数据库（统计服务器 server/stats/ 往里写）：「数据」页的数从这里算（statsroll.js，只有 SELECT；
+# Cloudflare 的绑定不能设成只读）。D1 的免费额度整个账号共用，所以每 3 小时增量算一次，页面打开时不读它。
+# 「反馈」页（2026-11-30，feedback.js）也用它：读写反馈版的三张表（feedback、feedback_votes、feedback_reports，见 server/stats/feedback.sql），
+# 匿名统计的表照旧只读
+[[d1_databases]]
+binding = "STATS"
+database_name = "evo-stats"
+database_id = "909dfd16-857d-45fa-96cd-bc828da97e29"
+
+# 方案分享的数据库（server/community，2026-12-02）：「方案」页审方案名、藏、删、拉黑（presets.js 直接调 community.js 的后台函数）。
+# 要先建好 evo-community（见 server/community/wrangler.toml 开头），把同一个 database_id 填在这里
+[[d1_databases]]
+binding = "COMMUNITY"
+database_name = "evo-community"
+database_id = "49fe54e6-0b22-4edd-a723-191e4e3f8fa4"  # 2026-12-03 建的（和 server/community/wrangler.toml 一样）
+
+# 玩家发来的日志（统计服务器收的，不公开的存储桶，30 天自动删除）：「反馈」页上管理员和编辑下载反馈附带的日志（feedback.js，只读）
+[[r2_buckets]]
+binding = "LOGS"
+bucket_name = "evo-logs"
+
+# 素材池（server/pool，Worker evo-pool）的后台入口 Admin：「素材」页的总数、下载钥匙接口（/api/pool/）列素材、下载文件（poolkeys.js，2026-12-04）。
+# 要先部署带 exportIds / exportRows / exportFile 的 evo-pool，再部署这里（不然钥匙接口回 500）
+[[services]]
+binding = "POOL"
+service = "evo-pool"
+entrypoint = "Admin"
+
+[observability]
+enabled = false  # 不记请求日志（里面会有 IP 地址）

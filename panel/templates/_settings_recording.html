@@ -1,0 +1,1078 @@
+{# 设置页的"录像"一栏（2026-11-20；panel_recordings.py 的 settings_view 和 /settings/recording…，规则见 docs/面板.md"设置页：录像"）。
+   开关默认关（原则 2）；打开以后才显示画质、硬盘上限、保存位置。改了从下一局开始生效。
+   改了就存（2026-11-28 用户要的：去掉"保存"按钮，settings.html 的 data-autosave），结果写在那一项下面、不刷新页面；
+   开关、"重新检测"这类按钮照旧提交，结果写在那一项下面（rec.note，只显示一次），跳回这一栏（#h-video）。
+   找不到 ffmpeg、录像也没开着时整栏不显示（rec.shown）：正式版不带 ffmpeg，只有测试版（0.7.0b，实验功能）有这一栏 #}
+{% set rec = rec_view if rec_view is defined else recording_settings() %}{# settings.html 已经取过（分类栏要知道显示不显示） #}
+{% from "_rec_icons.html" import ev_icon %}
+{% macro note(rec, where) -%}
+{% if rec.note and rec.note.where == where %}<div class="setting-desc rec-note-line {{ 'update-error' if rec.note.error else 'rec-saved' }}"
+  role="{{ 'alert' if rec.note.error else 'status' }}" id="rec-note-{{ where }}">{{ rec.note.text }}</div>{% endif %}
+{%- endmacro %}
+{% if rec.shown %}
+<section class="card settings-card" aria-labelledby="h-video">
+  <h2 id="h-video" class="rec-settings-title" data-probe-pending="{{ '1' if rec.probe_pending else '0' }}">录像 <span class="tag-beta">实验</span></h2>
+  <div class="setting">
+    <div class="setting-text">
+      <div class="setting-name" id="rec-name">录下每一局</div>
+      {% if rec.strategy == 'evo' %}{# 用 OBS 录时编码器、抓法都由 OBS 管，不写 #}
+      {% if rec.enabled %}<div class="setting-desc" id="rec-encoder-status"{% if rec.encoder_pending %} aria-busy="true"{% elif not rec.encoder %} hidden{% endif %}>{% if rec.encoder %}这台电脑用 {{ rec.encoder }}编码{% elif rec.encoder_pending %}正在检测显卡硬件编码器…{% endif %}</div>{% endif %}
+      {% if rec.win10_note and rec.enabled %}<div class="setting-desc">{{ rec.win10_note }}</div>{% endif %}{# Windows 10 上改用桌面复制（2026-11-29） #}
+      {% endif %}
+      {% if rec.blocked %}<div class="setting-desc update-hint" id="rec-blocked">{{ rec.blocked }}</div>{% endif %}
+      {% if rec.recheck %}{# 检测不过时（2026-11-28）：玩家更新了驱动以后点，重新检测显卡硬件编码器（panel_recordings.recheck） #}
+      <form method="post" action="{{ url_for('recordings.recheck') }}" class="rec-recheck" data-busy="正在检测…">
+        <input type="hidden" name="token" value="{{ token }}">
+        <button type="submit" class="btn" aria-describedby="rec-blocked">重新检测</button>
+      </form>
+      {% endif %}
+      {{ note(rec, "toggle") }}
+    </div>
+    {% set rec_busy = '关闭中' if rec.enabled else ('检测中' if rec.strategy == 'evo' else '开启中') %}
+    <form method="post" action="{{ url_for('recordings.toggle') }}" data-switch-busy="{{ rec_busy }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="on" value="{{ '0' if rec.enabled else '1' }}">
+      <button type="submit" class="switch" role="switch" aria-checked="{{ 'true' if rec.enabled else 'false' }}"
+              aria-labelledby="rec-name" {% if rec.blocked %}aria-describedby="rec-blocked"{% endif %}
+              data-switch-busy="{{ rec_busy }}"
+              {{ 'disabled' if rec.blocked and not rec.enabled }}>
+        <span class="switch-track" aria-hidden="true"><span class="switch-knob"><progress class="switch-spinner" aria-hidden="true" hidden></progress></span></span>
+        <span class="switch-state" aria-hidden="true">{{ '已开启' if rec.enabled else '已关闭' }}</span>
+      </button>
+      <span class="sr-only" role="status" aria-live="polite" data-switch-live></span>
+    </form>
+  </div>
+
+  {# 录制策略（2026-11-29 用户定的）：Evo（自己录，默认）/ OBS（用玩家自己的 OBS 录）。开关关着时也显示（没有显卡编码器的电脑先选 OBS 再打开）。
+     改了就存、页面重新打开；选 OBS 时下面写 OBS 连没连上，有"从 OBS 读取"（读 OBS 的控制接口设置：端口、密码） #}
+  <form method="post" action="{{ url_for('recordings.save_strategy') }}" class="setting rec-group" id="rec-strategy-form" data-autosave>
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting-text">
+      <label class="setting-name" for="rec-strategy">录制策略</label>
+      {% if rec.strategy == 'evo' %}{# 2026-11-29 用户要的：选 Evo 时提示可以换 OBS #}
+      <div class="setting-desc" id="rec-evo-desc">如果出现不稳定的情况，请选择 OBS 方案</div>
+      {% endif %}
+      {% if rec.strategy == 'obs' %}
+      <div class="setting-desc" id="rec-obs-desc">使用自己的 OBS 软件录制：画质、声音和其他参数请直接在 OBS 里设置</div>{# 2026-11-29 用户改的说法 #}
+      <div class="setting-desc {{ 'rec-saved' if rec.obs.ok else 'update-hint' }}" id="rec-obs-status"{% if rec.obs_pending %} aria-busy="true"{% endif %}>{{ rec.obs.text }}</div>
+      {% endif %}
+      {{ note(rec, "strategy") }}
+      <div class="setting-desc autosave-status" id="rec-strategy-status" data-autosave-status role="status" aria-live="polite"></div>
+    </div>
+    <select id="rec-strategy" name="strategy" aria-describedby="{{ 'rec-obs-desc rec-obs-status' if rec.strategy == 'obs' else 'rec-evo-desc' }}">
+      {% for one in rec.strategies %}<option value="{{ one.value }}" {{ 'selected' if one.value == rec.strategy }}>{{ one.name }}</option>{% endfor %}
+    </select>
+    <noscript><button type="submit" class="btn">保存</button></noscript>
+  </form>
+  {% if rec.strategy == 'obs' %}
+  <form method="post" action="{{ url_for('recordings.read_obs') }}" class="rec-recheck rec-obs-read" data-busy="正在读取…">
+    <input type="hidden" name="token" value="{{ token }}">
+    <button type="submit" class="btn" aria-describedby="rec-obs-status">从 OBS 读取</button>
+    {{ note(rec, "obs") }}
+  </form>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('recordings.start_record_test') }}" class="setting rec-group" id="rec-test-form"
+        data-status="{{ url_for('recordings.record_test_status') }}" data-video="{{ url_for('recordings.record_test_video') }}"
+        data-stop="{{ url_for('recordings.stop_record_test') }}"
+        data-delete="{{ url_for('recordings.delete_record_test') }}"
+        data-open-folder="{{ url_for('recordings.open_record_test_folder') }}">
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting-text">
+      <div class="setting-name">试录</div>
+      <div class="setting-desc" id="rec-test-desc">按已保存的设置试录，手动停止；试录视频仅临时预览，不会加入录像库，退出自动清理。{% if rec.strategy == 'evo' %}找不到 Apex 时会录整个屏幕。{% endif %}</div>
+      <div class="setting-desc" id="rec-test-status" role="status" aria-live="polite"></div>
+    </div>
+    <div class="setting-actions">
+      <button type="button" class="btn" id="rec-test-button" aria-describedby="rec-test-desc">开始试录</button>
+      <button type="button" class="btn" id="rec-test-save" hidden>停止试录</button>
+      <button type="button" class="btn" id="rec-test-discard" hidden>取消</button>
+      <button type="button" class="btn" id="rec-test-busy" disabled hidden>正在处理…</button>
+      <button type="button" class="btn" id="rec-test-open" hidden>打开所在目录</button>
+      <button type="button" class="btn btn-danger" id="rec-test-delete" hidden>删除试录</button>
+    </div>
+  </form>
+  <video id="rec-test-video" controls playsinline preload="metadata" aria-label="试录回放" hidden
+         style="width:100%;max-height:360px"></video>
+
+  {% if rec.enabled %}
+  {# 从哪里开始录（2026-12-01 用户要的，默认跳伞时；panel_recordings.save_start、recorder.start_point）：改了就存，下面一行说明跟着选的换 #}
+  <form method="post" action="{{ url_for('recordings.save_start') }}" class="setting rec-group" id="rec-start-form" data-autosave>
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting-text">
+      <label class="setting-name" for="rec-start">从哪里开始录</label>
+      <div class="setting-desc" id="rec-start-desc">{{ rec.start_desc }}</div>
+      {{ note(rec, "start") }}
+      <div class="setting-desc autosave-status" id="rec-start-status" data-autosave-status role="status" aria-live="polite"></div>
+    </div>
+    <select id="rec-start" name="start" aria-describedby="rec-start-desc">
+      {% for one in rec.starts %}<option value="{{ one.value }}" {{ 'selected' if one.value == rec.start }}>{{ one.name }}</option>{% endfor %}
+    </select>
+    <noscript><button type="submit" class="btn">保存</button></noscript>
+  </form>
+
+  {# 默认全勾。至少选一种，改了就存。认不出模式的局照常录，所以没有“其他”。 #}
+  <form method="post" action="{{ url_for('recordings.save_modes') }}" class="setting rec-group rec-hl-pick" id="rec-modes-form" data-autosave
+        role="group" aria-labelledby="rec-modes-name" aria-describedby="rec-modes-desc">
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting-name" id="rec-modes-name">录哪些模式</div>
+    <div class="setting-desc" id="rec-modes-desc">{{ rec.modes_desc }}</div>
+    <div class="rec-hl-chips">
+      {% for one in rec.game_modes %}
+      <label class="rec-hl-chip rec-mode-chip">
+        <input type="checkbox" name="modes" value="{{ one.value }}" {{ 'checked' if one.on }}>
+        <span>{{ one.name }}</span>
+      </label>
+      {% endfor %}
+    </div>
+    {{ note(rec, "modes") }}
+    <div class="setting-desc autosave-status" id="rec-modes-status" data-autosave-status role="status" aria-live="polite"></div>
+    <noscript><button type="submit" class="btn">保存</button></noscript>
+  </form>
+
+  {# 剪高光（2026-11-21 用户定的，照 Outplayed 的设置页；panel_recordings.save_highlights、highlights.py）：录制模式、高光包括哪些事件
+     （带录像页那套图标的复选框）、折叠的"高级选项"里每种事件前后录几秒（两个滑块夹着事件的图标，往外拖是录得多，用户要的滑块）。
+     一起保存；录像页的"保存高光"也按这里的切 #}
+  <form method="post" action="{{ url_for('recordings.save_highlights') }}" class="rec-group" id="rec-highlights">
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting">
+      <div class="setting-text"><label class="setting-name" for="rec-mode">录制模式</label></div>
+      <select id="rec-mode" name="mode">
+        {% for one in rec.modes %}<option value="{{ one.value }}" {{ 'selected' if one.value == rec.mode }}>{{ one.name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="setting rec-hl-pick" role="group" aria-labelledby="rec-hl-name" aria-describedby="rec-hl-lang">
+      <div class="setting-name" id="rec-hl-name">高光包括</div>
+      <div class="rec-hl-chips">
+        {% for e in rec.hl_events %}
+        <label class="rec-hl-chip {{ e.css }}">
+          <input type="checkbox" name="on_{{ e.kind }}" value="1" data-hl-on="{{ e.kind }}" {{ 'checked' if e.on }}>
+          {{ ev_icon(e.css, 16) }}<span>{{ e.name }}</span>
+        </label>
+        {% endfor %}
+      </div>
+      {# 用户 11-21 写的：英文、繁体现在认不出"击倒"那一行 #}
+      <p class="setting-desc rec-hl-lang" id="rec-hl-lang">击倒、助攻击倒等事件还在适配多语种中……欢迎加入<a href="{{ feedback_url }}" target="_blank" rel="noopener noreferrer">反馈群</a>帮助适配！</p>
+    </div>
+    <details class="move-data rec-hl-more" id="rec-hl-more">
+      <summary class="btn rec-hl-more-btn">
+        <span>高级选项</span>
+        <svg class="rec-hl-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+      </summary>
+      <div class="rec-hl-rows">
+        {% for e in rec.hl_events %}
+        <div class="rec-hl-row {{ e.css }}{{ ' off' if not e.on }}" data-hl-row="{{ e.kind }}">
+          <span class="rec-hl-name">{{ e.name }}</span>
+          <output class="num rec-hl-value rec-hl-before-value" id="hl-before-{{ e.kind }}-v" for="hl-before-{{ e.kind }}">前 {{ '%g' | format(e.before) }} 秒</output>
+          <input type="range" class="rec-hl-before" id="hl-before-{{ e.kind }}" name="before_{{ e.kind }}" min="0" max="{{ rec.hl_max }}" step="1"
+                 value="{{ '%g' | format(e.before) }}" aria-label="{{ e.name }}：事件前录几秒" aria-valuetext="{{ '%g' | format(e.before) }} 秒" data-hl-side="前"
+                 style="--fill: {{ '%.1f' | format(e.before / rec.hl_max * 100) }}%">
+          <span class="rec-hl-mark" aria-hidden="true">{{ ev_icon(e.css, 14) }}</span>
+          <input type="range" class="rec-hl-after" id="hl-after-{{ e.kind }}" name="after_{{ e.kind }}" min="0" max="{{ rec.hl_max }}" step="1"
+                 value="{{ '%g' | format(e.after) }}" aria-label="{{ e.name }}：事件后录几秒" aria-valuetext="{{ '%g' | format(e.after) }} 秒" data-hl-side="后"
+                 style="--fill: {{ '%.1f' | format(e.after / rec.hl_max * 100) }}%">
+          <output class="num rec-hl-value" id="hl-after-{{ e.kind }}-v" for="hl-after-{{ e.kind }}">后 {{ '%g' | format(e.after) }} 秒</output>
+        </div>
+        {% endfor %}
+      </div>
+      <button type="submit" class="btn-text rec-hl-reset" name="reset" value="1">恢复默认的秒数</button>
+    </details>
+    <div class="rec-hl-foot">
+      <div class="setting-desc rec-note-line" id="rec-hl-status" role="status" aria-live="polite"></div>
+      {{ note(rec, "highlights") }}
+      <noscript><div class="setting"><div class="setting-text"></div><button type="submit" class="btn">保存</button></div></noscript>
+    </div>
+  </form>
+
+  {# 整局录像保留条件（2026-12-04）：只在录制模式为"整局录像"时显示；开启后对局结束读完击杀事件，不满足任一勾选条件的整局自动删掉 #}
+  {# 2026-12-08：多了「只保留吃鸡局」这个直白的预设（wins，等价于 enabled=True、events=["champion"]）；条件勾选只在 filtered 时显示 #}
+  <form method="post" action="{{ url_for('recordings.save_keep') }}" class="rec-group" id="rec-keep-form" {{ 'hidden' if rec.mode != 'full' }}>
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting">
+      <div class="setting-text">
+        <label class="setting-name" for="rec-keep-mode">整局保留条件</label>
+        <div class="setting-desc" id="rec-keep-desc">默认每局都留；选了后两项，打完一局并读完击杀事件，不符合的局（如落地成盒）会自动删掉，节省硬盘</div>
+      </div>
+      <select id="rec-keep-mode" name="keep_mode" aria-describedby="rec-keep-desc">
+        <option value="all" {{ 'selected' if not rec.keep_rules.enabled }}>全部保留</option>
+        <option value="wins" {{ 'selected' if rec.keep_rules.preset == 'wins' }}>只保留吃鸡局</option>
+        <option value="filtered" {{ 'selected' if rec.keep_rules.enabled and rec.keep_rules.preset != 'wins' }}>只保留满足条件的局</option>
+      </select>
+    </div>
+    <div class="setting rec-hl-pick" id="rec-keep-options" role="group" aria-label="满足任一项即保留整局" {{ 'hidden' if not rec.keep_rules.enabled or rec.keep_rules.preset == 'wins' }}>
+      <div class="setting-desc">满足以下<strong>任意一项</strong>即保留整局：</div>
+      <div class="rec-hl-chips">
+        {% for e in rec.keep_rules.events %}
+        <label class="rec-hl-chip {{ e.css }}">
+          <input type="checkbox" name="keep_{{ e.kind }}" value="1" data-keep-on="{{ e.kind }}" {{ 'checked' if e.on }}>
+          {{ ev_icon(e.css, 16) }}<span>{{ e.name }}</span>
+        </label>
+        {% endfor %}
+        {% set kill_on = rec.keep_rules.events | selectattr('kind', 'equalto', 'kill') | map(attribute='on') | first %}
+        <label class="rec-keep-kills" id="rec-keep-kills-wrap" {{ 'hidden' if not kill_on }}>
+          <span>至少</span>
+          <input type="number" id="rec-keep-min-kills" name="min_kills"
+                 min="{{ rec.keep_rules.min_kills_range[0] }}" max="{{ rec.keep_rules.min_kills_range[1] }}" step="1"
+                 value="{{ rec.keep_rules.min_kills }}" inputmode="numeric" aria-label="保留整局所需的最少击杀数">
+          <span>杀</span>
+        </label>
+      </div>
+    </div>
+    <div class="rec-hl-foot">
+      <div class="setting-desc rec-note-line" id="rec-keep-status" role="status" aria-live="polite"></div>
+      {{ note(rec, "keep") }}
+      <noscript><div class="setting"><div class="setting-text"></div><button type="submit" class="btn">保存</button></div></noscript>
+    </div>
+  </form>
+
+  {% if rec.strategy == 'evo' %}{# 用 OBS 录时画质、声音、麦克风都在 OBS 里设置，这几项不显示（2026-11-29 用户定的：不显示，不是变灰） #}
+  {# 录制画面（说法对齐识别"截屏方式"）：只录 Apex 的窗口（默认）/ 录整个屏幕（游戏所在的那块）；名字下面不写说明 #}
+  <form method="post" action="{{ url_for('recordings.save_source') }}" class="setting rec-group" id="rec-source-form" data-autosave>
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting-text">
+      <label class="setting-name" for="rec-source">录制画面</label>
+      {{ note(rec, "source") }}
+      <div class="setting-desc autosave-status" id="rec-source-status" data-autosave-status role="status" aria-live="polite"></div>
+    </div>
+    <select id="rec-source" name="source">
+      {% for one in rec.sources %}
+      <option value="{{ one.value }}"{{ ' selected' if one.value == rec.source }}{{ ' disabled' if one.disabled }}>{{ one.name }}</option>
+      {% endfor %}
+    </select>
+    <noscript><button type="submit" class="btn">保存</button></noscript>
+  </form>
+  {# 画质：几项一起提交，改了哪一项都马上存（settings.html 的 data-autosave，2026-11-28）；下面那一行随选的变（estimates 里先算好了每种组合，脚本只是查表） #}
+  <form method="post" action="{{ url_for('recordings.save_quality') }}" class="rec-group" id="rec-quality" data-autosave
+        data-estimates='{{ rec.estimates | tojson }}' data-quality-labels='{{ rec.quality_labels | tojson }}'>
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting">
+      <div class="setting-text">
+        <label class="setting-name" for="rec-size">分辨率</label>
+        {# 常驻（2026-12-07 用户要的，原文是用户写的）：原画面、120 帧会让显卡忙不过来，录出来几乎不动（反馈版 #204、#214）。
+           分辨率、帧数、画质三个下拉框都连到这句 #}
+        <div class="setting-desc" id="rec-specs-hint">Evo建议您在当且仅当您的电脑配置足够高的时候再选择更高的录制规格。</div>
+      </div>
+      <select id="rec-size" name="size" aria-describedby="rec-specs-hint">
+        {% for one in rec.sizes %}<option value="{{ one.value }}" {{ 'selected' if one.value == rec.current.size }}>{{ one.name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="setting">
+      <div class="setting-text"><label class="setting-name" for="rec-fps">帧数</label></div>
+      <select id="rec-fps" name="fps" aria-describedby="rec-specs-hint">
+        {% for one in rec.fps %}<option value="{{ one }}" {{ 'selected' if one == rec.current.fps }}>{{ one }} 帧</option>{% endfor %}
+      </select>
+    </div>
+    <div class="setting">
+      <div class="setting-text"><label class="setting-name" for="rec-quality-select">画质</label></div>
+      <select id="rec-quality-select" name="quality" aria-describedby="rec-specs-hint">
+        {% for one in rec.qualities %}<option value="{{ one.value }}" {{ 'selected' if one.value == rec.current.quality }}>{{ one.name }}</option>{% endfor %}
+      </select>
+    </div>
+    {# 自定义码率（2026-11-28 用户要的，像 Outplayed 那样）：画质选"自定义"时才显示（页面脚本切换）；没选时也一起提交，记住框里的数 #}
+    <div class="setting" id="rec-kbps-row" {{ 'hidden' if not rec.custom }}>
+      <div class="setting-text"><label class="setting-name" for="rec-kbps">码率（kbps）</label></div>
+      <select id="rec-kbps" name="kbps">
+        {% for one in rec.kbps_choices %}<option value="{{ one }}" {{ 'selected' if one == rec.current.kbps }}>{{ one }}</option>{% endfor %}
+      </select>
+    </div>
+    {% if rec.codecs | length > 1 %}
+    <div class="setting">
+      <div class="setting-text">
+        <label class="setting-name" for="rec-codec">编码格式</label>
+        {# 这句只在选着 AV1 时显示（2026-12-07 用户定的；下面画质那段脚本跟着编码格式藏、显示）。原文是用户写的 #}
+        <div class="setting-desc" id="rec-codec-av1-note"{{ ' hidden' if rec.current.codec != 'av1' }}>AV1虽然在储存空间上会更省，但是其录制的MP4格式不被微信和QQ等主流平台识别，因此推荐使用H.264录制</div>
+        {% if not rec.hevc_decode_ready %}<div class="setting-desc" id="rec-codec-hevc-note"{{ ' hidden' if rec.current.codec != 'hevc' }}>H.265 录像当前暂不生成缩略图且跳过黑屏检测，不影响正常录制与播放</div>{% endif %}
+        {# 不能选的原因写在这里，不写进选项：选项一长下拉框就被撑宽，左边这几行挤成一窄条（2026-11-26） #}
+        <div class="setting-desc" id="rec-codec-why">{% for one in rec.codecs if not one.ready %}{{ one.why }}{% if not loop.last %}<br>{% endif %}{% endfor %}</div>
+      </div>
+      <select id="rec-codec" name="codec">
+        {% for one in rec.codecs %}
+        <option value="{{ one.value }}" {{ 'selected' if one.value == rec.current.codec }}{{ ' disabled' if not one.ready }}>{{ one.name }}{{ '（不能选）' if not one.ready }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% else %}{# 只有一种：不让选，提交时带上它 #}
+    <input type="hidden" name="codec" value="{{ rec.codecs[0].value }}">
+    {% endif %}
+    {# 声音两档（2026-11-21 用户定的）：和画质一起保存 #}
+    <div class="setting">
+      <div class="setting-text">
+        <label class="setting-name" for="rec-audio">声音</label>
+      </div>
+      <select id="rec-audio" name="audio_source">
+        {% for one in rec.audio_sources %}<option value="{{ one.value }}" {{ 'selected' if one.value == rec.current.audio_source }}>{{ one.name }}</option>{% endfor %}
+      </select>
+    </div>
+    {# 录哪个播放设备（2026-12-02 用户要的）：只在"电脑上所有的声音"时显示（页面脚本跟着声音那一项藏、显示），
+       和画质一起保存；下面那句是用户选的说法 #}
+    {% if rec.devices or rec.devices_pending %}
+    <div class="setting" id="rec-device-row" {{ 'hidden' if rec.current.audio_source != 'system' }}>
+      <div class="setting-text">
+        <label class="setting-name" for="rec-device">录哪个播放设备</label>
+        <div class="setting-desc" id="rec-device-hint">{{ rec.device_hint }}</div>
+      </div>
+      <div class="setting-actions inline">
+        <select id="rec-device" name="audio_device" aria-describedby="rec-device-hint"{% if rec.devices_pending %} aria-busy="true"{% endif %}>
+          {% if rec.devices %}{% for one in rec.devices %}<option value="{{ one.value }}" {{ 'selected' if one.selected }}>{{ one.name }}</option>{% endfor %}{% else %}<option value="" disabled selected>正在检测播放设备…</option>{% endif %}
+        </select>
+        <button type="button" class="btn-text rec-device-refresh" id="rec-devices-refresh" data-refresh-devices>刷新设备</button>
+      </div>
+    </div>
+    {% endif %}
+    <div class="setting">
+      <div class="setting-text">
+        <div class="setting-desc" id="rec-estimate" aria-live="polite">{{ rec.estimate or '' }}</div>
+        {{ note(rec, "quality") }}
+        <div class="setting-desc autosave-status" id="rec-quality-status" data-autosave-status role="status" aria-live="polite"></div>
+      </div>
+      <noscript><button type="submit" class="btn">保存</button></noscript>
+    </div>
+  </form>
+
+  {# 麦克风（2026-11-21 用户要的，像 Zoom 那样）：开关；音量滑块（松手自动保存，录像时按它混进第一条音轨）；"测试"录 5 秒、
+     录的时候音量条跟着跳，录完按滑块的音量放给自己听（Web Audio 的增益，能放大到 200%），"再听一遍"不用重录 #}
+  {# 上面一个小标题"麦克风"把开关、设备、音量归成一组（2026-12-05 用户要的）；整组 role="group"，读屏念"麦克风 组" #}
+  <div class="rec-group" id="rec-mic" role="group" aria-labelledby="rec-mic-title">
+    <h3 class="rec-subhead" id="rec-mic-title">麦克风</h3>
+    <div class="setting">
+      <div class="setting-text">
+        <div class="setting-name" id="rec-mic-name">录制</div>{# 这三行原来叫"录麦克风 / 麦克风设备 / 麦克风音量"，有了小标题以后用户改短的（2026-12-05） #}
+      </div>
+      <form method="post" action="{{ url_for('recordings.save_mic') }}">
+        <input type="hidden" name="token" value="{{ token }}">
+        <input type="hidden" name="on" value="{{ '0' if rec.current.mic else '1' }}">
+        <button type="submit" class="switch" role="switch" aria-checked="{{ 'true' if rec.current.mic else 'false' }}" aria-labelledby="rec-mic-name">
+          <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+          <span class="switch-state" aria-hidden="true">{{ '已开启' if rec.current.mic else '已关闭' }}</span>
+        </button>
+      </form>
+    </div>
+    {# 麦克风设备（反馈版 #19，2026-12-05 用户定的：一直显示，开关关着也能选、能测；不写说明；名字原来是"录哪个麦克风"，用户改的）：改了就存，
+       下面的"测试"录这里选的那个。设备名字很长，和"录哪个播放设备"一样上下排 #}
+    {% if rec.mics or rec.mics_pending %}
+    <form method="post" action="{{ url_for('recordings.save_mic_device') }}" class="setting" id="rec-mic-device-row" data-autosave>
+      <input type="hidden" name="token" value="{{ token }}">
+      <div class="setting-text">
+        <label class="setting-name" for="rec-mic-device">设备</label>
+        <div class="setting-desc autosave-status" id="rec-mic-device-status" data-autosave-status role="status" aria-live="polite"></div>
+      </div>
+      <div class="setting-actions inline">
+        <select id="rec-mic-device" name="device"{% if rec.mics_pending %} aria-busy="true"{% endif %}>
+          {% if rec.mics %}{% for one in rec.mics %}<option value="{{ one.value }}" {{ 'selected' if one.selected }}>{{ one.name }}</option>{% endfor %}{% else %}<option value="" disabled selected>正在检测麦克风…</option>{% endif %}
+        </select>
+        <button type="button" class="btn-text rec-device-refresh" id="rec-mics-refresh" data-refresh-devices>刷新设备</button>
+      </div>
+      <noscript><button type="submit" class="btn">保存</button></noscript>
+    </form>
+    {% endif %}
+    <form method="post" action="{{ url_for('recordings.save_mic_volume') }}" class="setting" id="rec-mic-form"
+          data-test="{{ url_for('recordings.start_mic_test') }}" data-status="{{ url_for('recordings.mic_test_status') }}"
+          data-audio="{{ url_for('recordings.mic_test_audio') }}" data-seconds="{{ rec.mic_test_seconds }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <div class="setting-text">
+        <label class="setting-name" for="rec-mic-volume">音量</label>
+        <div class="setting-desc" id="rec-mic-status" aria-live="polite"></div>
+        <div class="rec-meter" id="rec-mic-meter" aria-hidden="true" hidden><span id="rec-mic-level"></span></div>
+      </div>
+      <div class="setting-actions inline rec-mic-actions">
+        <input type="range" id="rec-mic-volume" name="volume" min="{{ rec.mic_volume_range[0] }}" max="{{ rec.mic_volume_range[1] }}"
+               step="{{ rec.mic_volume_range[2] }}" value="{{ rec.current.mic_volume }}" aria-valuetext="{{ rec.current.mic_volume }}%">
+        <output for="rec-mic-volume" class="num volume-value" id="rec-mic-volume-value">{{ rec.current.mic_volume }}%</output>
+        <button type="button" class="btn" id="rec-mic-test">测试</button>
+        <button type="button" class="btn-text" id="rec-mic-replay" hidden>再听一遍</button>
+        <noscript><button type="submit" class="btn">保存</button></noscript>
+      </div>
+    </form>
+  </div>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('recordings.save_limit') }}" class="setting rec-group" id="rec-limit-form" data-autosave>
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="setting-text">
+      <label class="setting-name" for="rec-limit">硬盘上限</label>
+      <div class="setting-desc" id="rec-limit-desc">当前有 <span class="num">{{ rec.count }}</span> 个录像，共 <span class="num">{{ rec.used }}</span>，收藏占用 <span class="num">{{ rec.favorite_used }}</span>{% if rec.free %}，{{ rec.free }}{% endif %}。超过上限时，录完一局从最旧的删起，跳过收藏和快速剪辑</div>
+      {% if rec.protected_at_limit %}
+      <p class="banner-warn rec-limit-note" id="rec-limit-warning"><span class="grow">收藏和快速剪辑共占 <span class="num">{{ rec.protected_used }}</span>，{% if rec.protected_over %}已达到上限{% else %}再录一局（约 <span class="num">{{ rec.match_size }}</span>）就超过上限{% endif %}。新录的未收藏录像也可能被自动清理。可调高上限，或<a class="banner-link" href="{{ url_for('recordings.page', favorites='1') }}">去录像页取消收藏</a>。</span></p>
+      {% endif %}
+      {{ note(rec, "limit") }}
+      <div class="setting-desc autosave-status" id="rec-limit-status" data-autosave-status role="status" aria-live="polite"></div>
+    </div>
+    <div class="setting-actions inline rec-limit">
+      <input type="number" id="rec-limit" name="gb" value="{{ rec.limit }}" min="{{ rec.limit_range[0] }}" max="{{ rec.limit_range[1] }}"
+             step="any" inputmode="decimal" required aria-describedby="rec-limit-desc rec-limit-status{{ ' rec-limit-warning' if rec.protected_at_limit }}">
+      <span class="rec-unit" aria-hidden="true">GB</span>
+      <noscript><button type="submit" class="btn">保存</button></noscript>
+    </div>
+  </form>
+
+  {# 选的位置不能用时：下面"更改保存位置…"展开着，原因写在输入框下面（不写在这一行） #}
+  {% set folder_failed = rec.note and rec.note.where == 'folder' and rec.note.error %}
+  <div class="setting">
+    <div class="setting-text">
+      <div class="setting-name">保存位置</div>
+      <div class="setting-path">{{ rec.folder }}</div>
+      {% if not folder_failed %}{{ note(rec, "folder") }}{% endif %}
+      <div class="setting-desc autosave-status" id="rec-folder-saved" data-autosave-status role="status" aria-live="polite"></div>
+    </div>
+    <div class="setting-actions">
+      <form method="post" action="{{ url_for('recordings.show') }}">
+        <input type="hidden" name="token" value="{{ token }}">
+        <input type="hidden" name="next" value="{{ url_for('settings.page') }}#h-video">
+        <button type="submit" class="btn">打开文件夹</button>
+      </form>
+    </div>
+  </div>
+  {% set folder_open = folder_failed or (rec.move and rec.move.phase in ('copying', 'verifying', 'failed')) %}
+  <details class="move-data" id="rec-folder" {{ 'open' if folder_open }}>
+    <summary>更改保存位置…</summary>
+    <p class="setting-desc">默认仅更改新录像的保存位置，已经录好的不会搬过去，还留在原来的地方。</p>
+    <p class="banner-warn rec-limit-note" id="rec-sidecar-warning"><span class="grow">若手动搬运旧录像，请直接搬运整个 <code>YYYY-MM</code>（按月份）和 <code>highlights</code> 文件夹（内含隐藏的 <code>.json</code> 与 <code>.favorite</code> 文件），切勿仅复制 <code>.mp4</code>，否则事件时间轴、高光关联与收藏标记会丢失。</span></p>
+    {# 改了就存（2026-11-28）："浏览…"选好、粘贴、填完按回车或点别处；存好了页面重新打开，结果写在上面"保存位置"那一行（rec-folder-saved），
+       不能用写在输入框下面；勾选"同时搬迁现有旧录像"时改走预检与后台一键安全迁移 #}
+    <form method="post" action="{{ url_for('recordings.save_folder') }}" class="move-form" id="rec-folder-form" data-autosave
+          data-autosave-done="rec-folder-saved"
+          data-move-check="{{ url_for('recordings.check_recording_move') }}"
+          data-move-start="{{ url_for('recordings.start_recording_move') }}"
+          data-move-progress="{{ url_for('recordings.recording_move_progress') }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <label class="label" for="rec-folder-input">存到哪个文件夹</label>
+      <div class="move-input">
+        <input type="text" id="rec-folder-input" name="folder" value="{{ rec.note.chosen if folder_failed and rec.note.chosen else '' }}"
+               placeholder="比如 D:\Evo 录像" autocomplete="off" spellcheck="false"
+               aria-describedby="{{ 'rec-note-folder ' if folder_failed }}rec-folder-status">
+        <button type="button" class="btn" data-pick-folder>浏览…</button>
+        <noscript><button type="submit" class="btn">保存</button></noscript>
+      </div>
+      {% if folder_failed %}{{ note(rec, "folder") }}{% endif %}
+      <div class="setting-desc autosave-status" id="rec-folder-status" data-autosave-status role="status" aria-live="polite"></div>
+    </form>
+    <label class="setting-desc" for="rec-move-existing" style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer;">
+      <input type="checkbox" id="rec-move-existing" value="1">
+      <span>同时搬迁现有旧录像（推荐，自动保留隐藏的 .json、.jpg 与 .favorite 旁车）</span>
+    </label>
+    <div class="move-check" id="rec-move-panel" role="status" aria-live="polite"
+         data-phase="{{ rec.move.phase if rec.move else 'idle' }}"{{ ' hidden' if not (rec.move and rec.move.phase in ('copying', 'verifying', 'failed')) }}>
+      <p id="rec-move-summary">
+        {%- if rec.move and rec.move.phase in ('copying', 'verifying') -%}
+          正在迁移旧录像到 <span class="move-path">{{ rec.move.target }}</span>（{{ rec.move.percent }}%）…
+        {%- elif rec.move and rec.move.phase == 'failed' -%}
+          <span class="update-error">迁移未完成：{{ rec.move.error }}</span>
+        {%- endif -%}
+      </p>
+      <div class="rec-meter" id="rec-move-meter" aria-hidden="true"{{ ' hidden' if not (rec.move and rec.move.phase in ('copying', 'verifying')) }}><span id="rec-move-bar" style="width:{{ rec.move.percent if rec.move else 0 }}%"></span></div>
+      <div class="setting-actions move-actions" id="rec-move-actions" hidden>
+        <button type="button" class="btn btn-primary" id="rec-move-start-btn">开始迁移</button>
+        <button type="button" class="btn-text" id="rec-move-cancel-btn">取消</button>
+      </div>
+    </div>
+    {% if rec.custom_folder %}
+    <form method="post" action="{{ url_for('recordings.save_folder') }}" class="rec-reset">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="reset" value="1">
+      <button type="submit" class="btn-text">改回默认位置（数据文件夹里的 recordings）</button>
+    </form>
+    {% endif %}
+  </details>
+  <script>
+    // 剪高光：滑块一动，旁边的"前 N 秒 / 后 N 秒"、填色的那一段（--fill）跟着变（读屏软件念"N 秒"）；没勾的事件那一行变淡（照样能调）；
+    // 录制模式、高光包括、高级选项秒数和"恢复默认的秒数"全部自动保存（不刷新页面，2026-11-26 用户要求）
+    (function () {
+      var form = document.getElementById("rec-highlights");
+      if (!form) return;
+      var status = document.getElementById("rec-hl-status");
+      var timer = null, seq = 0, fade = null;
+      function syncRange(r) {
+        var out = document.getElementById(r.id + "-v");
+        if (out) out.textContent = r.dataset.hlSide + " " + r.value + " 秒";
+        r.setAttribute("aria-valuetext", r.value + " 秒");
+        r.style.setProperty("--fill", (r.value / r.max * 100) + "%");
+      }
+      function say(text, isError) {
+        if (!status) return;
+        clearTimeout(fade);
+        status.textContent = text;
+        status.className = "setting-desc rec-note-line " + (isError ? "update-error" : "rec-saved");
+        status.setAttribute("role", isError ? "alert" : "status");
+        if (!isError && text) {
+          fade = setTimeout(function () { status.textContent = ""; }, 2600);
+        }
+      }
+      function save(reset) {
+        clearTimeout(timer);
+        var id = ++seq;
+        var body = new FormData(form);
+        if (reset) body.set("reset", "1");
+        else body.delete("reset");
+        fetch(form.action, { method: "POST", body: body, headers: { "X-Evo-Fetch": "1" } })
+          .then(function (r) { return r.json().then(function (d) { return { ok: r.ok && d.ok, data: d }; }); })
+          .then(function (res) {
+            if (id !== seq) return;
+            if (!res.ok) { say(res.data.error || "没保存", true); return; }
+            if (reset && res.data.picked) {
+              Object.keys(res.data.picked).forEach(function (kind) {
+                var item = res.data.picked[kind];
+                ["before", "after"].forEach(function (side) {
+                  var r = document.getElementById("hl-" + side + "-" + kind);
+                  if (r && item[side] !== undefined) { r.value = String(item[side]); syncRange(r); }
+                });
+              });
+            }
+            say(res.data.text || "已保存", false);
+          })
+          .catch(function () { if (id === seq) say("没保存：Evo 没有回答", true); });
+      }
+      form.querySelectorAll(".rec-hl-row input[type=range]").forEach(function (r) {
+        r.addEventListener("input", function () { syncRange(r); });
+        r.addEventListener("change", function () {
+          clearTimeout(timer);
+          timer = setTimeout(function () { save(false); }, 250);
+        });
+      });
+      form.querySelectorAll("[data-hl-on]").forEach(function (box) {
+        var row = form.querySelector('[data-hl-row="' + box.dataset.hlOn + '"]');
+        box.addEventListener("change", function () {
+          if (row) row.classList.toggle("off", !box.checked);
+          save(false);
+        });
+      });
+      var modeSel = document.getElementById("rec-mode");
+      var keepForm = document.getElementById("rec-keep-form");
+      if (modeSel) modeSel.addEventListener("change", function () {
+        if (keepForm) keepForm.hidden = modeSel.value !== "full";
+        save(false);
+      });
+      var resetBtn = form.querySelector(".rec-hl-reset");
+      if (resetBtn) resetBtn.addEventListener("click", function (e) { e.preventDefault(); save(true); });
+    })();
+    // 整局保留条件（2026-12-04）：切"只保留满足条件的局"露出条件勾选和最少击杀数，改了自动保存
+    // 2026-12-08：「只保留吃鸡局」是个预设（只留吃鸡，不用勾），选它时条件勾选照样藏着
+    (function () {
+      var form = document.getElementById("rec-keep-form");
+      if (!form) return;
+      var modeSel = document.getElementById("rec-keep-mode");
+      var opts = document.getElementById("rec-keep-options");
+      var killBox = form.querySelector('[data-keep-on="kill"]');
+      var killsWrap = document.getElementById("rec-keep-kills-wrap");
+      var minKills = document.getElementById("rec-keep-min-kills");
+      var status = document.getElementById("rec-keep-status");
+      var seq = 0, fade = null;
+      function say(text, isError) {
+        if (!status) return;
+        clearTimeout(fade);
+        status.textContent = text;
+        status.className = "setting-desc rec-note-line " + (isError ? "update-error" : "rec-saved");
+        status.setAttribute("role", isError ? "alert" : "status");
+        if (!isError && text) fade = setTimeout(function () { status.textContent = ""; }, 2600);
+      }
+      function syncUi() {
+        if (opts && modeSel) opts.hidden = modeSel.value !== "filtered";
+        if (killsWrap && killBox) killsWrap.hidden = !killBox.checked;
+      }
+      function syncRules(rules) {
+        if (!rules || typeof rules !== "object") return;
+        if (Array.isArray(rules.events)) {
+          form.querySelectorAll("[data-keep-on]").forEach(function (box) {
+            box.checked = rules.events.indexOf(box.dataset.keepOn) !== -1;
+          });
+        }
+        if (minKills && rules.min_kills != null) minKills.value = String(rules.min_kills);
+        syncUi();
+      }
+      function save() {
+        var id = ++seq;
+        fetch(form.action, { method: "POST", body: new FormData(form), headers: { "X-Evo-Fetch": "1" } })
+          .then(function (r) { return r.json().then(function (d) { return { ok: r.ok && d.ok, data: d }; }); })
+          .then(function (res) {
+            if (id !== seq) return;
+            if (!res.ok) { say(res.data.error || "没保存", true); return; }
+            syncRules(res.data.rules);
+            say(res.data.text || "已保存", false);
+          })
+          .catch(function () { if (id === seq) say("没保存：Evo 没有回答", true); });
+      }
+      if (modeSel) modeSel.addEventListener("change", function () { syncUi(); save(); });
+      form.querySelectorAll("[data-keep-on]").forEach(function (box) {
+        box.addEventListener("change", function () { syncUi(); save(); });
+      });
+      if (minKills) minKills.addEventListener("change", save);
+    })();
+    // 画质那几项一改，下面那一行跟着换（每种组合的估算在 data-estimates 里，panel_recordings.estimate）；
+    // 画质下拉框每一档后面的码率跟着分辨率、帧数、编码格式换（data-quality-labels）；选"自定义"才显示码率那一行（2026-11-28）
+    (function () {
+      var form = document.getElementById("rec-quality");
+      if (!form) return;
+      var table = JSON.parse(form.dataset.estimates || "{}"), out = document.getElementById("rec-estimate");
+      var labels = JSON.parse(form.dataset.qualityLabels || "{}"), kbpsRow = document.getElementById("rec-kbps-row");
+      var deviceRow = document.getElementById("rec-device-row");  // 录哪个播放设备：只在"电脑上所有的声音"时显示
+      var av1Note = document.getElementById("rec-codec-av1-note");  // "AV1 发不了微信、QQ"那句：只在选着 AV1 时显示
+      var hevcNote = document.getElementById("rec-codec-hevc-note");  // H.265 降级提示：只在选着 H.265 时显示
+      form.addEventListener("change", function () {
+        var f = form.elements, custom = f.quality.value === "custom";
+        var names = labels[[f.size.value, f.fps.value, f.codec.value].join("|")] || {};
+        Array.prototype.forEach.call(f.quality.options, function (o) { if (names[o.value]) o.textContent = names[o.value]; });
+        if (kbpsRow) kbpsRow.hidden = !custom;
+        if (deviceRow && f.audio_source) deviceRow.hidden = f.audio_source.value !== "system";
+        if (av1Note && f.codec) av1Note.hidden = f.codec.value !== "av1";
+        if (hevcNote && f.codec) hevcNote.hidden = f.codec.value !== "hevc";
+        var text = table[custom ? "custom|" + f.kbps.value : [f.size.value, f.fps.value, f.quality.value, f.codec.value].join("|")];
+        if (text) out.textContent = text;
+      });
+    })();
+    // AV1 / H.265：显卡编得了，Evo 窗口（WebView2）也要放得了才能选（AV1 2026-11-26、H.265 2026-12-09）。
+    // 两种都靠 Windows 的解码扩展：AV1 要"AV1 视频扩展"、H.265 要"HEVC 视频扩展"（Edge 走 MediaFoundation，
+    // 和 Chrome 自己调 D3D11VA 不一样），所以按这台电脑的 WebView2 自己说的算。
+    // 放不了：和显卡编不了一样变灰、标"不能选"，原因写在左边说明下面；本来选着它的换回第一种能选的
+    (function () {
+      var select = document.getElementById("rec-codec");
+      if (!select) return;
+      var video = document.createElement("video"), why = document.getElementById("rec-codec-why");
+      // codec 串要写到 profile / level：只写 "hvc1" 时 Chromium 一律回 "no"，会把放得了的电脑判成放不了（2026-12-09 实测）
+      [["av1", 'video/mp4; codecs="av01.0.08M.08"', "Evo 窗口放不了 AV1，可以装微软的“AV1 视频扩展”试试"],
+       ["hevc", 'video/mp4; codecs="hvc1.1.6.L153.B0"', "Evo 窗口放不了 H.265，可以装微软的“HEVC 视频扩展”试试"]
+      ].forEach(function (one) {
+        if (video.canPlayType(one[1])) return;
+        var option = select.querySelector('option[value="' + one[0] + '"]');
+        if (!option) return;
+        option.dataset.decodeUnsupported = "1";
+        option.dataset.decodeWhy = one[2];
+        if (!option.disabled) {
+          option.disabled = true;
+          option.textContent = option.textContent + "（不能选）";
+          if (why) why.textContent = [why.textContent, one[2]].filter(Boolean).join("；");
+        }
+        if (select.value === one[0]) {
+          var first = select.querySelector("option:not([disabled])");
+          if (first) { select.value = first.value; select.dispatchEvent(new Event("change", {bubbles: true})); }
+        }
+      });
+    })();
+    // 麦克风音量：拖动时数字跟着变，松手 0.3 秒后保存（不刷新页面）；正在放测试录音时音量马上跟着变。
+    // "测试"：录几秒（音量条跟着跳），录完取回来按滑块的音量放（Web Audio 增益，200% 能放大；放的时候音量条也跟着跳，
+    // 拖滑块能看出大小）；"再听一遍"不重录
+    (function () {
+      var form = document.getElementById("rec-mic-form");
+      if (!form) return;
+      var slider = document.getElementById("rec-mic-volume"), shown = document.getElementById("rec-mic-volume-value");
+      var status = document.getElementById("rec-mic-status"), level = document.getElementById("rec-mic-level");
+      var meterBox = document.getElementById("rec-mic-meter") || form.querySelector(".rec-meter");
+      var testBtn = document.getElementById("rec-mic-test"), replayBtn = document.getElementById("rec-mic-replay");
+      var headers = { "X-Evo-Fetch": "1" }, timer = null, ctx = null, buffer = null, gain = null, playing = null;
+      function say(text) { status.textContent = text; }
+      function setMeterVisible(visible) {
+        if (meterBox) meterBox.hidden = !visible;
+        if (!visible) level.style.width = "0%";
+      }
+      // 音量条按分贝：-60 dB 到 0 dB 对应 0–100%（正常说话大约三分之二，安静时一小截），和 Zoom、Discord 的一样
+      function show(peak) {
+        var db = peak > 0 ? 20 * Math.log10(peak) : -60;
+        level.style.width = Math.max(0, Math.min(100, Math.round((db + 60) / 60 * 100))) + "%";
+      }
+      slider.addEventListener("input", function () {
+        shown.textContent = slider.value + "%";
+        slider.setAttribute("aria-valuetext", slider.value + "%");
+        if (gain) gain.gain.value = slider.value / 100;
+      });
+      slider.addEventListener("change", function () {
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          fetch(form.action, { method: "POST", body: new FormData(form), headers: headers })
+            .then(function (r) { if (!r.ok) throw new Error(); })
+            .catch(function () { shown.textContent = "没存上"; });
+        }, 300);
+      });
+      function play() {
+        if (!buffer) return;
+        if (playing) { try { playing.stop(); } catch (e) {} }
+        var src = ctx.createBufferSource();
+        gain = ctx.createGain();
+        gain.gain.value = slider.value / 100;
+        src.buffer = buffer;
+        var meter = ctx.createAnalyser(), samples = new Float32Array(meter.fftSize);
+        src.connect(gain).connect(meter).connect(ctx.destination);
+        src.onended = function () {
+          if (playing === src) { playing = null; setMeterVisible(false); say("放完了。觉得小就往右拖，再点“再听一遍”"); }
+        };
+        playing = src;
+        setMeterVisible(true);
+        src.start();
+        (function tick() {
+          if (playing !== src) return;
+          meter.getFloatTimeDomainData(samples);
+          var peak = 0;
+          for (var i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
+          show(peak);
+          requestAnimationFrame(tick);
+        })();
+        say("正在放刚才录的（按现在的音量 " + slider.value + "%）");
+      }
+      function poll() {
+        fetch(form.dataset.status, { headers: headers }).then(function (r) { return r.json(); }).then(function (s) {
+          // 内置 OBS 先启动约 1–2 秒（2026-11-30 改成用内置 OBS 录）：这段时间说的话录不进去，提示等一下再说
+          form.setAttribute("aria-busy", s.state === "starting" || s.state === "recording" ? "true" : "false");
+          if (s.state === "starting") {
+            setMeterVisible(false);
+            if (status.dataset.left !== "starting") { status.dataset.left = "starting"; say("正在准备麦克风，马上开始录…"); }
+            setTimeout(poll, 150);
+          } else if (s.state === "recording") {
+            setMeterVisible(true);
+            show(s.level);
+            var left = Math.ceil(s.left);
+            if (status.dataset.left !== String(left)) { status.dataset.left = String(left); say("正在录：说几句话，还剩 " + left + " 秒"); }
+            setTimeout(poll, 120);
+          } else if (s.state === "done") {
+            setMeterVisible(false);
+            fetch(form.dataset.audio + "?t=" + Date.now()).then(function (r) { return r.arrayBuffer(); })
+              .then(function (data) { return ctx.decodeAudioData(data); })
+              .then(function (decoded) { buffer = decoded; testBtn.disabled = false; replayBtn.hidden = false; play(); })
+              .catch(function () { setMeterVisible(false); testBtn.disabled = false; say("录好了，但放不出来"); });
+          } else {
+            setMeterVisible(false);
+            testBtn.disabled = false;
+            say(s.error ? "测试不了：" + s.error : "没录到");
+          }
+        }).catch(function () { setMeterVisible(false); testBtn.disabled = false; say("测试不了：Evo 没有回答"); });
+      }
+      testBtn.addEventListener("click", function () {
+        ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+        if (playing) { try { playing.stop(); } catch (e) {} playing = null; }
+        setMeterVisible(false);
+        testBtn.disabled = true;
+        replayBtn.hidden = true;
+        delete status.dataset.left;
+        say("准备录音……");
+        var body = new FormData(), pick = document.getElementById("rec-mic-device");
+        body.append("token", form.elements.token.value);
+        if (pick) body.append("device", pick.value);  // 录下拉框里现在选的那个麦克风（反馈版 #19）
+        fetch(form.dataset.test, { method: "POST", body: body, headers: headers }).then(function (r) { return r.json(); })
+          .then(function (r) {
+            if (!r.ok) { setMeterVisible(false); testBtn.disabled = false; say(r.error || "测试不了"); return; }
+            poll();
+          })
+          .catch(function () { setMeterVisible(false); testBtn.disabled = false; say("测试不了：Evo 没有回答"); });
+      });
+      replayBtn.addEventListener("click", play);
+    })();
+  </script>
+  {% endif %}
+  <script>
+    (function () {
+      var form = document.getElementById("rec-test-form");
+      var button = document.getElementById("rec-test-button");
+      var save = document.getElementById("rec-test-save"), discard = document.getElementById("rec-test-discard");
+      var busy = document.getElementById("rec-test-busy");
+      var openBtn = document.getElementById("rec-test-open"), deleteBtn = document.getElementById("rec-test-delete");
+      var status = document.getElementById("rec-test-status");
+      var video = document.getElementById("rec-test-video");
+      var seq = 0, phase = "idle", videoLoaded = false;
+
+      function say(message, error) {
+        status.classList.toggle("update-error", !!error);
+        if (status.textContent !== message) status.textContent = message;
+      }
+      function clearVideo() {
+        videoLoaded = false;
+        if (video.getAttribute("src") || !video.hidden) {
+          video.pause();
+          video.removeAttribute("src");
+          video.load();
+          video.hidden = true;
+        }
+      }
+      function controls(state, busyText) {
+        phase = state;
+        var isIdle = state === "idle" || state === "discarded" || state === "error";
+        var isStarting = state === "starting";
+        var isRecording = state === "recording";
+        var isSaving = state === "saving";
+        var isDone = state === "done";
+
+        button.hidden = !(isIdle || isDone);
+        button.disabled = false;
+        button.textContent = isDone ? "重新试录" : "开始试录";
+
+        save.hidden = !isRecording;
+        save.disabled = false;
+
+        discard.hidden = !(isStarting || isRecording);
+        discard.disabled = false;
+        discard.textContent = isStarting ? "取消试录" : "取消";
+
+        busy.hidden = !isSaving;
+        busy.disabled = true;
+        if (busyText) busy.textContent = busyText;
+        else if (!isSaving) busy.textContent = "正在处理…";
+
+        openBtn.hidden = !isDone;
+        openBtn.disabled = false;
+        deleteBtn.hidden = !isDone;
+        deleteBtn.disabled = false;
+
+        form.setAttribute("aria-busy", String(isStarting || isSaving));
+        if (!isDone) clearVideo();
+      }
+      function unavailable(run) {
+        if (run !== seq) return;
+        say("试录状态读取失败", true);
+        if (phase === "starting" || phase === "saving" || phase === "recording") {
+          setTimeout(function () { if (run === seq) poll(run); }, 1000);
+        }
+      }
+      function poll(run, keepNotice) {
+        fetch(form.dataset.status, {cache: "no-store"}).then(function (r) {
+          if (!r.ok) throw new Error();
+          return r.json();
+        }).then(function (s) {
+          if (run !== seq) return;
+          var active = ["starting", "recording", "saving"].includes(s.state);
+          controls(s.state);
+          if (!keepNotice) {
+            if (s.state === "starting") say("正在准备试录…");
+            else if (s.state === "recording") say("正在录制，已录 " + Math.floor(s.elapsed) + " 秒");
+            else if (s.state === "saving") say("正在处理试录视频…");
+            else if (s.state === "error") say("试录失败：" + s.error, true);
+            else if (s.state === "discarded") say("试录已丢弃");
+            else if (s.state === "done") say("试录完成 · " + s.summary);
+          }
+          if (s.state === "done" && !videoLoaded) {
+            video.src = form.dataset.video + "?t=" + Date.now();
+            video.hidden = false;
+            videoLoaded = true;
+          }
+          if (active) setTimeout(function () { if (run === seq) poll(run); }, 250);
+        }).catch(function () { unavailable(run); });
+      }
+      function submit(url, data) {
+        var run = ++seq;
+        fetch(url, {method: "POST", body: data, headers: {"X-Evo-Fetch": "1"}})
+          .then(function (r) { return r.json(); })
+          .then(function (r) {
+            if (run !== seq) return;
+            if (!r.ok) {
+              say(r.error, true);
+              poll(run, true);
+              return;
+            }
+            poll(run);
+          }).catch(function () { unavailable(run); });
+      }
+      button.addEventListener("click", function () {
+        clearVideo();
+        controls("starting");
+        say("正在准备试录…");
+        submit(form.action, new FormData(form));
+      });
+      function stop(keep, busyText, statusText) {
+        var data = new FormData(form);
+        data.set("keep", keep);
+        controls("saving", busyText);
+        say(statusText);
+        submit(form.dataset.stop, data);
+      }
+      save.addEventListener("click", function () { stop("1", "正在处理…", "正在结束试录…"); });
+      discard.addEventListener("click", function () { stop("0", "正在取消…", "正在取消试录…"); });
+      openBtn.addEventListener("click", function () {
+        openBtn.disabled = true;
+        fetch(form.dataset.openFolder, {method: "POST", body: new FormData(form), headers: {"X-Evo-Fetch": "1"}})
+          .then(function (r) { return r.json(); })
+          .then(function (r) {
+            if (phase === "done") openBtn.disabled = false;
+            if (!r.ok) say(r.error || "无法打开试录所在目录", true);
+          })
+          .catch(function () {
+            if (phase === "done") openBtn.disabled = false;
+            say("无法打开试录所在目录", true);
+          });
+      });
+      deleteBtn.addEventListener("click", function () {
+        var run = ++seq;
+        button.disabled = openBtn.disabled = deleteBtn.disabled = true;
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+        video.hidden = true;
+        videoLoaded = false;
+        fetch(form.dataset.delete, {method: "POST", body: new FormData(form), headers: {"X-Evo-Fetch": "1"}})
+          .then(function (r) { return r.json(); })
+          .then(function (r) {
+            if (run !== seq) return;
+            if (!r.ok) {
+              say(r.error || "删除试录失败", true);
+              poll(run, true);
+              return;
+            }
+            controls("idle");
+            say("已删除试录");
+          })
+          .catch(function () {
+            if (run !== seq) return;
+            say("删除试录失败", true);
+            poll(run, true);
+          });
+      });
+      video.addEventListener("error", function () {
+        if (!video.hidden) say("试录已完成，视频无法回放", true);
+      });
+      poll(seq);
+    })();
+    // 旧录像一键安全迁移：仅在勾选"同时搬迁现有旧录像"时拦截表单提交走预检与后台迁移，未勾选时保持原有改了就存
+    (function () {
+      var form = document.getElementById("rec-folder-form");
+      var input = document.getElementById("rec-folder-input");
+      var box = document.getElementById("rec-move-existing");
+      var panel = document.getElementById("rec-move-panel");
+      var summary = document.getElementById("rec-move-summary");
+      var meter = document.getElementById("rec-move-meter");
+      var bar = document.getElementById("rec-move-bar");
+      var actions = document.getElementById("rec-move-actions");
+      var startBtn = document.getElementById("rec-move-start-btn");
+      var cancelBtn = document.getElementById("rec-move-cancel-btn");
+      if (!form || !input || !box || !panel || !summary || !meter || !bar || !actions || !startBtn || !cancelBtn) return;
+      var tokenEl = form.querySelector('input[name="token"]');
+      var pollTimer = null, pendingFolder = "", checkSeq = 0;
+
+      function setSummary(text, isError) {
+        summary.textContent = text;
+        summary.classList.toggle("update-error", Boolean(isError));
+        summary.classList.toggle("rec-saved", !isError && text.indexOf("迁移完成") === 0);
+        panel.setAttribute("role", isError ? "alert" : "status");
+      }
+
+      function hidePanel() {
+        panel.hidden = true;
+        meter.hidden = true;
+        actions.hidden = true;
+        pendingFolder = "";
+      }
+
+      function postForm(url, folder) {
+        var body = new FormData();
+        if (tokenEl) body.append("token", tokenEl.value);
+        body.append("folder", folder);
+        return fetch(url, { method: "POST", body: body, headers: { "X-Evo-Fetch": "1" } })
+          .then(function (r) { return r.json().then(function (d) { return { ok: r.ok && d.ok !== false, data: d }; }); });
+      }
+
+      function runCheck() {
+        var folder = input.value.trim();
+        if (!folder) {
+          panel.hidden = false;
+          meter.hidden = true;
+          actions.hidden = true;
+          setSummary("请先填写或浏览选择目标文件夹", true);
+          return;
+        }
+        var seq = ++checkSeq;
+        panel.hidden = false;
+        meter.hidden = true;
+        actions.hidden = true;
+        setSummary("正在检查目标目录与待迁移录像…", false);
+        postForm(form.dataset.moveCheck, folder)
+          .then(function (res) {
+            if (seq !== checkSeq) return;
+            var d = res.data || {};
+            if (!res.ok) {
+              setSummary("不能迁移到这里：" + (d.blocked || d.problem || d.error || "预检未通过"), true);
+              return;
+            }
+            pendingFolder = folder;
+            var msg = "将把 " + (d.video_count || 0) + " 个录像（共 " + (d.file_count || 0) + " 个文件，含隐藏旁车，约 "
+              + (d.total_text || "0 MB") + "）安全迁移到 " + d.target;
+            if (d.free_text) msg += "（目标盘剩余 " + d.free_text + "）";
+            msg += "。全部复制校验通过后再切换保存位置并清理旧文件。";
+            setSummary(msg, false);
+            actions.hidden = false;
+            startBtn.disabled = false;
+          })
+          .catch(function () {
+            if (seq !== checkSeq) return;
+            setSummary("预检失败：Evo 没有回答", true);
+          });
+      }
+
+      function pollProgress() {
+        clearTimeout(pollTimer);
+        fetch(form.dataset.moveProgress, { headers: { "X-Evo-Fetch": "1" } })
+          .then(function (r) { return r.json(); })
+          .then(function (st) {
+            panel.hidden = false;
+            actions.hidden = true;
+            var phase = st.phase || "idle";
+            var pct = st.percent || 0;
+            if (phase === "copying" || phase === "verifying") {
+              meter.hidden = false;
+              bar.style.width = pct + "%";
+              var label = phase === "verifying" ? "正在校验文件与隐藏旁车" : "正在复制旧录像";
+              setSummary(label + "（" + (st.done_files || 0) + " / " + (st.total_files || 0) + " 个文件，" + pct + "%）…", false);
+              pollTimer = setTimeout(pollProgress, 400);
+              return;
+            }
+            meter.hidden = true;
+            if (phase === "done") {
+              var msg = "迁移完成：已迁移 " + (st.moved_files || 0) + " 个文件到 " + (st.target || "");
+              if (st.skipped && st.skipped.length) {
+                msg += "。以下旧文件因正被占用暂未删除，可稍后手动清理：" + st.skipped.slice(0, 3).join("、")
+                  + (st.skipped.length > 3 ? " 等 " + st.skipped.length + " 项" : "");
+                setSummary(msg, false);
+              } else {
+                setSummary(msg + "，正在刷新页面…", false);
+                setTimeout(function () { location.reload(); }, 1200);
+              }
+              return;
+            }
+            if (phase === "failed") {
+              setSummary("迁移未完成：" + (st.error || "发生错误，原录像已保留"), true);
+            }
+          })
+          .catch(function () {
+            pollTimer = setTimeout(pollProgress, 1000);
+          });
+      }
+
+      function intercept(e) {
+        if (!box.checked) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        runCheck();
+      }
+      form.addEventListener("submit", intercept, true);
+      form.addEventListener("change", function (e) { if (box.checked && e.target === input) intercept(e); }, true);
+      form.addEventListener("keydown", function (e) { if (box.checked && e.key === "Enter" && e.target === input) intercept(e); }, true);
+      form.addEventListener("input", function (e) { if (box.checked && e.target === input && e.inputType === "insertFromPaste") { e.stopImmediatePropagation(); } }, true);
+
+      box.addEventListener("change", function () {
+        if (box.checked) {
+          if (input.value.trim()) runCheck();
+        } else if (panel.dataset.phase === "idle") {
+          hidePanel();
+        }
+      });
+      cancelBtn.addEventListener("click", hidePanel);
+      startBtn.addEventListener("click", function () {
+        if (!pendingFolder) return;
+        startBtn.disabled = true;
+        actions.hidden = true;
+        meter.hidden = false;
+        bar.style.width = "0%";
+        setSummary("正在启动后台迁移…", false);
+        postForm(form.dataset.moveStart, pendingFolder)
+          .then(function (res) {
+            if (!res.ok) {
+              meter.hidden = true;
+              setSummary("无法开始迁移：" + ((res.data && res.data.error) || "请稍后再试"), true);
+              return;
+            }
+            pollProgress();
+          })
+          .catch(function () {
+            meter.hidden = true;
+            setSummary("无法开始迁移：Evo 没有回答", true);
+          });
+      });
+
+      if (panel.dataset.phase === "copying" || panel.dataset.phase === "verifying") {
+        pollProgress();
+      }
+    })();
+  </script>
+</section>
+{% endif %}

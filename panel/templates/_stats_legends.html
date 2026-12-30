@@ -1,0 +1,44 @@
+{#- 个人统计的传奇统计：和地图统计同一张整宽表格，胜率 / 前五率合并一列，并带平均击倒伤害。
+   legends 每一行由 panel_charts.legend_table 算好。 -#}
+{% from "_stats_card.html" import card_head %}
+{% from "_stats_cells.html" import legend_cell %}
+
+{% macro legends_table(legends, range_label) -%}
+<section class="card stats-card" aria-labelledby="h-legends">
+  {{ card_head('h-legends', '传奇统计' ~ range_label) }}
+  {% if legends %}
+  <div class="table-wrap">
+    <table class="stats-table legend-data-table">
+      <thead>
+        <tr>
+          <th scope="col">传奇</th>
+          <th scope="col" class="right">局数</th>
+          <th scope="col" class="right">场均名次</th>
+          <th scope="col" class="right" title="胜率是第一名比例；前五率是第 1–5 名比例">胜率 / 前五率</th>
+          <th scope="col" class="right">场均伤害</th>
+          <th scope="col" class="right">场均击杀</th>
+          <th scope="col" class="right">平均击倒伤害</th>
+          <th scope="col" class="right">累计 RP</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for l in legends %}
+        <tr>
+          {{ legend_cell(l.icon, l.name) }}
+          <td class="right num">{{ l.games }}</td>
+          <td class="right num">{{ l.avg_place }}</td>
+          <td class="right num">{{ l.win_rate }} / {{ l.top5 }}</td>
+          <td class="right num">{{ l.avg_damage }}</td>
+          <td class="right num">{{ l.avg_kills }}</td>
+          <td class="right num">{{ l.damage_per_knockdown }}</td>
+          <td class="right num rp-{{ l.rp_total_class }}">{{ l.rp_total }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="stats-empty">这个范围里还没有认出传奇的对局</div>
+  {% endif %}
+</section>
+{%- endmacro %}

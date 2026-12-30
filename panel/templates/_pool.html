@@ -1,0 +1,41 @@
+{# 侧边栏常驻的「帮 Evo 变得更准」（素材池；2026-12-02 用户定的样子：侧边栏下面一张小卡片，标题旁边「常驻」标签）。
+   2026-12-08 用户定的：Evo 不再自动上传，卡片只剩去素材池网站的入口（开关、份数、名次、说明框都去掉了，不联网）。
+   - 卡片："去网站上传 →"；侧边栏收起时只剩图标、「常驻」和"上传 →"，名字留给读屏软件、悬停弹出 #side-tip
+   - 点了在右边展开浮层（和「Evo 占用」一样：再点、点外面、Esc 收起）：一段开发者的话（2026-12-03 用户写的）+「打开 Evo Pool ↗」，
+     用系统浏览器打开 pool.evotracker.cn（target="_blank"，和总览页那条 Evo Pool 一样） #}
+{% set pool_icon %}<svg class="pool-btn-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path></svg>{% endset %}
+<div class="pool-top" id="pool-top">
+  <button type="button" class="pool-btn" id="pool-open" aria-expanded="false" aria-controls="pool-panel" data-tip="帮 Evo 变得更准">
+    <span class="pool-btn-head">{{ pool_icon }}<span class="pool-btn-label">帮 Evo 变得更准</span><span class="pool-tag">常驻</span></span>
+    <span class="pool-btn-body"><span class="pool-cta"><span class="pool-cta-long">去网站</span>上传 →</span></span>
+  </button>
+  <div class="pool-panel" id="pool-panel" role="region" aria-labelledby="h-pool" hidden>
+    <div class="pool-panel-head">
+      <h2 id="h-pool">帮 Evo 变得更准</h2><span class="pool-tag">常驻</span>
+    </div>
+    <p class="pool-desc">Evo 是一个免费的开源项目，而开源项目离不开社区的支持；Evo 为了最大限度的避免大家的账号被封禁，采用的是纯识别图像的策略来进行数据的记录，因此，来自不同人的更多素材会对我校准、训练识别带来极大帮助，因此，恳请喜欢 Evo 的你积极参与到这项长期活动中，感谢每一个为 Evo 社区做贡献的人！</p>
+    <div class="pool-actions">
+      <a class="btn btn-primary" href="https://pool.evotracker.cn/" target="_blank" rel="noopener noreferrer">打开 Evo Pool ↗</a>
+    </div>
+  </div>
+</div>
+
+<script>
+  // 「帮 Evo 变得更准」：点卡片展开浮层（再点、点外面、Esc 收起）
+  (function () {
+    var box = document.getElementById("pool-top");
+    if (!box) return;
+    var btn = document.getElementById("pool-open"), panel = document.getElementById("pool-panel");
+    function setOpen(open) {
+      panel.hidden = !open;
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    btn.addEventListener("click", function () { setOpen(panel.hidden); });
+    document.addEventListener("click", function (e) {
+      if (!panel.hidden && !box.contains(e.target)) setOpen(false);
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !panel.hidden) { setOpen(false); btn.focus(); }
+    });
+  })();
+</script>

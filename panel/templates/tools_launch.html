@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% from "_peek.html" import back_link %}
+{% block title %}启动项 · 工具 · Evo{% endblock %}
+
+{# 工具页的「启动项」（panel_tools.launch，2026-12-02 用户定的："像买菜一样，想要什么点什么，最后装在一个框里"）。
+   左边按类别列出启动项（launch_options.GROUPS），点一下装进右边的框、再点一下拿出来；"选一个"的那几项（窗口模式、配音……）互相替换。
+   要填数字的（锁帧、分辨率……）选上以后下面出现输入框，数字不对时不装进框、写明原因。
+   右边的框：拼好的一整行、"自己加"、复制、贴到哪儿。
+   左边最上面「读取 Steam 里的启动项」：玩家同意以后选账号，把那个账号现在的启动项换进来改（tools_launch_files.js，能撤销）；
+   只读（2026-12-05 用户定的）：Evo 不写 Steam，改好照样复制、自己粘贴。
+   选了什么记在这台电脑上（localStorage 的 evo-launch），下次打开还在；读不到就从空的开始。
+   上面两栏「自己配」「抄作业」（2026-12-02 用户定的）：抄作业是别的玩家分享的方案（community.py、server/community），
+   点「抄作业」复制好那一行、也换进「自己配」里（能撤销）；登录了能分享现在选的（只传清单里的项，「自己加」的不传）、点赞、点踩。
+   方案名先审后发，之前显示自动起的名字。玩家写的字一律当纯文字放（textContent）。
+   「自己配」最下面「非官方」（2026-12-04 用户定的）：网友投稿的启动项，打开页面时读一次；能点选装进框（接在正式的后面、"自己加"前面），
+   分享方案时不带、抄作业时不动（同"自己加"）；登录了能投稿（先审后发）、点赞、点踩、删自己投的 #}
+
+{% macro item(o, set_id=None) %}
+<div class="lo-item" data-id="{{ o.id }}" data-args="{{ o.args }}"{% if set_id %} data-set="{{ set_id }}"{% endif %}>
+  <button type="button" class="lo-pick" aria-pressed="false" aria-labelledby="lo-l-{{ o.id }}" aria-describedby="lo-n-{{ o.id }}">
+    <span class="lo-tick" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5 10 17.5 19 7"></path></svg></span>
+    <span class="lo-label" id="lo-l-{{ o.id }}">{{ o.label }}</span>
+    <code class="lo-args" data-args-view>{{ o.preview }}</code>
+    <span class="lo-note" id="lo-n-{{ o.id }}">{{ o.note }}</span>
+  </button>
+  {% if o.fields %}
+  <div class="lo-fields" hidden>
+    {% for f in o.fields %}
+    <label class="lo-field">
+      <span class="label">{{ f.label }}</span>
+      <span class="lo-num">
+        <input type="text" inputmode="numeric" autocomplete="off" spellcheck="false" class="num" data-key="{{ f.key }}"
+               value="{{ f.default }}" data-min="{{ f.min }}" data-max="{{ f.max }}" aria-describedby="lo-e-{{ o.id }}">
+        {% if f.unit %}<span class="muted">{{ f.unit }}</span>{% endif %}
+      </span>
+    </label>
+    {% endfor %}
+    <p class="lo-err" id="lo-e-{{ o.id }}"></p>
+  </div>
+  {% endif %}
+</div>
+{% endmacro %}
+
+{% block content %}
+<div>{{ back_link(url_for('tools.page'), '工具') }}</div>
+<section class="card tools-head">
+  <h1 class="tools-h1">启动项</h1>
+  <p class="muted">当前暂时是试验性功能！欢迎使用体验</p>
+</section>
+
+<div class="lo-tabs" role="tablist" aria-label="启动项">
+  <button type="button" role="tab" id="lo-tab-mine" aria-controls="lo-panel-mine" aria-selected="true">自己配</button>
+  <button type="button" role="tab" id="lo-tab-copy" aria-controls="lo-panel-copy" aria-selected="false" tabindex="-1">抄作业</button>
+</div>
+
+{% include "_tools_launch_mine.html" %}
+
+{% include "_tools_launch_copy.html" %}
+
+{% include "_tools_launch_dialogs.html" %}
+
+<p class="lo-credit">启动项清单参考了 <a class="source-link" href="{{ credit.url }}" target="_blank" rel="noopener noreferrer">{{ credit.name }} ↗</a> 整理的版本，感谢</p>
+
+<dialog class="dialog" id="apex-steam-dialog" aria-labelledby="apex-steam-dialog-title" aria-describedby="apex-steam-dialog-desc">
+  <form method="dialog">
+    <h2 id="apex-steam-dialog-title">允许 Evo 读取本机 Steam 账号列表吗？</h2>
+    <p class="dialog-desc" id="apex-steam-dialog-desc">Evo 会列出这台电脑上登录过的 Steam 账号（只显示昵称）让你选，再读出那个账号现在的 Apex 启动项。只读不改 Steam，读到的不保存、不上传。</p>
+    <div class="dialog-actions">
+      <button class="btn" type="submit" value="cancel" autofocus>取消</button>
+      <button class="btn btn-primary" type="submit" value="allow">允许读取</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+{% include "_tools_launch_pick_script.html" %}
+{% include "_tools_launch_copy_script.html" %}
+<script type="module" src="{{ url_for('static', filename='tools_launch_files.js') }}"></script>
+{% include "_tools_launch_tips_script.html" %}
+{% endblock %}

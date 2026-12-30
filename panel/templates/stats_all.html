@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+{% from "_peek.html" import back_link with context %}
+{% from "_stats_banner.html" import review_banner %}
+{% from "_stats_everyone_locked.html" import locked_page %}
+{% from "_stats_everyone_cards.html" import legends_card, combos_card, weapons_card, you_card, tiers_card with context %}
+{% from "_stats_everyone_tables.html" import legends_table, combos_table, weapons_table %}
+{% block title %}数据 · Evo{% endblock %}
+
+{# 数据页"全体玩家"（global_stats.py，2026-10-24 用户决定）：开了匿名统计的所有 Evo 玩家的汇总，和自己的比。
+   没开匿名统计：锁住的样子（后面是看不清的示意，不是真数据），不下载。
+   和「个人统计」「组队统计」一样是两列卡片（2026-10-28 用户决定）：传奇热度、热门组合、大家常用的武器先列 peek 行，点卡片打开完整的表格
+   （part = legends / combos / weapons，还是这个模板，左上角"← 全体玩家"回来）；你在 Evo 玩家中是第四张；段位分布收起来
+   2026-12-06 拆成小片段：这个文件只留页面的骨架（范围 / 模式 / 段位、四张卡片的顺序、刷新按钮的脚本），
+   卡片在 _stats_everyone_cards.html，完整表格在 _stats_everyone_tables.html，锁住的样子在 _stats_everyone_locked.html，
+   卡片和表格共用的小件（颁奖台、"你"那一格、横条、表头）在 _stats_everyone.html，顶部提醒条共用 _stats_banner.html。
+   分类入口在左侧「数据」下面，本页顶部不再摆标签。 #}
+
+{% block content %}
+{% set filters = dict(range=range_key, mode=mode, tier=tier) %}
+
+{{ review_banner(review_count) }}
+
+<div class="stats-top">
+  {% if part %}
+  {{ back_link(url_for('stats', view='all', **filters), '全体玩家') }}
+  {% endif %}
+  {% if allowed %}
+  <div class="everyone-meta">
+    {% if view %}<span><span class="num">{{ view.players }}</span> 名玩家 · <span class="num">{{ '{:,}'.format(view.matches) }}</span> 局 · 更新于 {{ view.updated }}</span>{% endif %}
+  </div>
+  {% endif %}
+</div>
+
+{% if not allowed %}
+{# 没开匿名统计：蒙版 + 锁 + 开启按钮。后面的示意只是几条灰块（读屏软件跳过、点不到），不下载任何数据 #}
+{{ locked_page(token) }}
+
+{% elif not view %}
+{# 开了，但还没下载过：页面打开后脚本马上下载，好了重新打开页面 #}
+<div class="card empty-card" id="everyone-loading" role="status" aria-live="polite">正在下载全体玩家的数据…</div>
+
+{% else %}
+
+<div class="filters">
+  <div class="filter">
+    <span class="label">统计范围</span>
+    <div class="seg" role="group" aria-label="统计范围">
+      {% for key, label in ranges.items() %}
+      <a href="{{ url_for('stats', part=part, view='all', range=key, mode=mode, tier=tier) }}" class="{{ 'on' if range_key == key }}"{% if range_key == key %} aria-current="true"{% endif %}{% if key == 'season' and view.season_from %} title="从 {{ view.season_from[5:].replace('-', '/') }} 算起（按每个人电脑上的日期，开赛那天不算）"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </div>
+  </div>
+  <div class="filter">
+    <span class="label">模式</span>
+    <div class="seg" role="group" aria-label="模式">
+      {% for key, label in modes.items() %}
+      <a href="{{ url_for('stats', part=part, view='all', range=range_key, mode=key) }}" class="{{ 'on' if mode == key }}"{% if mode == key %} aria-current="true"{% endif %}{% if key == 'other' %} title="没认出模式的局，和别的玩法"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </div>
+  </div>
+  {% if mode == 'ranked' %}
+  <div class="filter">
+    <span class="label">段位</span>
+    <div class="seg" role="group" aria-label="段位">
+      {% for key, label in tiers.items() %}
+      <a href="{{ url_for('stats', part=part, view='all', range=range_key, mode=mode, tier=key) }}" class="{{ 'on' if tier == key }}"{% if tier == key %} aria-current="true"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+  <div class="filters-refresh">
+    <span class="everyone-status" id="everyone-status" role="status" aria-live="polite"></span>
+    <button type="button" class="icon-btn refresh-btn" id="everyone-refresh" aria-label="刷新全体玩家的数据" title="刷新">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+    </button>
+  </div>
+</div>
+
+{% if view.season_missing %}
+{# 存着的汇总是服务器按赛季算以前的：没有本赛季（2026-11-03 加的，见 global_stats.RANGES） #}
+<div class="card empty-card range-empty" role="status">
+  <p>统计服务器还没有按赛季汇总，过一会儿点右上角的刷新再试。</p>
+  <p>看看<a class="text-link" href="{{ url_for('stats', part=part, view='all', range='all', mode=mode, tier=tier) }}">全部</a>的数据</p>
+</div>
+{% elif not part %}
+<div class="stats-grid">
+
+{# 1. 传奇热度：全队三个人都算（队友多半是随机匹配到的）。卡片上：选用率、场均名次、你 #}
+{{ legends_card(view, peek, filters) }}
+
+{# 2. 热门组合：全队三个传奇（不管谁用的哪个）。卡片上只放三个头像 #}
+{{ combos_card(view, peek, filters) }}
+
+{# 3. 大家常用的武器（2026-10-28 用户决定）：只有每名玩家自己的（队友的武器认不出），占比按拿在手上的时间算
+   （和"我的"里的最常用武器一样，只算每局第一次拿到武器 1 分钟以后的；页面上不写这条规则）。"你"只是对照，不分好坏 #}
+{{ weapons_card(view, peek, filters) }}
+
+{# 4. 你在 Evo 玩家中：你的场均数字，超过了多少玩家（打了 3 局以上的玩家，按每人的场均比）。四格排成 2×2，没有完整的表格 #}
+{{ you_card(view) }}
+
+</div>
+
+{# 5. 段位分布（收起来，点开看）：每名玩家按最近一局排位的段位算 #}
+{{ tiers_card(view) }}
+
+{% elif part == 'legends' %}
+{{ legends_table(view) }}
+
+{% elif part == 'combos' %}
+{{ combos_table(view) }}
+
+{% elif part == 'weapons' %}
+{{ weapons_table(view) }}
+{% endif %}
+
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+// 刷新：下载一次汇总（POST /stats/everyone/refresh），好了重新打开页面；没下载到就写在按钮旁边。
+// 还没下载过、或者下载了 24 小时以上时，打开页面就自动下载一次（fetch_now）
+(() => {
+  const btn = document.getElementById("everyone-refresh");
+  if (!btn) return;
+  const status = document.getElementById("everyone-status");
+  const loading = document.getElementById("everyone-loading");
+  const say = (text) => { if (status) status.textContent = text; if (loading) loading.textContent = text; };
+  async function refresh() {
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+    say("正在下载…");
+    try {
+      const body = new FormData();
+      body.append("token", "{{ token }}");
+      const reply = await fetch("{{ url_for('refresh_everyone') }}", { method: "POST", body });
+      const result = await reply.json();
+      if (result.ok) { location.reload(); return; }
+      say(`没下载到：${result.error}。稍后点右上角的刷新再试`);
+    } catch (e) {
+      say("没下载到，稍后点右上角的刷新再试");
+    }
+    btn.disabled = false;
+    btn.removeAttribute("aria-busy");
+  }
+  btn.addEventListener("click", refresh);
+  {% if fetch_now %}refresh();{% endif %}
+})();
+</script>
+{% endblock %}

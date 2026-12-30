@@ -1,0 +1,114 @@
+{# 总览页左列「当前地图」下面的「赛季倒计时」（seasons.countdown_card）：排位赛段和赛季还剩多久。
+   2026-11-26 用户要求放到侧边栏，2026-12-03 为了给侧边栏的赞助位腾地方挪回总览页（用户定的；当天又要求放到「当前地图」下面、
+   和猎杀线一样在设置页"常规"里加开关：默认开，关了就不画，见 panel_settings.season_countdown_on）。
+   - 一张卡片，标题"第 N 赛季"、右边"MM-DD 开赛"；下面两格并排（排位 Split 1/2、赛季结束），每格：还剩多久、进度条和百分比、本地截止时间、
+     误差 / 关闭匹配的提示。原来侧边栏点开才看到的浮层，现在直接摊在卡片上，没有按钮
+   - 纯离线读 config/seasons.json，不联网；当前赛季没配结束时间时不渲染；页面上每秒走（下面的脚本），不设 aria-live 免得打扰读屏软件 #}
+{% set season_cd = season_countdown() %}
+{% if season_cd %}
+<section class="card season-cd-card" id="season-cd" aria-labelledby="h-season-cd">
+  <div class="card-head">
+    <h2 id="h-season-cd">{{ season_cd.label }}</h2>
+    <span class="muted small"><span class="num">{{ season_cd.start_text }}</span> 开赛</span>
+  </div>
+  <div class="season-cd-row">
+    {% for s in season_cd.slots %}
+    <div class="season-cd-slot season-cd-{{ s.key }}{{ ' is-ended' if s.ended }}{{ ' is-urgent' if s.urgent }}"
+         data-key="{{ s.key }}" data-start="{{ s.start }}" data-end="{{ s.end }}"
+         data-estimated="{{ '1' if s.estimated else '0' }}"
+         {% if s.next_end %}data-next-start="{{ s.next_start }}" data-next-end="{{ s.next_end }}" data-next-estimated="{{ '1' if s.next_estimated else '0' }}"{% endif %}>
+      <div class="season-cd-row-top">
+        <span class="label" data-cd-name>{{ s.name }}</span>
+        <span class="season-cd-badge is-{{ s.badge_kind }}" data-cd-badge{% if s.badge_tip %} title="{{ s.badge_tip }}"{% endif %}>{{ s.badge }}</span>
+      </div>
+      <div class="season-cd-left">
+        <span class="season-cd-prefix"{% if s.ended %} hidden{% endif %}>还剩</span>
+        <span class="season-cd-value num" data-cd-left>{{ s.left }}</span>
+      </div>
+      <div class="season-cd-prog">
+        <div class="season-cd-track" role="progressbar" aria-label="{{ s.name }}进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ s.pct }}" data-cd-bar>
+          <span class="season-cd-fill" style="width: {{ s.pct }}%" data-cd-fill></span>
+        </div>
+        <span class="season-cd-pct num" data-cd-pct>{{ s.pct }}%</span>
+      </div>
+      <div class="season-cd-meta">
+        <time data-cd-at>{{ '预计 ' if s.estimated and not s.ended else '' }}{{ s.end_text }}{{ ' 已结束' if s.ended else ' 结束' }}</time>
+        {% if s.note %}<div class="season-cd-note" data-cd-note>{{ s.note }}</div>{% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+<script>
+  // 每秒走（2026-12-03 跟着卡片从 base.html 挪到这里，只有总览页加载）：
+  // 纯本地时钟每秒更新（不联网），Split 1 到点自动切到 Split 2，过了结束时刻写"已结束"
+  (function () {
+    var card = document.getElementById("season-cd");
+    if (!card) return;
+
+    function pad(n) { return (n < 10 ? "0" : "") + n; }
+    function leftText(sec) {
+      var s = Math.floor(sec);
+      if (s <= 0) return "已结束";
+      if (s >= 86400) return Math.floor(s / 86400) + " 天 " + Math.floor((s % 86400) / 3600) + " 小时";
+      return pad(Math.floor(s / 3600)) + ":" + pad(Math.floor((s % 3600) / 60)) + ":" + pad(s % 60);
+    }
+    function atText(ts, now) {
+      var d = new Date(ts * 1000);
+      var md = pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+      return d.getFullYear() === now.getFullYear() ? md : d.getFullYear() + "-" + md;
+    }
+    function tick() {
+      var now = new Date(), nowSec = now.getTime() / 1000;
+      card.querySelectorAll(".season-cd-slot").forEach(function (slot) {
+        var start = Number(slot.dataset.start), end = Number(slot.dataset.end);
+        var est = slot.dataset.estimated === "1";
+        if (end <= nowSec && slot.dataset.nextEnd) {
+          start = Number(slot.dataset.nextStart);
+          end = Number(slot.dataset.nextEnd);
+          est = slot.dataset.nextEstimated === "1";
+          slot.dataset.start = String(start);
+          slot.dataset.end = String(end);
+          slot.dataset.estimated = est ? "1" : "0";
+          delete slot.dataset.nextStart;
+          delete slot.dataset.nextEnd;
+          var name = slot.querySelector("[data-cd-name]");
+          if (name) name.textContent = "排位 · Split 2";
+          var barEl = slot.querySelector("[data-cd-bar]");
+          if (barEl) barEl.setAttribute("aria-label", "排位 · Split 2进度");
+          var badge = slot.querySelector("[data-cd-badge]");
+          if (badge) {
+            badge.textContent = est ? "预计" : "第 2 赛段";
+            badge.className = "season-cd-badge " + (est ? "is-warn" : "is-info");
+          }
+        }
+        var left = end - nowSec, ended = left <= 0, urgent = !ended && left <= 3 * 86400;
+        var span = end - start;
+        var pct = span <= 0 ? 100 : Math.round(Math.max(0, Math.min(1, (nowSec - start) / span)) * 100);
+        slot.classList.toggle("is-ended", ended);
+        slot.classList.toggle("is-urgent", urgent);
+        var prefix = slot.querySelector(".season-cd-prefix");
+        if (prefix) prefix.hidden = ended;
+        var leftEl = slot.querySelector("[data-cd-left]");
+        if (leftEl) leftEl.textContent = leftText(left);
+        var fill = slot.querySelector("[data-cd-fill]");
+        if (fill) fill.style.width = pct + "%";
+        var bar = slot.querySelector("[data-cd-bar]");
+        if (bar) bar.setAttribute("aria-valuenow", String(pct));
+        var pctEl = slot.querySelector("[data-cd-pct]");
+        if (pctEl) pctEl.textContent = pct + "%";
+        var atEl = slot.querySelector("[data-cd-at]");
+        if (atEl) atEl.textContent = (est && !ended ? "预计 " : "") + atText(end, now) + (ended ? " 已结束" : " 结束");
+        if (ended) {
+          var badgeEl = slot.querySelector("[data-cd-badge]");
+          if (badgeEl) { badgeEl.textContent = "已结束"; badgeEl.className = "season-cd-badge is-muted"; badgeEl.removeAttribute("title"); }
+          var noteEl = slot.querySelector("[data-cd-note]");
+          if (noteEl) noteEl.remove();
+        }
+      });
+    }
+    tick();
+    setInterval(tick, 1000);
+  })();
+</script>
+{% endif %}

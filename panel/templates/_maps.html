@@ -1,0 +1,102 @@
+{# 总览页的地图轮换（map_rotation.py，2026-10-28 用户决定）：匹配、排位、轮换模式各一格：现在的地图（轮换模式是玩法 + 地图）、
+   还剩多久（每秒走，overview.html 的脚本）、下一张和换图的时刻（电脑上的时间，"下一张：残月（20:00）"，2026-11-13 用户要求）。
+   在"最近对局"上面，不占六维图那一列。
+   还没问过（maps.ask）：卡片上只问一句，点了"显示"才联网（隐私说明承诺过新的联网功能先问，代码签名也要求这样）。
+   整张卡片由 POST /maps/refresh 重画（下载以后换掉）。maps：map_rotation.card()；error：这次没下载到的原因（只在重画时有）。
+   不放数据来源的链接（2026-10-29 用户要求去掉，0.4.4；对方只要求排行榜、服务器状态注明来源，隐私说明里写着数据来自哪里） #}
+{% if maps.ask %}
+<section class="card maps-card maps-ask" id="maps-card" aria-labelledby="h-maps">
+  <div class="card-head"><h2 id="h-maps">当前地图</h2></div>
+  <p class="maps-ask-text">显示匹配、排位、轮换模式现在的地图和倒计时？需要联网下载地图轮换，不发送任何战绩。</p>
+  <div class="maps-ask-actions">
+    {% for value, label in (('1', '显示'), ('0', '不用了')) %}
+    <form method="post" action="{{ url_for('settings.maps_setting') }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="on" value="{{ value }}">
+      <input type="hidden" name="next" value="{{ url_for('overview') }}">
+      <button type="submit" class="btn{{ ' btn-primary' if value == '1' }}">{{ label }}</button>
+    </form>
+    {% endfor %}
+    <span class="maps-ask-foot">以后可以在<a class="text-link" href="{{ url_for('settings.page') }}">设置页</a>更改</span>
+  </div>
+</section>
+{% else %}
+<section class="card maps-card" id="maps-card" aria-labelledby="h-maps"{% if maps.fetch %} data-fetch="1"{% endif %}>
+  <div class="card-head"><h2 id="h-maps">当前地图</h2>
+    {%- if maps.schedule %}
+    <button type="button" class="btn maps-sched-open" data-maps-sched-open aria-haspopup="dialog">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+      48 小时时间表
+    </button>
+    {%- endif %}
+  </div>
+  <div class="maps-row">
+    {% for m in maps.modes %}
+    {% set next_label = '下一场' if m.key == 'mixtape' else '下一张' %}
+    <div class="maps-slot"{% if m.end %} data-end="{{ m.end }}"{% endif %}{% if m.next_end %} data-next-end="{{ m.next_end }}" data-next="{{ m.next }}"{% endif %}>
+      <div class="label">{{ m.name }}</div>
+      {% if m.title %}
+      <div class="maps-title" data-title>{{ m.title }}</div>
+      {% if m.sub %}<div class="maps-sub" data-sub>{{ m.sub }}</div>{% endif %}
+      <div class="maps-left">还剩 <span class="num" data-left>{{ m.left }}</span></div>
+      <div class="maps-next">{{ next_label }}：<span data-next-name>{{ m.next or '—' }}</span>{% if m.at %}<span class="maps-at">（<time data-at>{{ m.at }}</time>）</span>{% endif %}</div>
+      {% else %}
+      <div class="maps-title muted">—</div>
+      <div class="maps-next">{{ '正在获取…' if maps.fetch and not error else '暂时没有这个模式的数据' }}</div>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% if error %}<p class="maps-error" role="status">没取到最新的地图轮换：{{ error }}。过一会儿会自动再试</p>{% endif %}
+  {%- if maps.schedule %}{% set s = maps.schedule %}
+  {# 往后 48 小时的时间表（2026-12-04 用户选的 C 版：一天一页的竖排日历，今天 / 明天 / 后天切换；反馈版 #41）。数据是
+     map_rotation.schedule_view：统计服务器照现在的轮换规律推的。放在卡片里面，卡片重画时一起换（开着时卡片不重画，见 overview.html）。
+     "现在"那条线、哪张正在打由 overview.html 的脚本按电脑的时间每 30 秒更新。到 48 小时就停，不写"以后的先不排"（用户要求） #}
+  <dialog class="dialog maps-sched-dialog" id="maps-sched" aria-labelledby="h-maps-sched" data-hour-px="{{ s.hour_px }}">
+    <div class="support-body">
+      <h2 id="h-maps-sched" tabindex="-1">往后 48 小时的地图</h2>
+      {%- if s.same_time %}
+      <div class="sched-same">
+        <span class="sched-same-k">明天这个时候 <span class="num">{{ s.same_time.hm }}</span></span>
+        {%- for name, map in s.same_time.maps %}
+        <span class="sched-same-v"><span class="label">{{ name }}</span><b>{{ map }}</b></span>
+        {%- endfor %}
+      </div>
+      {%- endif %}
+      <div class="sched-tabs" role="tablist" aria-label="哪一天">
+        {%- for p in s.pages %}
+        <button type="button" class="sched-tab" role="tab" id="sched-tab-{{ loop.index0 }}" aria-controls="sched-page-{{ loop.index0 }}"
+                aria-selected="{{ 'true' if loop.first else 'false' }}" tabindex="{{ '0' if loop.first else '-1' }}">{{ p.tab }} <span class="num">{{ p.date }}</span></button>
+        {%- endfor %}
+      </div>
+      <div class="sched-scroll">
+        {%- for p in s.pages %}
+        <div class="sched-page" role="tabpanel" id="sched-page-{{ loop.index0 }}" aria-labelledby="sched-tab-{{ loop.index0 }}"
+             data-start="{{ p.start|int }}" data-end="{{ p.end|int }}"{% if not loop.first %} hidden{% endif %}>
+          <div class="sched-heads" aria-hidden="true"><span></span>{% for c in p.cols %}<span class="label">{{ c.name }}</span>{% endfor %}</div>
+          <div class="sched-body" style="height: {{ p.height }}px">
+            <div class="sched-hours" aria-hidden="true">{% for label, top in p.hours %}<span style="top: {{ top }}px">{{ label }}</span>{% endfor %}</div>
+            <div class="sched-grid" aria-hidden="true">{% for label, top in p.hours %}<i style="top: {{ top }}px"></i>{% endfor %}</div>
+            {%- for c in p.cols %}
+            <ul class="sched-col" aria-label="{{ c.name }}">
+              {%- for b in c.blocks %}
+              <li class="sched-blk c{{ b.color }}{{ ' past' if b.past }}{{ ' now' if b.now }}" style="top: {{ b.top }}px; height: {{ b.height }}px"
+                  data-start="{{ b.start|int }}" data-end="{{ b.end|int }}" title="{{ b.map }} {{ b.text }}"><b>{{ b.map }}</b> <span class="num">{{ b.text }}</span></li>
+              {%- endfor %}
+            </ul>
+            {%- endfor %}
+            <div class="sched-line sched-now" hidden aria-hidden="true"><span>现在 <time></time></span></div>
+            {%- if p.same_top is not none %}
+            <div class="sched-line sched-same-line" style="top: {{ p.same_top }}px" aria-hidden="true"><span>这个时候</span></div>
+            {%- endif %}
+          </div>
+        </div>
+        {%- endfor %}
+      </div>
+      <p class="sched-foot">按现在的轮换规律推算，不是官方时间表{% if s.cut %}。<span class="num">{{ s.cut.text }}</span> {{ s.cut.why }}，之后可能换图{% else %}；赛季更新、活动时可能变{% endif %}。</p>
+      <div class="dialog-actions"><button type="button" class="btn" data-maps-sched-close>关闭</button></div>
+    </div>
+  </dialog>
+  {%- endif %}
+</section>
+{% endif %}

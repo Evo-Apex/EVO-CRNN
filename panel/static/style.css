@@ -1,0 +1,21 @@
+/* Evo 面板样式的入口：模板只引这一个文件（base.html），各页的样式按页面分在同目录的 style_*.css 里。
+   这里按原来写在一个文件里的先后顺序引入，后面的规则照旧能盖过前面的；新加一页的样式就新建一个
+   style_页面.css，在下面按顺序加一行。@import 必须写在所有规则前面。 */
+@import url("style_base.css");  /* 公共：颜色变量、字体、Evo 窗口标题栏、侧边栏、提示和弹窗、筛选栏、按钮、表格、分页 */
+@import url("style_overview.css");  /* 总览页 */
+@import url("style_stats.css");  /* 数据页 */
+@import url("style_settings.css");  /* 设置页（含一键更新、更改数据位置、收支公示、账户页的微信小程序） */
+@import url("style_motion.css");  /* 动效，和几页在内容区变窄时的排法 */
+@import url("style_radar.css");  /* 六维图 */
+@import url("style_overview_cards.css");  /* 总览页的地图轮换、猎杀线、赛季倒计时，侧边栏下面的 Evo 占用 */
+@import url("style_seasons.css");  /* 赛季页（录入历史赛季数据）、数据页和队友一起的 RP 走势 */
+@import url("style_esports.css");  /* 电竞页（赛事、训练赛积分、每周总结） */
+@import url("style_watch.css");  /* 看直播页 */
+@import url("style_recordings.css");  /* 录像页 */
+@import url("style_feedback.css");  /* 反馈页 */
+@import url("style_account.css");  /* 账户页和侧边栏的账户块 */
+@import url("style_tools.css");  /* 工具页 */
+@import url("style_duo.css");  /* 双视角复盘 */
+@import url("style_promo.css");  /* 赞助位 */
+@import url("style_messages.css");  /* 消息页 */
+@import url("style_packs.css");  /* 开箱页 */
