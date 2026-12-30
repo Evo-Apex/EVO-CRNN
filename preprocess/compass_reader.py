@@ -263,8 +263,10 @@ def detect_minimap_rotation_mode(
             continue
 
         sz = 96
-        g0 = cv2.cvtColor(cv2.resize(m0, (sz, sz), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
-        g1 = cv2.cvtColor(cv2.resize(m1, (sz, sz), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
+        r0 = cv2.resize(m0, (sz, sz), interpolation=cv2.INTER_AREA) if m0.shape[:2] != (sz, sz) else m0
+        r1 = cv2.resize(m1, (sz, sz), interpolation=cv2.INTER_AREA) if m1.shape[:2] != (sz, sz) else m1
+        g0 = (cv2.cvtColor(r0, cv2.COLOR_BGR2GRAY) if r0.ndim == 3 else r0).astype(np.float32)
+        g1 = (cv2.cvtColor(r1, cv2.COLOR_BGR2GRAY) if r1.ndim == 3 else r1).astype(np.float32)
 
         # 构造环形掩码 挖掉中心玩家箭头圆与外框四角
         yy, xx = np.ogrid[:sz, :sz]

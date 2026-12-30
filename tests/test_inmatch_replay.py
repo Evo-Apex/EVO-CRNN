@@ -251,6 +251,117 @@ class InMatchReplayTests(unittest.TestCase):
         mode_rot, _ = detect_minimap_rotation_mode(rot_crops, headings)
         self.assertEqual(mode_rot, "rotate")
 
+    def test_ring_clock_sub10s_decimal_alias_guard(self) -> None:
+        # 复现实机缩圈最后十秒小数点误读成冒号的完整尾段序列 验证全部被过滤并顺延归零
+        raw_seq = [
+            (366.0, "0:13", True),
+            (367.0, "0:12", True),
+            (368.0, "0:11", True),
+            (369.0, "0:10", True),
+            (370.0, "9:22", True),
+            (371.0, "8:23", True),
+            (372.0, None, True),
+            (373.0, None, True),
+            (374.0, "5:22", True),
+            (375.0, "4:21", True),
+            (376.0, "3:21", True),
+            (377.0, "2:22", True),
+            (378.0, "1:21", True),
+            (379.0, "0:21", True),
+            (380.0, "0:00", True),
+            (381.0, "0:00", True),
+            (382.0, None, True),
+            (385.0, "01:58", False),
+            (386.0, "01:57", False),
+            (387.0, "01:56", False),
+        ]
+        samples = [
+            RingClockSample(t=t, raw_text=txt, ring_closing=cls, confidence=0.98)
+            for t, txt, cls in raw_seq
+        ]
+        solved = solve_ring_clock_timeline(samples)
+        self.assertEqual(len(solved), len(raw_seq))
+        # 从十三秒一路严格递减至零秒 无任何九分二十二秒或四分二十一秒别名泄漏
+        for i in range(14):
+            self.assertTrue(solved[i].locked, msg=f"idx={i}")
+            self.assertEqual(solved[i].ring_clock_sec, 13 - i, msg=f"idx={i}")
+        # 归零滞留读数保留零秒 空白尾帧返回空值 不伪造零
+        self.assertEqual(solved[14].ring_clock_sec, 0)
+        self.assertEqual(solved[15].ring_clock_sec, 0)
+        self.assertIsNone(solved[16].ring_clock_sec)
+        # 下一轮等待态重新锁相
+        self.assertEqual(solved[17].ring_clock, "01:58")
+        self.assertEqual(solved[19].ring_clock, "01:56")
+
+    def test_minimap_vo_dual_path_sign_parity_and_rotation(self) -> None:
+        from preprocess.minimap_vo import estimate_trajectory_odometry
+
+        # 生成高纹理大图并沿已知北向玩家轨迹裁出九十六乘九十六小地图块
+        rng = np.random.default_rng(123)
+        world = np.full((320, 320, 3), 55, dtype=np.uint8)
+        for _ in range(90):
+            x0, y0 = int(rng.integers(10, 290)), int(rng.integers(10, 290))
+            w0, h0 = int(rng.integers(8, 36)), int(rng.integers(8, 36))
+            col = int(rng.integers(95, 210))
+            cv2.rectangle(world, (x0, y0), (x0 + w0, y0 + h0), (col, col, col), -1)
+            cv2.rectangle(world, (x0, y0), (x0 + w0, y0 + h0), (35, 35, 35), 1)
+
+        # 玩家向东加四像素向南加二像素移动 地形相对玩家反向移动
+        positions = [(140.0 + i * 4.0, 140.0 + i * 2.0) for i in range(6)]
+        bgr_frames = []
+        gray_frames = []
+        png_frames = []
+        for cx, cy in positions:
+            M = np.float32([[1.0, 0.0, 47.5 - cx], [0.0, 1.0, 47.5 - cy]])
+            patch = cv2.warpAffine(world, M, (96, 96), flags=cv2.INTER_LINEAR)
+            bgr_frames.append(patch)
+            gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+            gray_frames.append(gray)
+            ok, buf = cv2.imencode(".png", gray)
+            self.assertTrue(ok)
+            png_frames.append(buf.tobytes())
+
+        t_secs = [i * 0.5 for i in range(6)]
+        segs = [0] * 6
+        steps_bgr = estimate_trajectory_odometry(bgr_frames, t_secs, segs, minimap_rotate=False)
+        steps_gray = estimate_trajectory_odometry(gray_frames, t_secs, segs, minimap_rotate=False)
+        steps_png = estimate_trajectory_odometry(png_frames, t_secs, segs, minimap_rotate=False)
+
+        # 灰度与彩色输入以及无损压缩字节输出完全一致
+        self.assertEqual(steps_bgr, steps_gray)
+        self.assertEqual(steps_bgr, steps_png)
+        self.assertEqual(steps_bgr[0].method, "anchor")
+        for s in steps_bgr[1:]:
+            self.assertEqual(s.state, "locked")
+            self.assertIsNotNone(s.dx_px)
+            self.assertIsNotNone(s.dy_px)
+            self.assertAlmostEqual(s.dx_px, 4.0, delta=0.15)
+            self.assertAlmostEqual(s.dy_px, 2.0, delta=0.15)
+        self.assertAlmostEqual(steps_bgr[-1].cum_x_px, 20.0, delta=0.4)
+        self.assertAlmostEqual(steps_bgr[-1].cum_y_px, 10.0, delta=0.4)
+
+        # 旋转模式反旋测试 朝向持续旋转时仍能还原北向直线位移
+        headings = [0.0, 35.0, 75.0, 120.0, 165.0, 210.0]
+        rot_frames = []
+        for g, h in zip(gray_frames, headings):
+            # 旋转小地图朝向 h 时地形相对正北逆时针旋转 h 度
+            rm = cv2.getRotationMatrix2D((47.5, 47.5), h, 1.0)
+            rot_frames.append(cv2.warpAffine(g, rm, (96, 96), flags=cv2.INTER_LINEAR))
+        steps_rot = estimate_trajectory_odometry(
+            rot_frames, t_secs, segs, headings_deg=headings, minimap_rotate=True
+        )
+        self.assertAlmostEqual(steps_rot[-1].cum_x_px, 20.0, delta=1.5)
+        self.assertAlmostEqual(steps_rot[-1].cum_y_px, 10.0, delta=1.5)
+
+        # 分段切换与超长断档校验 不跨段连线 断档返回空值失锁
+        segs_split = [0, 0, 0, 1, 1, 1]
+        t_gap = [0.0, 0.5, 6.5, 7.0, 7.5, 8.0]
+        steps_split = estimate_trajectory_odometry(gray_frames, t_gap, segs_split, minimap_rotate=False)
+        self.assertEqual(steps_split[2].state, "lost")
+        self.assertIsNone(steps_split[2].dx_px)
+        self.assertEqual(steps_split[3].method, "anchor")
+        self.assertEqual(steps_split[3].cum_x_px, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

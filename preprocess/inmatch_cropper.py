@@ -248,18 +248,66 @@ def solve_ring_clock_timeline(
     min_inliers: int = 3,
     min_span_sec: float = 2.0,
     reset_jump_sec: float = 15.0,
+    max_closing_sec: int = 299,
 ) -> list[SolvedRingClock]:
     """Denoise and backfill post-match ring countdowns via -1 s/s RANSAC phase-lock.
 
     Each contiguous round of identical (segment_id, ring_closing) follows
-    remaining_sec(t) = T_zero - t with slope strictly -1 s/s. Returns None when
-    consensus cannot be established rather than fabricating guesses.
+    remaining_sec(t) = T_zero - t with slope strictly -1 s/s. Filters sub-10s
+    S.CC decimal-dot aliasing (e.g. '9.22' misread as '9:22' with ~ -60 s/s
+    slope) so the locked -1 s/s countdown extrapolates cleanly down to 0:00.
+    Returns None when consensus cannot be established rather than fabricating guesses.
     """
     n = len(samples)
     if n == 0:
         return []
 
-    parsed: list[int | None] = [parse_clock_to_seconds(s.raw_text) for s in samples]
+    raw_parsed: list[int | None] = [parse_clock_to_seconds(s.raw_text) for s in samples]
+    parsed: list[int | None] = list(raw_parsed)
+
+    # 护栏一 缩圈态不存在超过五分钟的倒计时 直接过滤五至九秒小数点误读成冒号的别名
+    for i, s in enumerate(samples):
+        val = parsed[i]
+        if val is not None and s.ring_closing and val > max_closing_sec:
+            parsed[i] = None
+
+    # 护栏二 缩圈态连续出现约负六十秒每秒陡降且无负一斜率邻点支持时判定为小数秒别名并剔除
+    run_start = 0
+    while run_start < n:
+        run_end = run_start + 1
+        while (
+            run_end < n
+            and samples[run_end].segment_id == samples[run_start].segment_id
+            and samples[run_end].ring_closing == samples[run_start].ring_closing
+        ):
+            run_end += 1
+        if samples[run_start].ring_closing:
+            valid_idx = [k for k in range(run_start, run_end) if parsed[k] is not None]
+            has_minus1_neighbor: set[int] = set()
+            for pos, k in enumerate(valid_idx):
+                t0_k = samples[k].t + float(parsed[k])  # type: ignore[arg-type]
+                for nb in (pos - 1, pos + 1):
+                    if 0 <= nb < len(valid_idx):
+                        kn = valid_idx[nb]
+                        dt_nb = abs(samples[kn].t - samples[k].t)
+                        t0_nb = samples[kn].t + float(parsed[kn])  # type: ignore[arg-type]
+                        if 0.15 <= dt_nb <= 6.0 and abs(t0_nb - t0_k) <= inlier_tol_sec:
+                            has_minus1_neighbor.add(k)
+                            break
+            alias_drop: set[int] = set()
+            for pos in range(1, len(valid_idx)):
+                k1, k2 = valid_idx[pos - 1], valid_idx[pos]
+                dt = samples[k2].t - samples[k1].t
+                if 0.15 <= dt <= 6.0:
+                    slope = (float(parsed[k2]) - float(parsed[k1])) / dt  # type: ignore[arg-type]
+                    if -90.0 <= slope <= -35.0:
+                        if k1 not in has_minus1_neighbor:
+                            alias_drop.add(k1)
+                        if k2 not in has_minus1_neighbor:
+                            alias_drop.add(k2)
+            for k in alias_drop:
+                parsed[k] = None
+        run_start = run_end
 
     # 按分段和缩圈状态以及倒计时显著回升切分独立计时轮次
     groups: list[list[int]] = []
@@ -267,11 +315,23 @@ def solve_ring_clock_timeline(
     last_valid_t0: float | None = (
         samples[0].t + parsed[0] if parsed[0] is not None else None
     )
+    confirmed_t0: float | None = None
 
     for i in range(1, n):
         prev = samples[i - 1]
         s = samples[i]
         split = (s.segment_id != prev.segment_id) or (s.ring_closing != prev.ring_closing)
+        # 护栏三 缩圈态已锁相进入最后十二点五秒尾段时 丢弃偏离锁相值的突发跳变读数且不拆轮
+        if (
+            not split
+            and s.ring_closing
+            and confirmed_t0 is not None
+            and parsed[i] is not None
+        ):
+            expected_rem = confirmed_t0 - s.t
+            if -0.5 <= expected_rem <= 12.5 and abs(float(parsed[i]) - expected_rem) > inlier_tol_sec:
+                parsed[i] = None
+
         if not split and parsed[i] is not None and last_valid_t0 is not None:
             t0_cur = s.t + parsed[i]
             # 只有连续两帧支持新零点才切轮 防止单帧误读把同一轮拆碎
@@ -292,11 +352,17 @@ def solve_ring_clock_timeline(
             groups.append(cur)
             cur = [i]
             last_valid_t0 = s.t + parsed[i] if parsed[i] is not None else None
+            confirmed_t0 = None
         else:
             cur.append(i)
             if parsed[i] is not None:
                 cand_t0 = s.t + parsed[i]
-                if last_valid_t0 is None or abs(cand_t0 - last_valid_t0) <= reset_jump_sec:
+                if last_valid_t0 is None:
+                    last_valid_t0 = cand_t0
+                elif abs(cand_t0 - last_valid_t0) <= inlier_tol_sec:
+                    confirmed_t0 = cand_t0
+                    last_valid_t0 = cand_t0
+                elif abs(cand_t0 - last_valid_t0) <= reset_jump_sec:
                     last_valid_t0 = cand_t0
     groups.append(cur)
 
@@ -328,18 +394,26 @@ def solve_ring_clock_timeline(
             t_last_inlier = max(pt[1] for pt in best_inliers)
             for idx in idxs:
                 t_val = samples[idx].t
-                rem = int(round(best_t0 - t_val))
+                rem_f = best_t0 - t_val
+                rem = int(round(rem_f))
                 # 仅在物理非负且不过度外推超出锚点范围时回填 避免在无时钟开局阶段伪造读数
                 within_bounds = (
                     0 <= rem <= 3600
                     and (t_val >= t_first_inlier - 15.0)
                     and (t_val <= t_last_inlier + 15.0)
                 )
-                if within_bounds:
+                # 缩圈归零后游戏会保留约四秒归零显示 仅在原读数为零且贴近零点时保留零秒
+                zero_hold = (
+                    closing_flag
+                    and raw_parsed[idx] == 0
+                    and -5.0 <= rem_f < 0.0
+                )
+                if within_bounds or zero_hold:
+                    sec_out = 0 if zero_hold else rem
                     solved[idx] = SolvedRingClock(
                         t=t_val,
-                        ring_clock=format_seconds_to_clock(rem, leading_zero_min=not closing_flag),
-                        ring_clock_sec=rem,
+                        ring_clock=format_seconds_to_clock(sec_out, leading_zero_min=not closing_flag),
+                        ring_clock_sec=sec_out,
                         ring_closing=closing_flag,
                         locked=True,
                         inlier_count=len(best_inliers),

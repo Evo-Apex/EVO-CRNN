@@ -19,6 +19,14 @@ from .inmatch_cropper import (
     solve_ring_clock_timeline,
 )
 from .layout import LayoutConfig, load_layout_config
+from .minimap_vo import (
+    VoStep,
+    decode_minimap_frame_96,
+    derotate_minimap_96,
+    estimate_trajectory_odometry,
+    estimate_vo_step_fft,
+    estimate_vo_step_lk_ransac,
+)
 from .pipeline import FieldCrop, HudPreprocessor, PreprocessResult
 from .screen_cropper import detect_bars_universal, detect_letterbox_bars
 from .summary_gate import (
@@ -44,15 +52,21 @@ __all__ = [
     "SolvedRingClock",
     "SummaryTopAnchor",
     "TopBannerStillnessGate",
+    "VoStep",
     "bridge_compass_sequence",
     "circular_diff_deg",
     "crop_inmatch_regions",
     "crop_summary_gated",
+    "decode_minimap_frame_96",
+    "derotate_minimap_96",
     "detect_bars_universal",
     "detect_letterbox_bars",
     "detect_minimap_rotation_mode",
     "detect_ring_closing_bar",
     "estimate_compass_strip_shift_px",
+    "estimate_trajectory_odometry",
+    "estimate_vo_step_fft",
+    "estimate_vo_step_lk_ransac",
     "has_foreground_signal",
     "has_minimap_frame",
     "load_layout_config",
