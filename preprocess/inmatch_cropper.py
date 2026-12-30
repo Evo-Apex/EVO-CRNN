@@ -1,0 +1,367 @@
+"""Post-match in-match HUD cropper and physical -1 s/s ring clock solver.
+
+Zero PyTorch dependency (pure NumPy + OpenCV). Crops ring countdown clock,
+ring closing status bar, top compass strip/heading, and minimap regions across
+all supported aspect ratios and letterbox configurations.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Sequence
+
+import cv2
+import numpy as np
+
+from .screen_cropper import ScreenMapping, detect_letterbox_bars, parse_aspect
+
+# 1920x1080 基准参考坐标 均贴顶部对应边缘换算
+MINIMAP_ANCHOR: tuple[str, str] = ("top", "left")
+MINIMAP_ROI: tuple[int, int, int, int] = (49, 48, 244, 242)
+
+RING_ANCHOR: tuple[str, str] = ("top", "left")
+RING_CLOSING_BAR_ROI: tuple[int, int, int, int] = (49, 314, 244, 16)
+RING_CLOCK_WAIT_ROI: tuple[int, int, int, int] = (144, 308, 114, 36)
+RING_CLOCK_CLOSE_ROI: tuple[int, int, int, int] = (208, 330, 88, 30)
+RING_PHASE_BADGE_ROI: tuple[int, int, int, int] = (92, 302, 48, 48)
+
+COMPASS_ANCHOR: tuple[str, str] = ("top", "center")
+COMPASS_STRIP_ROI: tuple[int, int, int, int] = (660, 48, 600, 36)
+COMPASS_HEADING_ROI: tuple[int, int, int, int] = (934, 87, 52, 32)
+
+
+def resolve_bars(
+    img_bgr: np.ndarray,
+    aspect: str | float | None = None,
+    bars: tuple[float, float, float, float] | str | None = "auto",
+) -> tuple[float | None, tuple[float, float, float, float] | None]:
+    asp = parse_aspect(aspect)
+    resolved = detect_letterbox_bars(img_bgr, game_aspect=asp) if bars == "auto" else bars
+    return asp, resolved
+
+
+def unsqueeze_crop_to_base_aspect(
+    crop_bgr: np.ndarray,
+    mapper: ScreenMapping,
+    *,
+    min_ratio_delta: float = 0.05,
+) -> np.ndarray:
+    """Restore stretched aspect crops such as 4:3-stretch back to 1:1 base proportions."""
+    if crop_bgr.size == 0 or mapper.sx <= 1e-6 or mapper.sy <= 1e-6:
+        return crop_bgr
+    stretch = mapper.sx / mapper.sy
+    if abs(stretch - 1.0) < min_ratio_delta:
+        return crop_bgr
+    h, w = crop_bgr.shape[:2]
+    target_w = max(4, int(round(w / stretch)))
+    if target_w == w:
+        return crop_bgr
+    interp = cv2.INTER_AREA if target_w < w else cv2.INTER_LINEAR
+    return cv2.resize(crop_bgr, (target_w, h), interpolation=interp)
+
+
+def has_minimap_frame(
+    img_bgr: np.ndarray,
+    *,
+    aspect: str | float | None = None,
+    bars: tuple[float, float, float, float] | str | None = "auto",
+    min_tb: float = 0.42,
+    min_right: float = 0.25,
+) -> tuple[bool, float]:
+    """Verify Apex minimap top/bottom white borders and right center tick (~0.1 ms)."""
+    asp, resolved_bars = resolve_bars(img_bgr, aspect=aspect, bars=bars)
+    mp = ScreenMapping.create(img_bgr.shape, MINIMAP_ANCHOR, asp, resolved_bars)
+    x0, y0, x1, y1 = mp.box(MINIMAP_ROI, img_bgr.shape)
+    h, w = img_bgr.shape[:2]
+    if x1 - x0 < 60 or y1 - y0 < 60 or y0 < 5 or y1 >= h - 5 or x0 < 5 or x1 >= w - 5:
+        return False, 0.0
+    g = cv2.cvtColor(img_bgr[y0 - 5 : y1 + 6, x0 - 5 : x1 + 6], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gh, gw = g.shape
+    ix0, ix1 = int(gw * 0.12), int(gw * 0.88)
+    iy0, iy1 = int(gh * 0.12), int(gh * 0.88)
+    top_strip = g[:11, ix0:ix1]
+    bot_strip = g[-11:, ix0:ix1]
+    right_strip = g[iy0:iy1, -11:]
+    # 沿单行和单列检测直线亮边 过滤非局内桌面或跳伞画面
+    top_diff = top_strip - np.median(top_strip, axis=0, keepdims=True)
+    bot_diff = bot_strip - np.median(bot_strip, axis=0, keepdims=True)
+    right_diff = right_strip - np.median(right_strip, axis=1, keepdims=True)
+    t_row = float((top_diff >= 18.0).mean(axis=1).max())
+    b_row = float((bot_diff >= 18.0).mean(axis=1).max())
+    r_col = float((right_diff >= 18.0).mean(axis=0).max())
+    tb = min(t_row, b_row)
+    present = bool(tb >= min_tb and r_col >= min_right)
+    return present, round(min(tb, r_col), 4)
+
+
+def detect_ring_closing_bar(bar_bgr: np.ndarray) -> tuple[bool, float]:
+    """Detect whether the horizontal ring closing progress bar is active.
+
+    Combines full-width light rectangular border continuity (works at 0%-5% fill
+    and under all colorblind modes) with left-aligned warm fill evidence.
+    """
+    if bar_bgr.size == 0 or bar_bgr.shape[0] < 6 or bar_bgr.shape[1] < 40:
+        return False, 0.0
+    h, w = bar_bgr.shape[:2]
+    g = cv2.cvtColor(bar_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    ix0, ix1 = int(w * 0.04), int(w * 0.88)
+    # 缩圈条上下存在贯通全宽的细亮边框 内部填充比边框暗
+    top_band = g[: max(2, h // 3), ix0:ix1]
+    bot_band = g[h - max(2, h // 3) :, ix0:ix1]
+    mid_band = g[max(1, h // 3) : max(2, h - h // 3), ix0:ix1]
+    top_max = top_band.max(axis=0)
+    bot_max = bot_band.max(axis=0)
+    mid_med = np.median(mid_band, axis=0)
+    top_edge = float((top_max >= mid_med + 18.0).mean())
+    bot_edge = float((bot_max >= mid_med + 18.0).mean())
+    border_score = min(top_edge, bot_edge)
+
+    # 同步检测从左端开始的暖橙填充条 应对亮背景降低边框对比度
+    band = bar_bgr[max(0, int(h * 0.20)) : max(1, int(h * 0.80)), :]
+    b = band[:, :, 0].astype(np.int16)
+    g_ch = band[:, :, 1].astype(np.int16)
+    r = band[:, :, 2].astype(np.int16)
+    warm = (r >= 120) & ((r - b) >= 40) & ((r - g_ch) >= 12)
+    col_hit = warm.mean(axis=0) >= 0.30
+    left_edge_hit = float(col_hit[: max(1, w // 6)].mean())
+    best_run = 0
+    cur_run = 0
+    for hit in col_hit:
+        if hit:
+            cur_run += 1
+            if cur_run > best_run:
+                best_run = cur_run
+        else:
+            cur_run = 0
+    run_ratio = best_run / max(1, w)
+    warm_ok = bool(run_ratio >= 0.18 and left_edge_hit >= 0.60)
+    border_ok = bool(border_score >= 0.68)
+    return bool(border_ok or warm_ok), round(max(border_score, run_ratio), 4)
+
+
+@dataclass(frozen=True)
+class InMatchCrops:
+    ring_closing: bool
+    ring_bar_ratio: float
+    ring_clock: np.ndarray
+    ring_clock_wait: np.ndarray
+    ring_clock_close: np.ndarray
+    compass_heading: np.ndarray
+    compass_strip: np.ndarray
+    minimap: np.ndarray
+    bars: tuple[float, float, float, float] | None
+
+
+def crop_inmatch_regions(
+    img_bgr: np.ndarray,
+    *,
+    aspect: str | float | None = None,
+    bars: tuple[float, float, float, float] | str | None = "auto",
+    unsqueeze_clock: bool = True,
+    unsqueeze_compass: bool = False,
+    unsqueeze_minimap: bool = True,
+) -> InMatchCrops:
+    """Crop ring clock, compass heading/strip, and minimap from one full in-match frame."""
+    asp, resolved_bars = resolve_bars(img_bgr, aspect=aspect, bars=bars)
+    m_tl = ScreenMapping.create(img_bgr.shape, MINIMAP_ANCHOR, asp, resolved_bars)
+    m_tc = ScreenMapping.create(img_bgr.shape, COMPASS_ANCHOR, asp, resolved_bars)
+
+    bar_crop = m_tl.cut(img_bgr, RING_CLOSING_BAR_ROI)
+    ring_closing, bar_ratio = detect_ring_closing_bar(bar_crop)
+
+    wait_crop = m_tl.cut(img_bgr, RING_CLOCK_WAIT_ROI)
+    close_crop = m_tl.cut(img_bgr, RING_CLOCK_CLOSE_ROI)
+    if unsqueeze_clock:
+        wait_crop = unsqueeze_crop_to_base_aspect(wait_crop, m_tl)
+        close_crop = unsqueeze_crop_to_base_aspect(close_crop, m_tl)
+
+    comp_heading = m_tc.cut(img_bgr, COMPASS_HEADING_ROI)
+    if unsqueeze_compass:
+        comp_heading = unsqueeze_crop_to_base_aspect(comp_heading, m_tc)
+    comp_strip = m_tc.cut(img_bgr, COMPASS_STRIP_ROI)
+
+    minimap = m_tl.cut(img_bgr, MINIMAP_ROI)
+    if unsqueeze_minimap:
+        minimap = unsqueeze_crop_to_base_aspect(minimap, m_tl)
+
+    active_clock = close_crop if ring_closing else wait_crop
+    return InMatchCrops(
+        ring_closing=ring_closing,
+        ring_bar_ratio=bar_ratio,
+        ring_clock=active_clock,
+        ring_clock_wait=wait_crop,
+        ring_clock_close=close_crop,
+        compass_heading=comp_heading,
+        compass_strip=comp_strip,
+        minimap=minimap,
+        bars=resolved_bars,
+    )
+
+
+def parse_clock_to_seconds(text: str | None) -> int | None:
+    """Parse MM:SS or M:SS string into total seconds or None if malformed."""
+    if not text or ":" not in text:
+        return None
+    parts = text.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        minutes = int(parts[0])
+        seconds = int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= minutes <= 59 and 0 <= seconds <= 59):
+        return None
+    return minutes * 60 + seconds
+
+
+def format_seconds_to_clock(sec: int | None, *, leading_zero_min: bool = True) -> str | None:
+    if sec is None or sec < 0:
+        return None
+    m, s = divmod(int(sec), 60)
+    return f"{m:02d}:{s:02d}" if leading_zero_min else f"{m}:{s:02d}"
+
+
+@dataclass(frozen=True)
+class RingClockSample:
+    t: float
+    raw_text: str | None
+    ring_closing: bool
+    confidence: float = 0.0
+    segment_id: int = 0
+
+
+@dataclass(frozen=True)
+class SolvedRingClock:
+    t: float
+    ring_clock: str | None
+    ring_clock_sec: int | None
+    ring_closing: bool
+    locked: bool
+    inlier_count: int
+
+
+def solve_ring_clock_timeline(
+    samples: Sequence[RingClockSample],
+    *,
+    inlier_tol_sec: float = 1.5,
+    min_inliers: int = 3,
+    min_span_sec: float = 2.0,
+    reset_jump_sec: float = 15.0,
+) -> list[SolvedRingClock]:
+    """Denoise and backfill post-match ring countdowns via -1 s/s RANSAC phase-lock.
+
+    Each contiguous round of identical (segment_id, ring_closing) follows
+    remaining_sec(t) = T_zero - t with slope strictly -1 s/s. Returns None when
+    consensus cannot be established rather than fabricating guesses.
+    """
+    n = len(samples)
+    if n == 0:
+        return []
+
+    parsed: list[int | None] = [parse_clock_to_seconds(s.raw_text) for s in samples]
+
+    # 按分段和缩圈状态以及倒计时显著回升切分独立计时轮次
+    groups: list[list[int]] = []
+    cur: list[int] = [0]
+    last_valid_t0: float | None = (
+        samples[0].t + parsed[0] if parsed[0] is not None else None
+    )
+
+    for i in range(1, n):
+        prev = samples[i - 1]
+        s = samples[i]
+        split = (s.segment_id != prev.segment_id) or (s.ring_closing != prev.ring_closing)
+        if not split and parsed[i] is not None and last_valid_t0 is not None:
+            t0_cur = s.t + parsed[i]
+            # 只有连续两帧支持新零点才切轮 防止单帧误读把同一轮拆碎
+            if t0_cur - last_valid_t0 > reset_jump_sec:
+                next_confirms = False
+                for j in range(i + 1, min(n, i + 4)):
+                    if (
+                        samples[j].segment_id == s.segment_id
+                        and samples[j].ring_closing == s.ring_closing
+                        and parsed[j] is not None
+                        and abs((samples[j].t + parsed[j]) - t0_cur) <= 3.0
+                    ):
+                        next_confirms = True
+                        break
+                if next_confirms:
+                    split = True
+        if split:
+            groups.append(cur)
+            cur = [i]
+            last_valid_t0 = s.t + parsed[i] if parsed[i] is not None else None
+        else:
+            cur.append(i)
+            if parsed[i] is not None:
+                cand_t0 = s.t + parsed[i]
+                if last_valid_t0 is None or abs(cand_t0 - last_valid_t0) <= reset_jump_sec:
+                    last_valid_t0 = cand_t0
+    groups.append(cur)
+
+    solved: list[SolvedRingClock | None] = [None] * n
+
+    for idxs in groups:
+        valid_pts = [(idx, samples[idx].t, parsed[idx]) for idx in idxs if parsed[idx] is not None]
+        closing_flag = samples[idxs[0]].ring_closing
+        best_t0: float | None = None
+        best_inliers: list[tuple[int, float, int]] = []
+
+        # 一维零点共识搜索 候选点即为各观测的 t + sec
+        for _, t_c, sec_c in valid_pts:
+            t0_cand = t_c + float(sec_c)
+            inliers = [
+                pt for pt in valid_pts if abs((pt[1] + float(pt[2])) - t0_cand) <= inlier_tol_sec
+            ]
+            if len(inliers) > len(best_inliers):
+                best_inliers = inliers
+                best_t0 = float(np.median([pt[1] + float(pt[2]) for pt in inliers]))
+
+        span_ok = False
+        if best_inliers:
+            ts = [pt[1] for pt in best_inliers]
+            span_ok = (max(ts) - min(ts)) >= min_span_sec or len(best_inliers) >= max(min_inliers, 4)
+
+        if best_t0 is not None and len(best_inliers) >= min_inliers and span_ok:
+            t_first_inlier = min(pt[1] for pt in best_inliers)
+            t_last_inlier = max(pt[1] for pt in best_inliers)
+            for idx in idxs:
+                t_val = samples[idx].t
+                rem = int(round(best_t0 - t_val))
+                # 仅在物理非负且不过度外推超出锚点范围时回填 避免在无时钟开局阶段伪造读数
+                within_bounds = (
+                    0 <= rem <= 3600
+                    and (t_val >= t_first_inlier - 15.0)
+                    and (t_val <= t_last_inlier + 15.0)
+                )
+                if within_bounds:
+                    solved[idx] = SolvedRingClock(
+                        t=t_val,
+                        ring_clock=format_seconds_to_clock(rem, leading_zero_min=not closing_flag),
+                        ring_clock_sec=rem,
+                        ring_closing=closing_flag,
+                        locked=True,
+                        inlier_count=len(best_inliers),
+                    )
+                else:
+                    solved[idx] = SolvedRingClock(
+                        t=t_val,
+                        ring_clock=None,
+                        ring_clock_sec=None,
+                        ring_closing=closing_flag,
+                        locked=False,
+                        inlier_count=len(best_inliers),
+                    )
+        else:
+            for idx in idxs:
+                solved[idx] = SolvedRingClock(
+                    t=samples[idx].t,
+                    ring_clock=None,
+                    ring_clock_sec=None,
+                    ring_closing=closing_flag,
+                    locked=False,
+                    inlier_count=len(best_inliers),
+                )
+
+    return [item for item in solved if item is not None]

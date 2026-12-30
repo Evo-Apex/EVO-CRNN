@@ -395,6 +395,8 @@ def main() -> int:
     hud_rows = read_jsonl(splits_dir / "test_hud_top.jsonl")
     sum_rows = read_jsonl(splits_dir / "test_summary.jsonl")
     xp_rows = read_jsonl(splits_dir / "test_xp.jsonl")
+    ring_clock_rows = read_jsonl(splits_dir / "test_ring_clock.jsonl")
+    compass_rows = read_jsonl(splits_dir / "test_compass.jsonl")
 
     val_real_neg_rows = read_jsonl(args.val_real_neg) if args.val_real_neg is not None else []
     test_real_neg_rows = read_jsonl(args.test_real_neg) if args.test_real_neg is not None else []
@@ -424,6 +426,14 @@ def main() -> int:
     if test_real_neg_rows:
         report["real_negative_audit"] = eval_real_negatives(
             sess, input_name, test_real_neg_rows, input_mode, height, default_w, charset, min_conf=mc, min_valid_prob=mv
+        )
+    if ring_clock_rows:
+        report["ring_clock_test_w128"] = eval_manifest(
+            sess, input_name, ring_clock_rows, input_mode, height, default_w, charset, min_conf=mc, min_valid_prob=mv
+        )
+    if compass_rows:
+        report["compass_test_w128"] = eval_manifest(
+            sess, input_name, compass_rows, input_mode, height, default_w, charset, min_conf=mc, min_valid_prob=mv
         )
     if dynamic_w and default_w != 96:
         report["hud_test_w96"] = eval_manifest(sess, input_name, hud_rows, input_mode, height, 96, charset, min_conf=mc, min_valid_prob=mv)
@@ -535,6 +545,16 @@ def main() -> int:
             f"masked={report['xp_test_w128']['exact']}/{report['xp_test_w128']['count']} "
             f"({100*report['xp_test_w128']['exact_rate']:.2f}%)"
         ) if report["xp_test_w128"]["count"] else "0",
+        "ring_clock_w128": (
+            f"masked={report['ring_clock_test_w128']['exact']}/{report['ring_clock_test_w128']['count']} "
+            f"({100*report['ring_clock_test_w128']['exact_rate']:.2f}%) | "
+            f"gated={100*report['ring_clock_test_w128']['gated_precision']:.2f}%@cov{100*report['ring_clock_test_w128']['gated_coverage']:.2f}%"
+        ) if "ring_clock_test_w128" in report else None,
+        "compass_w128": (
+            f"masked={report['compass_test_w128']['exact']}/{report['compass_test_w128']['count']} "
+            f"({100*report['compass_test_w128']['exact_rate']:.2f}%) | "
+            f"gated={100*report['compass_test_w128']['gated_precision']:.2f}%@cov{100*report['compass_test_w128']['gated_coverage']:.2f}%"
+        ) if "compass_test_w128" in report else None,
         "hud_cb": report.get("hud_colorblind"),
         "stress_2d": f"{report['stress_2digit']['exact']}/{report['stress_2digit']['count']}" if "stress_2digit" in report else None,
         "neg_reject": report.get("negative_rejection_audit"),

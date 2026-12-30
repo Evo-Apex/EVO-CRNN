@@ -1,8 +1,25 @@
 """Lightweight anchor-based HUD and summary preprocessing."""
 
+from .compass_reader import (
+    CompassReading,
+    bridge_compass_sequence,
+    circular_diff_deg,
+    detect_minimap_rotation_mode,
+    estimate_compass_strip_shift_px,
+    read_compass_heading_frame,
+)
+from .detector import AnchorDetection, HudDetector
+from .inmatch_cropper import (
+    InMatchCrops,
+    RingClockSample,
+    SolvedRingClock,
+    crop_inmatch_regions,
+    detect_ring_closing_bar,
+    has_minimap_frame,
+    solve_ring_clock_timeline,
+)
 from .layout import LayoutConfig, load_layout_config
 from .pipeline import FieldCrop, HudPreprocessor, PreprocessResult
-from .detector import AnchorDetection, HudDetector
 from .screen_cropper import detect_bars_universal, detect_letterbox_bars
 from .summary_gate import (
     PlacementAnchorResult,
@@ -15,18 +32,31 @@ from .summary_gate import (
 
 __all__ = [
     "AnchorDetection",
+    "CompassReading",
     "FieldCrop",
     "HudDetector",
     "HudPreprocessor",
+    "InMatchCrops",
     "LayoutConfig",
     "PlacementAnchorResult",
     "PreprocessResult",
+    "RingClockSample",
+    "SolvedRingClock",
     "SummaryTopAnchor",
     "TopBannerStillnessGate",
+    "bridge_compass_sequence",
+    "circular_diff_deg",
+    "crop_inmatch_regions",
     "crop_summary_gated",
     "detect_bars_universal",
     "detect_letterbox_bars",
+    "detect_minimap_rotation_mode",
+    "detect_ring_closing_bar",
+    "estimate_compass_strip_shift_px",
     "has_foreground_signal",
+    "has_minimap_frame",
     "load_layout_config",
+    "read_compass_heading_frame",
+    "solve_ring_clock_timeline",
     "teammate_slot_present",
 ]

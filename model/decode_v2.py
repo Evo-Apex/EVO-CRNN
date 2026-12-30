@@ -19,6 +19,8 @@ FIELD_ALLOWED_CHARS: dict[str, str] = {
     "rp_delta": "0123456789+-",
     "kda": "0123456789/",
     "duration": "0123456789:",
+    "ring_clock": "0123456789:",
+    "compass_heading": "0123456789",
     "any": CHARSET_V2,
 }
 
@@ -28,6 +30,8 @@ FIELD_GRAMMAR_RE: dict[str, re.Pattern[str]] = {
     "rp_delta": re.compile(r"^(?:0|[+-]?[1-9]\d{0,3})$"),
     "kda": re.compile(r"^(?:0|[1-9]\d?)/(?:0|[1-9]\d?)/(?:0|[1-9]\d?)$"),
     "duration": re.compile(r"^(?:0|[1-9]\d?):[0-5]\d$"),
+    "ring_clock": re.compile(r"^(?:[0-5]?\d):[0-5]\d$"),
+    "compass_heading": re.compile(r"^(?:0{0,2}\d|0?[1-9]\d|[12]\d\d|3[0-5]\d)$"),
 }
 
 
@@ -50,6 +54,10 @@ def field_kind_for_name(field: str | None) -> str:
         return "kda"
     if f.endswith("_survival_time") or f == "survival_time":
         return "duration"
+    if f in ("ring_clock", "ring_clock_wait", "ring_clock_close"):
+        return "ring_clock"
+    if f in ("compass_heading", "heading_deg"):
+        return "compass_heading"
     return "integer"
 
 
