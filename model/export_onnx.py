@@ -22,7 +22,7 @@ from .charset import CHARSET, NUM_CLASSES
 from .conv_ctc import ConvCTC
 from .conv_ctc_v2 import ConvCTCv2, ConvCTCv2OnnxWrapper
 from .crnn import CRNN
-from .preprocess_crop import default_mode_for_channels
+from .preprocess_crop import BG_DIST_MIN_SPAN, default_mode_for_channels
 
 
 def load_model_from_checkpoint(checkpoint: dict) -> tuple[torch.nn.Module, str]:
@@ -177,6 +177,8 @@ def main() -> int:
     meta = {
         "arch": arch,
         "input_mode": input_mode,
+        "preprocess_version": 2,
+        "norm_min_span": BG_DIST_MIN_SPAN,
         "input_channels": channels,
         "input_height": height,
         "input_width": width,

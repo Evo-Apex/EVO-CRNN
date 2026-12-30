@@ -107,10 +107,118 @@ def parse_aspect(aspect: str | float | None) -> float | None:
     return None
 
 
+def detect_bars_universal(
+    frame_bgr: np.ndarray,
+    game_aspect: float | None = None,
+    min_bar_ratio: float = 0.025,
+) -> tuple[float, float, float, float] | None:
+    """Detect symmetric or asymmetric flat black letterbox/pillarbox bars on all 4 edges."""
+    h, w = frame_bgr.shape[:2]
+    if h < 64 or w < 64:
+        return None
+
+    min_v = max(8, int(round(h * min_bar_ratio)))
+    max_v = int(h * 0.34)
+    trim_x = max(2, int(w * 0.04))
+    step_x = max(1, (w - 2 * trim_x) // 160)
+    sub_v = frame_bgr[:, trim_x : w - trim_x : step_x, :].max(axis=2)
+    row_p98 = np.percentile(sub_v, 98, axis=1)
+    row_flat = np.percentile(np.abs(np.diff(sub_v.astype(np.int16), axis=1)), 95, axis=1)
+    is_bar_row = (row_p98 <= 18.0) & (row_flat <= 4.0)
+
+    top_px = 0
+    while top_px < max_v and is_bar_row[top_px]:
+        top_px += 1
+    bot_px = 0
+    while bot_px < max_v and is_bar_row[h - 1 - bot_px]:
+        bot_px += 1
+
+    # 校验顶边下方全宽水平直线阶跃 避免将游戏内暗角误判为黑边
+    if top_px >= min_v:
+        band = sub_v[min(h - 1, top_px + 1) : min(h, top_px + 8)]
+        bar_lvl = float(np.median(sub_v[:top_px]))
+        segs = np.array_split(band, 16, axis=1)
+        if sum(1 for s in segs if float(s.mean()) >= bar_lvl + 7.0) < 8:
+            top_px = 0
+    else:
+        top_px = 0
+
+    # 底栏按钮常集中在右侧五段 因此放宽底部阶跃分段数并在近似对称时对齐顶边深度
+    if bot_px >= min_v:
+        band = sub_v[max(0, h - bot_px - 8) : max(1, h - bot_px - 1)]
+        bar_lvl = float(np.median(sub_v[h - bot_px :]))
+        segs = np.array_split(band, 16, axis=1)
+        bot_jumped = sum(1 for s in segs if float(s.mean()) >= bar_lvl + 6.0)
+        if top_px >= min_v and 0 <= (bot_px - top_px) <= int(round(h * 0.025)):
+            bot_px = top_px
+        elif bot_jumped < 5:
+            if top_px >= min_v and bot_px >= top_px:
+                bot_px = top_px
+            else:
+                bot_px = 0
+    else:
+        bot_px = 0
+
+    min_h = max(8, int(round(w * min_bar_ratio)))
+    max_h = int(w * 0.30)
+    trim_y = max(2, int(h * 0.06))
+    step_y = max(1, (h - 2 * trim_y) // 120)
+    sub_h = frame_bgr[trim_y : h - trim_y : step_y, :, :].max(axis=2)
+    col_p98 = np.percentile(sub_h, 98, axis=0)
+    col_flat = np.percentile(np.abs(np.diff(sub_h.astype(np.int16), axis=0)), 95, axis=0)
+    is_bar_col = (col_p98 <= 18.0) & (col_flat <= 4.0)
+
+    left_px = 0
+    while left_px < max_h and is_bar_col[left_px]:
+        left_px += 1
+    right_px = 0
+    while right_px < max_h and is_bar_col[w - 1 - right_px]:
+        right_px += 1
+
+    if left_px >= min_h:
+        band = sub_h[:, min(w - 1, left_px + 1) : min(w, left_px + 8)]
+        bar_lvl = float(np.median(sub_h[:, :left_px]))
+        segs = np.array_split(band, 16, axis=0)
+        if sum(1 for s in segs if float(s.mean()) >= bar_lvl + 7.0) < 8:
+            left_px = 0
+    else:
+        left_px = 0
+
+    if right_px >= min_h:
+        band = sub_h[:, max(0, w - right_px - 8) : max(1, w - right_px - 1)]
+        bar_lvl = float(np.median(sub_h[:, w - right_px :]))
+        segs = np.array_split(band, 16, axis=0)
+        if sum(1 for s in segs if float(s.mean()) >= bar_lvl + 7.0) < 8:
+            right_px = 0
+    else:
+        right_px = 0
+
+    if top_px == 0 and bot_px == 0 and left_px == 0 and right_px == 0:
+        return None
+    in_w = w - left_px - right_px
+    in_h = h - top_px - bot_px
+    if in_w < 64 or in_h < 64:
+        return None
+    eff_aspect = (game_aspect or (w / h)) * (in_w / w) / (in_h / h)
+    if not (1.15 <= eff_aspect <= 3.65):
+        return None
+    inside = frame_bgr[top_px + 2 : h - bot_px - 2, left_px + 2 : w - right_px - 2]
+    if inside.size == 0:
+        return None
+    content = float((inside[::4, ::4, :3].max(axis=2) > LETTERBOX_DARK).mean())
+    if content < 0.08:
+        return None
+    return (left_px / w, top_px / h, right_px / w, bot_px / h)
+
+
 def detect_letterbox_bars(
     frame_bgr: np.ndarray, game_aspect: float | None = None
 ) -> tuple[float, float, float, float] | None:
-    """Detect top/bottom black letterbox bars (e.g. 4:3 with 16:10 content inside)."""
+    """Detect flat black letterbox or pillarbox bars prioritizing exact measured edge depth."""
+    # 优先使用四边物理阶跃实测黑边深度 避免浅层预设比例提前截断更深的真实黑边
+    measured = detect_bars_universal(frame_bgr, game_aspect=game_aspect)
+    if measured is not None:
+        return measured
     h, w = frame_bgr.shape[:2]
     if h < 64 or w < 64:
         return None

@@ -25,4 +25,4 @@ hud-make-splits = "data_pipeline.split:main"
 include = ["preprocess*", "data_pipeline*", "model*", "stream*"]
 
 [tool.setuptools.package-data]
-"preprocess" = ["assets/*.json", "assets/templates/*.png"]
+"preprocess" = ["assets/*.json", "assets/templates/*.png", "assets/summary_templates/*.png"]

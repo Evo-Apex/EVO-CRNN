@@ -35,4 +35,5 @@ checkpoints/
 !docs/images/*.png
 !preprocess/assets/templates/*.png
 !preprocess/assets/raw_templates/*.png
+!preprocess/assets/summary_templates/*.png
 

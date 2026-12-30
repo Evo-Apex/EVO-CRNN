@@ -190,14 +190,11 @@ def calibrate_rejection_on_val(
     width: int,
     charset: str,
     max_frr: float = 0.0015,
+    val_real_neg_rows: list[dict] | None = None,
 ) -> dict:
-    """Recall-first threshold calibration strictly on val.jsonl + synthetic negatives.
-
-    Finds (min_conf, min_valid_prob) maximizing negative/error rejection while keeping
-    False-Rejection Rate on correct readable val crops <= max_frr (Recall >= 99.85%).
-    """
+    """Recall-first threshold calibration strictly on val.jsonl + real & synthetic negatives."""
     if not val_rows:
-        return {"min_conf": 0.60, "min_valid_prob": 0.25, "val_frr": 0.0, "neg_reject_rate": 0.0}
+        return {"min_conf": 0.65, "min_valid_prob": 0.35, "val_frr": 0.0, "neg_reject_rate": 0.0}
     val_crops = [load_crop_bgr(r["crop"]) for r in val_rows]
     val_refs = [str(r["text"]) for r in val_rows]
     val_fields = [str(r["field"]) for r in val_rows]
@@ -210,35 +207,61 @@ def calibrate_rejection_on_val(
     random.seed(9001)
     neg_sub = val_crops[:200]
     neg_fields = val_fields[:200]
-    neg_crops = [make_synthetic_negative_bgr(c, "empty") for c in neg_sub] + [
+    syn_crops = [make_synthetic_negative_bgr(c, "empty") for c in neg_sub] + [
         make_synthetic_negative_bgr(c, "clipped") for c in neg_sub
     ]
     random.setstate(rng_state)
-    neg_l, neg_v = run_ort_batched(sess, input_name, neg_crops, input_mode, height, width)
-    neg_base = decode_batch_v2(
-        neg_l, fields=neg_fields * 2, valid_logits=neg_v, charset=charset, min_conf=0.0, min_valid_prob=0.0
+    syn_l, syn_v = run_ort_batched(sess, input_name, syn_crops, input_mode, height, width)
+    syn_base = decode_batch_v2(
+        syn_l, fields=neg_fields * 2, valid_logits=syn_v, charset=charset, min_conf=0.0, min_valid_prob=0.0
     )
+
+    real_base = []
+    if val_real_neg_rows:
+        rn_crops = [load_crop_bgr(r["crop"]) for r in val_real_neg_rows]
+        rn_fields = [str(r.get("field") or "summary_placement") for r in val_real_neg_rows]
+        rn_l, rn_v = run_ort_batched(sess, input_name, rn_crops, input_mode, height, width)
+        real_base = decode_batch_v2(
+            rn_l, fields=rn_fields, valid_logits=rn_v, charset=charset, min_conf=0.0, min_valid_prob=0.0
+        )
 
     correct_items = [d for ref, d in zip(val_refs, val_base) if d.text == ref and d.grammar_ok]
     wrong_items = [d for ref, d in zip(val_refs, val_base) if d.text != ref]
     n_ok = max(len(correct_items), 1)
-    n_neg = max(len(neg_base), 1)
+    n_syn = max(len(syn_base), 1)
+    n_real = len(real_base)
 
-    best = {"min_conf": 0.50, "min_valid_prob": 0.15, "score": -1.0, "val_frr": 1.0, "neg_reject_rate": 0.0, "wrong_reject_rate": 0.0}
-    for mc in (0.35, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80):
-        for mv in (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50):
+    # 强制校准安全下界 防止任意分支退化到过松门限而在纯文字或空栏上误报
+    best = {
+        "min_conf": 0.65,
+        "min_valid_prob": 0.35,
+        "score": -1e9,
+        "val_frr": 1.0,
+        "neg_reject_rate": 0.0,
+        "real_neg_reject_rate": 0.0,
+        "wrong_reject_rate": 0.0,
+    }
+    for mc in (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85):
+        for mv in (0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60):
             fr = sum(1 for d in correct_items if d.confidence < mc or d.valid_prob < mv)
             frr = fr / n_ok
             if frr > max_frr:
                 continue
-            neg_rej = sum(
-                1 for d in neg_base if (not d.text) or (not d.grammar_ok) or d.confidence < mc or d.valid_prob < mv
-            ) / n_neg
+            syn_rej = sum(
+                1 for d in syn_base if (not d.text) or (not d.grammar_ok) or d.confidence < mc or d.valid_prob < mv
+            ) / n_syn
+            real_rej = (
+                sum(
+                    1 for d in real_base if (not d.text) or (not d.grammar_ok) or d.confidence < mc or d.valid_prob < mv
+                )
+                / n_real
+            ) if n_real > 0 else syn_rej
             wr_rej = (
                 sum(1 for d in wrong_items if (not d.text) or (not d.grammar_ok) or d.confidence < mc or d.valid_prob < mv)
                 / max(len(wrong_items), 1)
             ) if wrong_items else 1.0
-            score = neg_rej + 0.5 * wr_rej - 2.0 * frr
+            # 给真实非数字负样本两倍权重 兼顾合成空栏与高召回率
+            score = 2.0 * real_rej + syn_rej + 0.5 * wr_rej - 3.0 * frr + 0.02 * (mc + mv)
             if score > best["score"]:
                 best = {
                     "min_conf": mc,
@@ -246,10 +269,78 @@ def calibrate_rejection_on_val(
                     "score": round(score, 5),
                     "val_frr": round(frr, 5),
                     "val_recall": round(1.0 - frr, 5),
-                    "neg_reject_rate": round(neg_rej, 4),
+                    "neg_reject_rate": round(syn_rej, 4),
+                    "real_neg_reject_rate": round(real_rej, 4),
                     "wrong_reject_rate": round(wr_rej, 4),
                 }
+    if best["score"] < -1e8:
+        # 极端情况下退回安全底线并记录真实 FRR
+        mc, mv = 0.60, 0.35
+        frr = sum(1 for d in correct_items if d.confidence < mc or d.valid_prob < mv) / n_ok
+        best.update(min_conf=mc, min_valid_prob=mv, val_frr=round(frr, 5), val_recall=round(1.0 - frr, 5), score=0.0)
     return best
+
+
+def eval_real_negatives(
+    sess: ort.InferenceSession,
+    input_name: str,
+    rows: list[dict],
+    input_mode: str,
+    height: int,
+    width: int,
+    charset: str,
+    min_conf: float,
+    min_valid_prob: float,
+) -> dict:
+    """Evaluate rejection rate per real negative category on locked test_real_neg.jsonl."""
+    if not rows:
+        return {"total": 0}
+    crops = [load_crop_bgr(r["crop"]) for r in rows]
+    fields = [str(r.get("field") or "summary_placement") for r in rows]
+    logits_tbc, valid_logits = run_ort_batched(sess, input_name, crops, input_mode, height, width)
+    decs = decode_batch_v2(
+        logits_tbc,
+        fields=fields,
+        valid_logits=valid_logits,
+        charset=charset,
+        min_conf=min_conf,
+        min_valid_prob=min_valid_prob,
+    )
+    by_cat: dict[str, dict] = {}
+    false_accepts: list[dict] = []
+    tot_rej = 0
+    for r, d in zip(rows, decs):
+        cat = str(r.get("neg_category") or "unknown")
+        bucket = by_cat.setdefault(cat, {"rejected": 0, "total": 0, "false_accepts": 0})
+        bucket["total"] += 1
+        if d.rejected:
+            bucket["rejected"] += 1
+            tot_rej += 1
+        else:
+            bucket["false_accepts"] += 1
+            if len(false_accepts) < 30:
+                false_accepts.append(
+                    {
+                        "id": r.get("id"),
+                        "category": cat,
+                        "field": r.get("field"),
+                        "aspect": r.get("aspect"),
+                        "lang": r.get("lang"),
+                        "pred": d.text,
+                        "conf": d.confidence,
+                        "valid_p": d.valid_prob,
+                    }
+                )
+    for cat, b in by_cat.items():
+        b["rejection_rate"] = round(b["rejected"] / max(b["total"], 1), 5)
+    return {
+        "rejected": tot_rej,
+        "total": len(rows),
+        "false_accepts": len(rows) - tot_rej,
+        "rejection_rate": round(tot_rej / max(len(rows), 1), 5),
+        "by_category": by_cat,
+        "sample_false_accepts": false_accepts,
+    }
 
 
 def main() -> int:
@@ -257,6 +348,8 @@ def main() -> int:
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--onnx", type=Path, required=True)
     parser.add_argument("--splits-dir", type=Path, required=True)
+    parser.add_argument("--val-real-neg", type=Path, default=None)
+    parser.add_argument("--test-real-neg", type=Path, default=None)
     parser.add_argument("--stress-manifest", type=Path, default=None)
     parser.add_argument("--max-frr", type=float, default=0.0015, help="Max false-rejection rate on readable val crops")
     parser.add_argument("--output", type=Path, required=True)
@@ -303,8 +396,19 @@ def main() -> int:
     sum_rows = read_jsonl(splits_dir / "test_summary.jsonl")
     xp_rows = read_jsonl(splits_dir / "test_xp.jsonl")
 
+    val_real_neg_rows = read_jsonl(args.val_real_neg) if args.val_real_neg is not None else []
+    test_real_neg_rows = read_jsonl(args.test_real_neg) if args.test_real_neg is not None else []
+
     cal = calibrate_rejection_on_val(
-        sess, input_name, val_rows, input_mode, height, default_w, charset, max_frr=float(args.max_frr)
+        sess,
+        input_name,
+        val_rows,
+        input_mode,
+        height,
+        default_w,
+        charset,
+        max_frr=float(args.max_frr),
+        val_real_neg_rows=val_real_neg_rows,
     )
     mc = float(cal["min_conf"])
     mv = float(cal["min_valid_prob"])
@@ -317,6 +421,10 @@ def main() -> int:
         "summary_test_w128": eval_manifest(sess, input_name, sum_rows, input_mode, height, default_w, charset, min_conf=mc, min_valid_prob=mv),
         "xp_test_w128": eval_manifest(sess, input_name, xp_rows, input_mode, height, default_w, charset, min_conf=mc, min_valid_prob=mv),
     }
+    if test_real_neg_rows:
+        report["real_negative_audit"] = eval_real_negatives(
+            sess, input_name, test_real_neg_rows, input_mode, height, default_w, charset, min_conf=mc, min_valid_prob=mv
+        )
     if dynamic_w and default_w != 96:
         report["hud_test_w96"] = eval_manifest(sess, input_name, hud_rows, input_mode, height, 96, charset, min_conf=mc, min_valid_prob=mv)
 
@@ -430,6 +538,19 @@ def main() -> int:
         "hud_cb": report.get("hud_colorblind"),
         "stress_2d": f"{report['stress_2digit']['exact']}/{report['stress_2digit']['count']}" if "stress_2digit" in report else None,
         "neg_reject": report.get("negative_rejection_audit"),
+        "real_neg_audit": (
+            {
+                "rejected": report["real_negative_audit"]["rejected"],
+                "total": report["real_negative_audit"]["total"],
+                "rejection_rate": report["real_negative_audit"]["rejection_rate"],
+                "by_category": {
+                    k: f"{v['rejected']}/{v['total']} ({100*v['rejection_rate']:.2f}%)"
+                    for k, v in report["real_negative_audit"]["by_category"].items()
+                },
+            }
+            if "real_negative_audit" in report
+            else None
+        ),
         "latency_ms": {k: v["total_ms"] for k, v in lat.items()},
     }
     print(json.dumps(brief, ensure_ascii=False, indent=2), flush=True)

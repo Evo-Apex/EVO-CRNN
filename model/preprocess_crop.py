@@ -63,8 +63,12 @@ def _bg_color_dist_plane(bgr: np.ndarray) -> np.ndarray:
     return np.clip(dist, 0.0, 255.0).astype(np.float32)
 
 
+BG_DIST_MIN_SPAN: float = 40.0
+PCA_RMS_SCALE: float = 1.0 / float(np.sqrt(3.0))
+
+
 def _pca_1d_plane(bgr: np.ndarray, fast: bool = False) -> np.ndarray:
-    """Project crop RGB pixels onto their 1st principal color axis with polarity alignment."""
+    """Project crop RGB pixels onto their 1st principal color axis with physical RMS scale."""
     h, w = bgr.shape[:2]
     if fast:
         sample = bgr[::2, ::2, :].reshape(-1, 3).astype(np.float32)
@@ -91,18 +95,21 @@ def _pca_1d_plane(bgr: np.ndarray, fast: bool = False) -> np.ndarray:
     p_max = float(proj.max())
     if p_max - p_min < 1e-6:
         return np.zeros((h, w), dtype=np.float32)
+    if fast:
+        # 保留沿主轴的物理欧氏 RMS 色差跨度 避免纯色空栏与暗水印被无限拉伸放大
+        return np.clip((proj - p_min) * PCA_RMS_SCALE, 0.0, 255.0).astype(np.float32)
     return ((proj - p_min) / (p_max - p_min) * 255.0).astype(np.float32)
 
 
-def _fast_u8_quantile_norm(plane: np.ndarray) -> np.ndarray:
-    """2%-98% contrast normalization via O(N) uint8 histogram (5-8x faster than float sort)."""
+def _fast_u8_quantile_norm(plane: np.ndarray, min_span: float = BG_DIST_MIN_SPAN) -> np.ndarray:
+    """2%-98% contrast normalization via O(N) uint8 histogram with physical color-span floor."""
     u8 = np.clip(plane, 0.0, 255.0).astype(np.uint8)
     hist = np.bincount(u8.ravel(), minlength=256)
     cdf = hist.cumsum()
     n = int(cdf[-1])
     lo = int(np.searchsorted(cdf, max(1, int(n * 0.02))))
     hi = int(np.searchsorted(cdf, max(1, int(n * 0.98))))
-    denom = max(float(hi - lo), 25.5)
+    denom = max(float(hi - lo), float(min_span))
     return np.clip((u8.astype(np.float32) - float(lo)) * (1.0 / denom), 0.0, 1.0).astype(np.float32)
 
 

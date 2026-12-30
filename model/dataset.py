@@ -85,7 +85,7 @@ class OCRCTCDataset(Dataset):
             for row, base_root in entries:
                 crop_path = Path(row["crop"])
                 img_path = crop_path if crop_path.is_absolute() else (base_root / crop_path)
-                bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+                bgr = cv2.imdecode(np.fromfile(img_path, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if bgr is None:
                     raise FileNotFoundError(f"Unable to read crop: {img_path}")
                 cached.append(bgr)
@@ -125,27 +125,32 @@ class OCRCTCDataset(Dataset):
         else:
             crop_path = Path(row["crop"])
             img_path = crop_path if crop_path.is_absolute() else (base_root / crop_path)
-            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+            bgr = cv2.imdecode(np.fromfile(img_path, dtype=np.uint8), cv2.IMREAD_COLOR)
             if bgr is None:
                 raise FileNotFoundError(f"Unable to read crop: {img_path}")
 
-        valid_label = 1.0
-        ctc_mask = 1.0
-        text = str(row["text"])
-        if self.augment and self.neg_ratio > 0.0 and random.random() < self.neg_ratio:
+        valid_label = float(row.get("valid_label", 1.0))
+        ctc_mask = float(row.get("ctc_mask", 1.0))
+        text = str(row.get("text", ""))
+        is_real_neg = (valid_label < 0.5) or (text == "")
+        if is_real_neg:
+            # 真实非数字负样本保持空串与原始标签 不触发正样本扰动与二次覆盖
             valid_label = 0.0
-            if random.random() < 0.70:
-                # Empty/glare/border-only crop: supervise all-<blank> (target="") + valid=0
+            text = ""
+        elif self.augment and self.neg_ratio > 0.0 and random.random() < self.neg_ratio:
+            valid_label = 0.0
+            if random.random() < 0.72:
+                # 空栏炫光与暗水印负样本监督全空白加合法概率零
                 bgr = make_synthetic_negative_bgr(bgr, "empty")
                 text = ""
                 ctc_mask = 1.0
             else:
-                # Catastrophic (>62% cut / invisible fade) crop: mask CTC so prototypes stay pure, valid=0
+                # 严重截断过渡负样本仅监督合法概率零 屏蔽 CTC 保护字符原型
                 bgr = make_synthetic_negative_bgr(bgr, "clipped")
                 text = ""
                 ctc_mask = 0.0
         elif self.augment and random.random() < 0.18:
-            # Readable faint / left-border-edge hard positives keep valid=1.0 & ctc_mask=1.0
+            # 淡字与左边框可读难例保持正样本监督
             bgr = augment_readable_hard_bgr(bgr)
 
         image = self._prepare_bgr(bgr)

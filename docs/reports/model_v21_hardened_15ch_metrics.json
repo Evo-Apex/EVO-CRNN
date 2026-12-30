@@ -1,0 +1,1198 @@
+{
+  "version": "v2.1-hardened-15ch",
+  "dataset_splits": {
+    "charset": "0123456789+-?:/",
+    "overlaps": {
+      "train_val_ids": 0,
+      "train_test_ids": 0,
+      "val_test_ids": 0,
+      "train_val_files": 0,
+      "train_test_files": 0,
+      "val_test_files": 0,
+      "train_val_matches": 0,
+      "train_test_matches": 0,
+      "val_test_matches": 0
+    },
+    "splits": {
+      "train": {
+        "total_crops": 57387,
+        "total_images": 5127,
+        "by_domain": {
+          "hud_top": 8569,
+          "summary": 46850,
+          "xp": 1968
+        },
+        "chars": {
+          "+": 561,
+          "-": 1303,
+          "/": 17634,
+          "0": 30387,
+          "1": 26922,
+          "2": 15424,
+          "3": 11674,
+          "4": 10085,
+          "5": 9039,
+          "6": 6658,
+          "7": 5937,
+          "8": 6021,
+          "9": 5348,
+          ":": 8855,
+          "?": 127
+        }
+      },
+      "val": {
+        "total_crops": 6992,
+        "total_images": 634,
+        "by_domain": {
+          "hud_top": 1079,
+          "summary": 5661,
+          "xp": 252
+        },
+        "chars": {
+          "+": 72,
+          "-": 167,
+          "/": 2138,
+          "0": 3774,
+          "1": 3292,
+          "2": 1819,
+          "3": 1392,
+          "4": 1272,
+          "5": 1141,
+          "6": 778,
+          "7": 738,
+          "8": 750,
+          "9": 563,
+          ":": 1072,
+          "?": 14
+        }
+      },
+      "test": {
+        "total_crops": 7171,
+        "total_images": 648,
+        "by_domain": {
+          "hud_top": 1087,
+          "summary": 5862,
+          "xp": 222
+        },
+        "chars": {
+          "+": 61,
+          "-": 166,
+          "/": 2186,
+          "0": 3822,
+          "1": 3351,
+          "2": 2054,
+          "3": 1454,
+          "4": 1193,
+          "5": 1096,
+          "6": 828,
+          "7": 702,
+          "8": 734,
+          "9": 658,
+          ":": 1119,
+          "?": 13
+        }
+      }
+    }
+  },
+  "real_negative_splits": {
+    "overlaps": {
+      "neg_train_val_files": 0,
+      "neg_train_test_files": 0,
+      "neg_val_test_files": 0,
+      "neg_train_val_matches": 0,
+      "neg_train_test_matches": 0,
+      "neg_val_test_matches": 0,
+      "neg_train_vs_pos_val_files": 0,
+      "neg_train_vs_pos_test_files": 0,
+      "neg_train_vs_pos_val_matches": 0,
+      "neg_train_vs_pos_test_matches": 0
+    },
+    "counts": {
+      "train": {
+        "total": 10414,
+        "by_category": {
+          "champ_gold_empty": 1647,
+          "pure_label_banner": 2174,
+          "pure_label_card": 2657,
+          "random_non_digit_bg": 2240,
+          "slide_in_clipped": 1695,
+          "empty_slot_bar": 1
+        }
+      },
+      "val": {
+        "total": 1441,
+        "by_category": {
+          "champ_gold_empty": 206,
+          "pure_label_banner": 308,
+          "pure_label_card": 367,
+          "random_non_digit_bg": 310,
+          "slide_in_clipped": 250
+        }
+      },
+      "test": {
+        "total": 1414,
+        "by_category": {
+          "champ_gold_empty": 193,
+          "pure_label_banner": 305,
+          "pure_label_card": 357,
+          "random_non_digit_bg": 312,
+          "slide_in_clipped": 247
+        }
+      }
+    }
+  },
+  "models": {
+    "conv_ctc_v2_15ch_bg_dist_zpad": {
+      "sha256": "0ba0c2e41aaf01cc618d83546a8ca79a0a4ee6ccbef5de907ad624ce64021e9e",
+      "meta": {
+        "arch": "conv_ctc_v2",
+        "input_mode": "1ch_bg_dist_zpad",
+        "preprocess_version": 2,
+        "norm_min_span": 40.0,
+        "input_channels": 1,
+        "input_height": 32,
+        "input_width": 128,
+        "dynamic_width": true,
+        "output_layout": "4d_bct",
+        "has_valid_head": true,
+        "charset": "0123456789+-?:/",
+        "num_classes": 16,
+        "parameters": 77441,
+        "onnx_bytes": 314703,
+        "onnx_mib": 0.3001,
+        "cv2_ort_parity": {
+          "b1_w96": 1.431e-05,
+          "b7_w96": 2.289e-05,
+          "b1_w128": 1.907e-05,
+          "b17_w128": 3.242e-05
+        },
+        "calibrated_thresholds": {
+          "min_conf": 0.85,
+          "min_valid_prob": 0.6
+        },
+        "release_version": "v2.1-hardened-15ch"
+      },
+      "parity": {
+        "pt_vs_ort_w96": 2.29e-05,
+        "pt_vs_ort_w128": 1.91e-05
+      },
+      "calibrated_thresholds": {
+        "min_conf": 0.85,
+        "min_valid_prob": 0.6,
+        "score": 3.19241,
+        "val_frr": 0.00129,
+        "val_recall": 0.99871,
+        "neg_reject_rate": 0.995,
+        "real_neg_reject_rate": 0.9611,
+        "wrong_reject_rate": 0.5
+      },
+      "hud_test_w128": {
+        "count": 1087,
+        "exact": 1082,
+        "exact_rate": 0.9954001839926403,
+        "cer": 0.002336448598130841,
+        "fields": {
+          "assists": {
+            "count": 104,
+            "exact": 103,
+            "exact_rate": 0.9903846153846154,
+            "cer": 0.009615384615384616
+          },
+          "damage": {
+            "count": 202,
+            "exact": 199,
+            "exact_rate": 0.9851485148514851,
+            "cer": 0.005050505050505051
+          },
+          "kills": {
+            "count": 103,
+            "exact": 103,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "participation": {
+            "count": 115,
+            "exact": 115,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "players": {
+            "count": 210,
+            "exact": 210,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "remaining_squads": {
+            "count": 169,
+            "exact": 168,
+            "exact_rate": 0.9940828402366864,
+            "cer": 0.0035971223021582736
+          },
+          "rp_delta": {
+            "count": 184,
+            "exact": 184,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 1082,
+        "raw_exact_rate": 0.9954,
+        "gated_kept": 1084,
+        "gated_coverage": 0.99724,
+        "gated_precision": 0.99723,
+        "mean_confidence": 0.9966,
+        "mean_valid_prob": 0.9987
+      },
+      "summary_test_w128": {
+        "count": 5862,
+        "exact": 5856,
+        "exact_rate": 0.9989764585465711,
+        "cer": 0.0004739055743143179,
+        "fields": {
+          "summary_damage": {
+            "count": 386,
+            "exact": 386,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_kda": {
+            "count": 362,
+            "exact": 362,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_damage": {
+            "count": 385,
+            "exact": 385,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_kda": {
+            "count": 366,
+            "exact": 365,
+            "exact_rate": 0.9972677595628415,
+            "cer": 0.001081665765278529
+          },
+          "summary_left_respawns": {
+            "count": 320,
+            "exact": 320,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_revives": {
+            "count": 316,
+            "exact": 316,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_survival_time": {
+            "count": 374,
+            "exact": 374,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_placement": {
+            "count": 336,
+            "exact": 335,
+            "exact_rate": 0.9970238095238095,
+            "cer": 0.004282655246252677
+          },
+          "summary_respawns": {
+            "count": 311,
+            "exact": 311,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_revives": {
+            "count": 312,
+            "exact": 312,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_damage": {
+            "count": 380,
+            "exact": 380,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_kda": {
+            "count": 365,
+            "exact": 364,
+            "exact_rate": 0.9972602739726028,
+            "cer": 0.0005422993492407809
+          },
+          "summary_right_respawns": {
+            "count": 317,
+            "exact": 317,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_revives": {
+            "count": 318,
+            "exact": 318,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_survival_time": {
+            "count": 372,
+            "exact": 370,
+            "exact_rate": 0.9946236559139785,
+            "cer": 0.0012040939193257074
+          },
+          "summary_squad_kills": {
+            "count": 269,
+            "exact": 269,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_survival_time": {
+            "count": 373,
+            "exact": 372,
+            "exact_rate": 0.9973190348525469,
+            "cer": 0.0006013229104028864
+          }
+        },
+        "raw_exact": 5856,
+        "raw_exact_rate": 0.998976,
+        "gated_kept": 5850,
+        "gated_coverage": 0.99795,
+        "gated_precision": 0.99966,
+        "mean_confidence": 0.9989,
+        "mean_valid_prob": 0.999
+      },
+      "xp_test_w128": {
+        "count": 222,
+        "exact": 222,
+        "exact_rate": 1.0,
+        "cer": 0.0,
+        "fields": {
+          "xp_assists_count": {
+            "count": 14,
+            "exact": 14,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_assists_pts": {
+            "count": 25,
+            "exact": 25,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_bonus_total": {
+            "count": 13,
+            "exact": 13,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_combat_total": {
+            "count": 17,
+            "exact": 17,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_entry_fee": {
+            "count": 21,
+            "exact": 21,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_kills_count": {
+            "count": 13,
+            "exact": 13,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_kills_pts": {
+            "count": 28,
+            "exact": 28,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_placement_pts": {
+            "count": 21,
+            "exact": 21,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_placement_rank": {
+            "count": 22,
+            "exact": 22,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_placement_total": {
+            "count": 13,
+            "exact": 13,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_progress": {
+            "count": 17,
+            "exact": 17,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_rp_shown": {
+            "count": 18,
+            "exact": 18,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 222,
+        "raw_exact_rate": 1.0,
+        "gated_kept": 222,
+        "gated_coverage": 1.0,
+        "gated_precision": 1.0,
+        "mean_confidence": 0.9998,
+        "mean_valid_prob": 0.9998
+      },
+      "real_negative_audit": {
+        "rejected": 1358,
+        "total": 1414,
+        "false_accepts": 56,
+        "rejection_rate": 0.9604,
+        "by_category": {
+          "champ_gold_empty": {
+            "rejected": 192,
+            "total": 193,
+            "false_accepts": 1,
+            "rejection_rate": 0.99482
+          },
+          "pure_label_banner": {
+            "rejected": 301,
+            "total": 305,
+            "false_accepts": 4,
+            "rejection_rate": 0.98689
+          },
+          "pure_label_card": {
+            "rejected": 357,
+            "total": 357,
+            "false_accepts": 0,
+            "rejection_rate": 1.0
+          },
+          "random_non_digit_bg": {
+            "rejected": 312,
+            "total": 312,
+            "false_accepts": 0,
+            "rejection_rate": 1.0
+          },
+          "slide_in_clipped": {
+            "rejected": 196,
+            "total": 247,
+            "false_accepts": 51,
+            "rejection_rate": 0.79352
+          }
+        }
+      },
+      "hud_test_w96": {
+        "count": 1087,
+        "exact": 1082,
+        "exact_rate": 0.9954001839926403,
+        "cer": 0.002336448598130841,
+        "fields": {
+          "assists": {
+            "count": 104,
+            "exact": 103,
+            "exact_rate": 0.9903846153846154,
+            "cer": 0.009615384615384616
+          },
+          "damage": {
+            "count": 202,
+            "exact": 199,
+            "exact_rate": 0.9851485148514851,
+            "cer": 0.005050505050505051
+          },
+          "kills": {
+            "count": 103,
+            "exact": 103,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "participation": {
+            "count": 115,
+            "exact": 115,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "players": {
+            "count": 210,
+            "exact": 210,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "remaining_squads": {
+            "count": 169,
+            "exact": 168,
+            "exact_rate": 0.9940828402366864,
+            "cer": 0.0035971223021582736
+          },
+          "rp_delta": {
+            "count": 184,
+            "exact": 184,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 1082,
+        "raw_exact_rate": 0.9954,
+        "gated_kept": 1084,
+        "gated_coverage": 0.99724,
+        "gated_precision": 0.99723,
+        "mean_confidence": 0.9966,
+        "mean_valid_prob": 0.9987
+      },
+      "hud_colorblind": {
+        "all_rate": 0.97301,
+        "equilum_rate": 0.92886
+      },
+      "stress_2digit": {
+        "count": 360,
+        "exact": 360,
+        "exact_rate": 1.0,
+        "cer": 0.0,
+        "fields": {
+          "assists": {
+            "count": 106,
+            "exact": 106,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "kills": {
+            "count": 139,
+            "exact": 139,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "participation": {
+            "count": 115,
+            "exact": 115,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 360,
+        "raw_exact_rate": 1.0,
+        "gated_kept": 359,
+        "gated_coverage": 0.99722,
+        "gated_precision": 1.0,
+        "mean_confidence": 0.9978,
+        "mean_valid_prob": 0.9991
+      },
+      "negative_rejection_audit": {
+        "empty_glare": {
+          "rejected": 199,
+          "total": 200,
+          "rejection_rate": 0.995,
+          "mean_valid_prob": 0.0693
+        },
+        "clipped_fade": {
+          "rejected": 199,
+          "total": 200,
+          "rejection_rate": 0.995,
+          "mean_valid_prob": 0.1771
+        }
+      },
+      "single_core_cpu_latency": {
+        "ort_hud_b1_w96": {
+          "backend": "ort",
+          "batch_size": 1,
+          "width": 96,
+          "tensorize_ms": 0.112,
+          "infer_ms": 0.327,
+          "decode_ms": 0.09,
+          "total_ms": 0.529
+        },
+        "ort_hud_b7_w96": {
+          "backend": "ort",
+          "batch_size": 7,
+          "width": 96,
+          "tensorize_ms": 0.695,
+          "infer_ms": 2.024,
+          "decode_ms": 0.365,
+          "total_ms": 3.083
+        },
+        "ort_summary_b17_w128": {
+          "backend": "ort",
+          "batch_size": 17,
+          "width": 128,
+          "tensorize_ms": 2.243,
+          "infer_ms": 6.531,
+          "decode_ms": 0.854,
+          "total_ms": 9.628
+        },
+        "ort_xp_b12_w128": {
+          "backend": "ort",
+          "batch_size": 12,
+          "width": 128,
+          "tensorize_ms": 2.018,
+          "infer_ms": 4.648,
+          "decode_ms": 0.675,
+          "total_ms": 7.341
+        },
+        "cv2_hud_b1_w96": {
+          "backend": "cv2",
+          "batch_size": 1,
+          "width": 96,
+          "tensorize_ms": 0.105,
+          "infer_ms": 0.453,
+          "decode_ms": 0.086,
+          "total_ms": 0.644
+        },
+        "cv2_hud_b7_w96": {
+          "backend": "cv2",
+          "batch_size": 7,
+          "width": 96,
+          "tensorize_ms": 0.797,
+          "infer_ms": 3.151,
+          "decode_ms": 0.417,
+          "total_ms": 4.365
+        },
+        "cv2_summary_b17_w128": {
+          "backend": "cv2",
+          "batch_size": 17,
+          "width": 128,
+          "tensorize_ms": 2.282,
+          "infer_ms": 10.067,
+          "decode_ms": 0.863,
+          "total_ms": 13.212
+        },
+        "cv2_xp_b12_w128": {
+          "backend": "cv2",
+          "batch_size": 12,
+          "width": 128,
+          "tensorize_ms": 1.923,
+          "infer_ms": 6.872,
+          "decode_ms": 0.666,
+          "total_ms": 9.462
+        }
+      }
+    },
+    "conv_ctc_v2_15ch_pca_fast": {
+      "sha256": "1458f4552faa0898319ba50e268587e79e95bd6689991577a8def4373287f2c3",
+      "meta": {
+        "arch": "conv_ctc_v2",
+        "input_mode": "1ch_pca_fast",
+        "preprocess_version": 2,
+        "norm_min_span": 40.0,
+        "input_channels": 1,
+        "input_height": 32,
+        "input_width": 128,
+        "dynamic_width": true,
+        "output_layout": "4d_bct",
+        "has_valid_head": true,
+        "charset": "0123456789+-?:/",
+        "num_classes": 16,
+        "parameters": 77441,
+        "onnx_bytes": 314703,
+        "onnx_mib": 0.3001,
+        "cv2_ort_parity": {
+          "b1_w96": 1.24e-05,
+          "b7_w96": 1.24e-05,
+          "b1_w128": 1.049e-05,
+          "b17_w128": 1.812e-05
+        },
+        "calibrated_thresholds": {
+          "min_conf": 0.65,
+          "min_valid_prob": 0.45
+        },
+        "release_version": "v2.1-hardened-15ch"
+      },
+      "parity": {
+        "pt_vs_ort_w96": 1.72e-05,
+        "pt_vs_ort_w128": 1.81e-05
+      },
+      "calibrated_thresholds": {
+        "min_conf": 0.65,
+        "min_valid_prob": 0.45,
+        "score": 3.34653,
+        "val_frr": 0.00143,
+        "val_recall": 0.99857,
+        "neg_reject_rate": 0.9925,
+        "real_neg_reject_rate": 0.9896,
+        "wrong_reject_rate": 0.7143
+      },
+      "hud_test_w128": {
+        "count": 1087,
+        "exact": 1083,
+        "exact_rate": 0.9963201471941122,
+        "cer": 0.001869158878504673,
+        "fields": {
+          "assists": {
+            "count": 104,
+            "exact": 103,
+            "exact_rate": 0.9903846153846154,
+            "cer": 0.009615384615384616
+          },
+          "damage": {
+            "count": 202,
+            "exact": 199,
+            "exact_rate": 0.9851485148514851,
+            "cer": 0.005050505050505051
+          },
+          "kills": {
+            "count": 103,
+            "exact": 103,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "participation": {
+            "count": 115,
+            "exact": 115,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "players": {
+            "count": 210,
+            "exact": 210,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "remaining_squads": {
+            "count": 169,
+            "exact": 169,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "rp_delta": {
+            "count": 184,
+            "exact": 184,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 1083,
+        "raw_exact_rate": 0.99632,
+        "gated_kept": 1085,
+        "gated_coverage": 0.99816,
+        "gated_precision": 0.99724,
+        "mean_confidence": 0.9957,
+        "mean_valid_prob": 0.9979
+      },
+      "summary_test_w128": {
+        "count": 5862,
+        "exact": 5856,
+        "exact_rate": 0.9989764585465711,
+        "cer": 0.000651620164682187,
+        "fields": {
+          "summary_damage": {
+            "count": 386,
+            "exact": 386,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_kda": {
+            "count": 362,
+            "exact": 362,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_damage": {
+            "count": 385,
+            "exact": 385,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_kda": {
+            "count": 366,
+            "exact": 365,
+            "exact_rate": 0.9972677595628415,
+            "cer": 0.001081665765278529
+          },
+          "summary_left_respawns": {
+            "count": 320,
+            "exact": 320,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_revives": {
+            "count": 316,
+            "exact": 316,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_left_survival_time": {
+            "count": 374,
+            "exact": 374,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_placement": {
+            "count": 336,
+            "exact": 334,
+            "exact_rate": 0.9940476190476191,
+            "cer": 0.006423982869379015
+          },
+          "summary_respawns": {
+            "count": 311,
+            "exact": 311,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_revives": {
+            "count": 312,
+            "exact": 312,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_damage": {
+            "count": 380,
+            "exact": 380,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_kda": {
+            "count": 365,
+            "exact": 364,
+            "exact_rate": 0.9972602739726028,
+            "cer": 0.0016268980477223427
+          },
+          "summary_right_respawns": {
+            "count": 317,
+            "exact": 317,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_revives": {
+            "count": 318,
+            "exact": 318,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_right_survival_time": {
+            "count": 372,
+            "exact": 370,
+            "exact_rate": 0.9946236559139785,
+            "cer": 0.001806140878988561
+          },
+          "summary_squad_kills": {
+            "count": 269,
+            "exact": 269,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "summary_survival_time": {
+            "count": 373,
+            "exact": 373,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 5856,
+        "raw_exact_rate": 0.998976,
+        "gated_kept": 5844,
+        "gated_coverage": 0.99693,
+        "gated_precision": 0.99983,
+        "mean_confidence": 0.9979,
+        "mean_valid_prob": 0.9956
+      },
+      "xp_test_w128": {
+        "count": 222,
+        "exact": 222,
+        "exact_rate": 1.0,
+        "cer": 0.0,
+        "fields": {
+          "xp_assists_count": {
+            "count": 14,
+            "exact": 14,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_assists_pts": {
+            "count": 25,
+            "exact": 25,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_bonus_total": {
+            "count": 13,
+            "exact": 13,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_combat_total": {
+            "count": 17,
+            "exact": 17,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_entry_fee": {
+            "count": 21,
+            "exact": 21,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_kills_count": {
+            "count": 13,
+            "exact": 13,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_kills_pts": {
+            "count": 28,
+            "exact": 28,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_placement_pts": {
+            "count": 21,
+            "exact": 21,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_placement_rank": {
+            "count": 22,
+            "exact": 22,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_placement_total": {
+            "count": 13,
+            "exact": 13,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_progress": {
+            "count": 17,
+            "exact": 17,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "xp_rp_shown": {
+            "count": 18,
+            "exact": 18,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 222,
+        "raw_exact_rate": 1.0,
+        "gated_kept": 222,
+        "gated_coverage": 1.0,
+        "gated_precision": 1.0,
+        "mean_confidence": 0.999,
+        "mean_valid_prob": 0.9986
+      },
+      "real_negative_audit": {
+        "rejected": 1406,
+        "total": 1414,
+        "false_accepts": 8,
+        "rejection_rate": 0.99434,
+        "by_category": {
+          "champ_gold_empty": {
+            "rejected": 193,
+            "total": 193,
+            "false_accepts": 0,
+            "rejection_rate": 1.0
+          },
+          "pure_label_banner": {
+            "rejected": 305,
+            "total": 305,
+            "false_accepts": 0,
+            "rejection_rate": 1.0
+          },
+          "pure_label_card": {
+            "rejected": 357,
+            "total": 357,
+            "false_accepts": 0,
+            "rejection_rate": 1.0
+          },
+          "random_non_digit_bg": {
+            "rejected": 312,
+            "total": 312,
+            "false_accepts": 0,
+            "rejection_rate": 1.0
+          },
+          "slide_in_clipped": {
+            "rejected": 239,
+            "total": 247,
+            "false_accepts": 8,
+            "rejection_rate": 0.96761
+          }
+        }
+      },
+      "hud_test_w96": {
+        "count": 1087,
+        "exact": 1083,
+        "exact_rate": 0.9963201471941122,
+        "cer": 0.001869158878504673,
+        "fields": {
+          "assists": {
+            "count": 104,
+            "exact": 103,
+            "exact_rate": 0.9903846153846154,
+            "cer": 0.009615384615384616
+          },
+          "damage": {
+            "count": 202,
+            "exact": 199,
+            "exact_rate": 0.9851485148514851,
+            "cer": 0.005050505050505051
+          },
+          "kills": {
+            "count": 103,
+            "exact": 103,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "participation": {
+            "count": 115,
+            "exact": 115,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "players": {
+            "count": 210,
+            "exact": 210,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "remaining_squads": {
+            "count": 169,
+            "exact": 169,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "rp_delta": {
+            "count": 184,
+            "exact": 184,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 1083,
+        "raw_exact_rate": 0.99632,
+        "gated_kept": 1085,
+        "gated_coverage": 0.99816,
+        "gated_precision": 0.99724,
+        "mean_confidence": 0.9957,
+        "mean_valid_prob": 0.9979
+      },
+      "hud_colorblind": {
+        "all_rate": 0.97342,
+        "equilum_rate": 0.92947
+      },
+      "stress_2digit": {
+        "count": 360,
+        "exact": 360,
+        "exact_rate": 1.0,
+        "cer": 0.0,
+        "fields": {
+          "assists": {
+            "count": 106,
+            "exact": 106,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "kills": {
+            "count": 139,
+            "exact": 139,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          },
+          "participation": {
+            "count": 115,
+            "exact": 115,
+            "exact_rate": 1.0,
+            "cer": 0.0
+          }
+        },
+        "raw_exact": 360,
+        "raw_exact_rate": 1.0,
+        "gated_kept": 360,
+        "gated_coverage": 1.0,
+        "gated_precision": 1.0,
+        "mean_confidence": 0.9932,
+        "mean_valid_prob": 0.9973
+      },
+      "negative_rejection_audit": {
+        "empty_glare": {
+          "rejected": 198,
+          "total": 200,
+          "rejection_rate": 0.99,
+          "mean_valid_prob": 0.0265
+        },
+        "clipped_fade": {
+          "rejected": 199,
+          "total": 200,
+          "rejection_rate": 0.995,
+          "mean_valid_prob": 0.0543
+        }
+      },
+      "single_core_cpu_latency": {
+        "ort_hud_b1_w96": {
+          "backend": "ort",
+          "batch_size": 1,
+          "width": 96,
+          "tensorize_ms": 0.224,
+          "infer_ms": 0.324,
+          "decode_ms": 0.088,
+          "total_ms": 0.636
+        },
+        "ort_hud_b7_w96": {
+          "backend": "ort",
+          "batch_size": 7,
+          "width": 96,
+          "tensorize_ms": 1.527,
+          "infer_ms": 2.046,
+          "decode_ms": 0.371,
+          "total_ms": 3.944
+        },
+        "ort_summary_b17_w128": {
+          "backend": "ort",
+          "batch_size": 17,
+          "width": 128,
+          "tensorize_ms": 4.735,
+          "infer_ms": 6.967,
+          "decode_ms": 0.903,
+          "total_ms": 12.605
+        },
+        "ort_xp_b12_w128": {
+          "backend": "ort",
+          "batch_size": 12,
+          "width": 128,
+          "tensorize_ms": 3.733,
+          "infer_ms": 4.888,
+          "decode_ms": 0.686,
+          "total_ms": 9.307
+        },
+        "cv2_hud_b1_w96": {
+          "backend": "cv2",
+          "batch_size": 1,
+          "width": 96,
+          "tensorize_ms": 0.287,
+          "infer_ms": 0.553,
+          "decode_ms": 0.112,
+          "total_ms": 0.951
+        },
+        "cv2_hud_b7_w96": {
+          "backend": "cv2",
+          "batch_size": 7,
+          "width": 96,
+          "tensorize_ms": 1.855,
+          "infer_ms": 3.519,
+          "decode_ms": 0.481,
+          "total_ms": 5.855
+        },
+        "cv2_summary_b17_w128": {
+          "backend": "cv2",
+          "batch_size": 17,
+          "width": 128,
+          "tensorize_ms": 4.376,
+          "infer_ms": 10.141,
+          "decode_ms": 0.858,
+          "total_ms": 15.375
+        },
+        "cv2_xp_b12_w128": {
+          "backend": "cv2",
+          "batch_size": 12,
+          "width": 128,
+          "tensorize_ms": 3.424,
+          "infer_ms": 7.062,
+          "decode_ms": 0.647,
+          "total_ms": 11.133
+        }
+      }
+    }
+  }
+}

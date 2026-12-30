@@ -113,14 +113,16 @@ def build_loader(
     sampler = None
     if balance_domains and shuffle:
         doms = [str(r.get("domain") or "hud_top") for r in dataset.rows]
-        counts: dict[str, int] = {}
+        pos_counts: dict[str, int] = {}
         for d in doms:
-            counts[d] = counts.get(d, 0) + 1
-        if len(counts) > 1:
-            max_c = max(counts.values())
-            # Gentle sqrt inverse-frequency weighting capped at 5x to boost rare XP without overfitting
-            dom_w = {d: min(5.0, math.sqrt(max_c / max(c, 1))) for d, c in counts.items()}
-            sample_weights = torch.tensor([dom_w[d] for d in doms], dtype=torch.double)
+            if d != "real_neg":
+                pos_counts[d] = pos_counts.get(d, 0) + 1
+        if len(pos_counts) > 1 or ("real_neg" in doms and pos_counts):
+            max_c = max(pos_counts.values()) if pos_counts else 1
+            # 仅对正样本稀有域做温和开方重加权 真实负样本保持自然权重 1.0 防稀释正样本
+            dom_w = {d: min(5.0, math.sqrt(max_c / max(c, 1))) for d, c in pos_counts.items()}
+            dom_w["real_neg"] = 1.0
+            sample_weights = torch.tensor([dom_w.get(d, 1.0) for d in doms], dtype=torch.double)
             sampler = WeightedRandomSampler(sample_weights, num_samples=len(doms), replacement=True)
     return DataLoader(
         dataset,
@@ -367,6 +369,7 @@ def main() -> int:
     parser.add_argument("--input-mode", choices=INPUT_MODES, default=None)
     parser.add_argument("--extra-train-manifest", type=Path, action="append", default=None)
     parser.add_argument("--extra-train-root", type=Path, default=None)
+    parser.add_argument("--real-neg-manifest", type=Path, action="append", default=None, help="Real non-digit negative manifest(s) strictly from train split")
     parser.add_argument("--hard-manifest", type=Path, action="append", default=None, help="Hard-example manifest(s) oversampled during training")
     parser.add_argument("--hard-repeat", type=int, default=4, help="Repeat factor for hard-example mining manifests")
     parser.add_argument("--neg-ratio", type=float, default=0.0, help="Option B synthetic empty/clipped negative crop ratio")
@@ -417,6 +420,17 @@ def main() -> int:
             else extra_manifest.parent
         )
         extra_train.append((extra_manifest, extra_root))
+    for raw_neg in args.real_neg_manifest or ():
+        neg_manifest = raw_neg.expanduser().resolve()
+        n_rows = [
+            json.loads(line)
+            for line in neg_manifest.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        for r in n_rows:
+            if str(r.get("split", "")).lower() in ("val", "test"):
+                raise ValueError(f"Leakage guard: val/test row found in real-neg manifest {neg_manifest}")
+        extra_train.append((neg_manifest, neg_manifest.parent))
     for raw_hard in args.hard_manifest or ():
         hard_manifest = raw_hard.expanduser().resolve()
         # Honor per-row `hard_weight` (1..5) if present in hard-book JSONL; fallback to --hard-repeat

@@ -182,7 +182,11 @@ class OnnxHudInferencer:
         """Keep one warm cv2.dnn.Net per width bucket (e.g. 96, 128) to avoid shape reallocs."""
         net = self._cv2_nets.get(width)
         if net is None:
-            net = cv2.dnn.readNetFromONNX(str(self.model_path))
+            raw_u8 = np.frombuffer(self.model_path.read_bytes(), dtype=np.uint8)
+            try:
+                net = cv2.dnn.readNetFromONNX(raw_u8)
+            except Exception:
+                net = cv2.dnn.readNetFromONNX(str(self.model_path))
             self._cv2_nets[width] = net
         return net
 

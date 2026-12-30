@@ -139,21 +139,35 @@ def make_synthetic_negative_bgr(image_bgr: np.ndarray, kind: str) -> np.ndarray:
     h, w = image_bgr.shape[:2]
     if kind == "empty":
         sub = random.random()
-        if sub < 0.45:
-            # Smooth noisy dark/colored game panel
+        if sub < 0.32:
+            # 平滑渐变色条加可选顶部亮边框线 模拟冠军金条与红条空白栏
             c1 = np.random.uniform(10.0, 210.0, size=3).astype(np.float32)
             c2 = np.clip(c1 + np.random.uniform(-35.0, 35.0, size=3), 0.0, 255.0).astype(np.float32)
             t = np.linspace(0.0, 1.0, max(w, 1), dtype=np.float32)[None, :, None]
             panel = (1.0 - t) * c1 + t * c2
             panel = np.broadcast_to(panel, (h, w, 3)).copy()
-            panel += np.random.normal(0.0, random.uniform(1.0, 6.0), size=(h, w, 3))
+            if random.random() < 0.55 and h >= 10:
+                bh = random.randint(1, max(2, h // 9))
+                edge_col = np.clip(c1 + np.random.uniform(18.0, 55.0, size=3), 0.0, 255.0)
+                panel[:bh, :, :] = edge_col
+            panel += np.random.normal(0.0, random.uniform(1.0, 5.0), size=(h, w, 3))
             return np.clip(panel, 0.0, 255.0).astype(np.uint8)
-        if sub < 0.80:
-            # Extract only the top/bottom 3px border strip and tile it (zero digits, real HUD texture)
+        if sub < 0.62:
+            # 极暗残影水印 模拟冠军金条上人眼不可见的极低透明度水印数字
+            bg = np.median(image_bgr[:2, :, :].reshape(-1, 3), axis=0).astype(np.float32)
+            alpha = random.uniform(0.02, 0.10)
+            out = bg[None, None, :] * (1.0 - alpha) + image_bgr.astype(np.float32) * alpha
+            if random.random() < 0.50 and h >= 10:
+                bh = random.randint(1, max(2, h // 9))
+                out[:bh, :, :] = np.clip(bg + np.random.uniform(15.0, 45.0, size=3), 0.0, 255.0)
+            out += np.random.normal(0.0, random.uniform(0.5, 3.0), size=(h, w, 3))
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
+        if sub < 0.85:
+            # 仅平铺顶底边框纹理 零数字真实面板底纹
             strip_h = max(2, min(4, h // 8))
             strip = image_bgr[:strip_h, :, :] if random.random() < 0.5 else image_bgr[h - strip_h :, :, :]
             return cv2.resize(strip, (w, h), interpolation=cv2.INTER_LINEAR)
-        # Pure bright flash / explosion glare
+        # 强反光白屏眩光空帧
         val = np.random.uniform(215.0, 255.0, size=3).astype(np.float32)
         out = np.broadcast_to(val, (h, w, 3)).copy()
         out += np.random.normal(0.0, 4.0, size=(h, w, 3))
@@ -189,7 +203,7 @@ def augment_readable_hard_bgr(image_bgr: np.ndarray) -> np.ndarray:
     mode = random.random()
     if mode < 0.50:
         bg = np.median(out[:2, :, :].reshape(-1, 3), axis=0).astype(np.float32)
-        alpha = random.uniform(0.24, 0.65)
+        alpha = random.uniform(0.30, 0.68)
         blended = bg[None, None, :] * (1.0 - alpha) + out.astype(np.float32) * alpha
         return np.clip(blended, 0.0, 255.0).astype(np.uint8)
     # Draw subtle 1-2px vertical or partial border bar at far-left edge (x in [0..3])

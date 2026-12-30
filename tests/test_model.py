@@ -303,6 +303,50 @@ class V2UnifiedTests(unittest.TestCase):
         self.assertFalse(decs[0].rejected)
         self.assertTrue(decs[1].rejected)
 
+    def test_v21_low_contrast_watermark_and_pca_noise_floor(self) -> None:
+        from model.preprocess_crop import crop_bgr_to_tensor
+
+        # 构造类似冠军纯金空栏加极暗水印的低对比度裁片 验证 bg_dist_zpad 与 pca_fast 不会将其拉伸成满亮字符
+        gold = np.full((32, 96, 3), (18, 72, 92), dtype=np.uint8)
+        gold[8:26, 42:48] = (22, 82, 102)
+        t_bg = crop_bgr_to_tensor(gold, height=32, width=128, input_mode="1ch_bg_dist_zpad")
+        t_pca = crop_bgr_to_tensor(gold, height=32, width=128, input_mode="1ch_pca_fast")
+        self.assertLess(float(t_bg.max()), 0.35)
+        self.assertLess(float(t_pca.max()), 0.35)
+
+    @unittest.skipIf(torch is None, "PyTorch is not installed in this interpreter")
+    def test_dataset_real_negative_manifest_row(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        import cv2
+        from model.dataset import OCRCTCDataset, ctc_collate_fn
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img_p = root / "neg.png"
+            cv2.imencode(".png", np.full((32, 96, 3), 40, dtype=np.uint8))[1].tofile(img_p)
+            man_p = root / "neg.jsonl"
+            row = {
+                "id": "neg_001",
+                "field": "summary_placement",
+                "text": "",
+                "crop": str(img_p),
+                "domain": "real_neg",
+                "valid_label": 0.0,
+                "ctc_mask": 1.0,
+            }
+            man_p.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            ds = OCRCTCDataset(man_p, root, input_height=32, input_width=128, input_mode="1ch_bg_dist_zpad", charset="v2", augment=True, neg_ratio=0.1)
+            item = ds[0]
+            self.assertEqual(item["text"], "")
+            self.assertEqual(item["target_length"], 0)
+            self.assertEqual(item["valid_label"], 0.0)
+            self.assertEqual(item["ctc_mask"], 1.0)
+            batch = ctc_collate_fn([item])
+            self.assertEqual(int(batch["targets"].numel()), 0)
+            self.assertEqual(float(batch["valid_labels"][0].item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
