@@ -317,6 +317,75 @@ class TestMapRegister(unittest.TestCase):
         self.assertAlmostEqual(trk[5].minimap_xy[0], 0.70, places=3)
         self.assertIsNotNone(trk[5].safe_zone)
 
+    def test_bars_tuple_order_and_colorblind_nearby_minimap_disambiguation(self) -> None:
+        # 验证黑边四元组严格按左上右下解析 不会把上下黑边误当左右黑边
+        h, w = 800, 1280
+        atlas = _make_synthetic_atlas(512, seed=55)
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        top_px = 80
+        bot_px = 80
+        gh = h - top_px - bot_px
+        sq = int(round(gh * 0.935))
+        mx0 = (w - sq) // 2
+        frame[top_px : top_px + sq, mx0 : mx0 + sq] = cv2.resize(atlas, (sq, sq), interpolation=cv2.INTER_LINEAR)
+        frame[top_px + sq : top_px + gh, :] = 1
+        for xk in range(280, 1000, 140):
+            cv2.rectangle(frame, (xk, top_px + sq + 8), (xk + 40, top_px + sq + 22), (220, 220, 220), -1)
+        bars_ltrb = (0.0, top_px / float(h), 0.0, bot_px / float(h))
+        self.assertTrue(is_fullmap_open(frame, aspect="16:9", bars=bars_ltrb))
+        c512 = crop_fullmap_512(frame, aspect="16:9", bars=bars_ltrb)
+        self.assertEqual(c512.shape, (512, 512, 3))
+        # 验证裁出区域顶部不是纯黑上下黑边
+        self.assertGreater(float(c512[:16, :].mean()), 15.0)
+
+        # 验证色盲橙色本人箭头被遮挡而远处存在亮绿色队友时 仍能靠邻近小地图锁定本人
+        atlas_big = _make_synthetic_atlas(1024, seed=61)
+        pyr = MapAtlasPyramid.from_image(atlas_big)
+        calib = resolve_map_calib(load_map_calibration(), "worlds_edge")
+        view = cv2.resize(atlas_big, (512, 512), interpolation=cv2.INTER_AREA).copy()
+        gt_player = (0.34, 0.42)
+        mate_pos = (0.72, 0.68)
+        mpx, mpy = int(round(mate_pos[0] * 512)), int(round(mate_pos[1] * 512))
+        cv2.fillConvexPoly(
+            view,
+            np.array([[mpx, mpy - 8], [mpx - 6, mpy + 7], [mpx, mpy + 3], [mpx + 6, mpy + 7]], dtype=np.int32),
+            (30, 240, 180),
+        )
+        nb_mm = cv2.cvtColor(
+            _render_synthetic_minimap(atlas_big, gt_player[0], gt_player[1], 830.0 / 4096.0, rotate=False),
+            cv2.COLOR_BGR2GRAY,
+        )
+        anc = extract_fullmap_anchor(view, 240.0, 0, pyr, calib, nearby_minimap_96=nb_mm)
+        self.assertIsNotNone(anc)
+        assert anc is not None and anc.player_xy is not None
+        self.assertLess(math.hypot(anc.player_xy[0] - gt_player[0], anc.player_xy[1] - gt_player[1]), 0.015)
+
+    def test_auto_inherit_vo_rotate_heading_and_seed_anchors(self) -> None:
+        atlas = _make_synthetic_atlas(1024, seed=73)
+        pyr = MapAtlasPyramid.from_image(atlas)
+        calib = resolve_map_calib(load_map_calibration(), "worlds_edge")
+        span_norm = 830.0 / 4096.0
+        n = 30
+        t_secs = [float(i * 2.0) for i in range(n)]
+        gt_xy = [(0.30 + 0.30 * (i / float(n - 1)), 0.62 - 0.18 * math.sin(i / float(n - 1) * math.pi)) for i in range(n)]
+        hdgs = [float((20.0 + 6.0 * i) % 360.0) for i in range(n)]
+        frames_rot = [_render_synthetic_minimap(atlas, nx, ny, span_norm, heading_deg=h, rotate=True) for (nx, ny), h in zip(gt_xy, hdgs)]
+        # 人为挖空中间连续 4 帧指南针读数 验证 VO 连续融合朝向并自动透传给配准器
+        hdgs_gapped: list[float | None] = list(hdgs)
+        for k in range(10, 14):
+            hdgs_gapped[k] = None
+        vo_rot = estimate_trajectory_odometry(frames_rot, t_secs, [0] * n, headings_deg=hdgs_gapped, minimap_rotate=True)
+        self.assertTrue(all(s.minimap_rotate is True for s in vo_rot))
+        self.assertTrue(all(s.heading_deg is not None for s in vo_rot))
+        seed = [MapAnchor(t=0.0, segment_id=0, xy=gt_xy[0], conf=0.92, source="fullmap_m", frame_idx=0)]
+        # 不显式传 minimap_rotate 和 headings_deg 仍应自动继承 VO 结果并结合种子完成全段配准
+        ancs = register_vo_mosaic_to_map(frames_rot, vo_rot, pyr, calib, seed_anchors=seed, max_anchors=8, local_refine_interval_sec=16.0)
+        self.assertGreaterEqual(len(ancs), 3)
+        trk = fuse_vo_and_anchors(vo_rot, ancs, calib)
+        errs = [math.hypot(p.minimap_xy[0] - gx, p.minimap_xy[1] - gy) for p, (gx, gy) in zip(trk, gt_xy) if p.minimap_xy is not None]
+        self.assertEqual(len(errs), n)
+        self.assertLess(float(np.median(errs)), 0.015)
+
 
 if __name__ == "__main__":
     unittest.main()

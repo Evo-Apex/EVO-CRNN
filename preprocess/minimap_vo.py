@@ -27,7 +27,11 @@ VO_CENTER = (VO_SIZE - 1) / 2.0
 
 _YY, _XX = np.mgrid[0:VO_SIZE, 0:VO_SIZE]
 _RR = np.hypot(_XX - VO_CENTER, _YY - VO_CENTER)
+_ANG_DEG = np.degrees(np.arctan2(_YY - VO_CENTER, _XX - VO_CENTER))
 _RING_MASK = ((_RR >= 13.0) & (_RR <= 42.0)).astype(np.uint8) * 255
+# 旋转模式屏蔽 12 点钟方向固定视锥两侧静态边缘射线 防止光流角点被视锥拖向零位移
+_CONE_EDGE_MASK = ((_ANG_DEG >= -136.0) & (_ANG_DEG <= -124.0)) | ((_ANG_DEG >= -56.0) & (_ANG_DEG <= -44.0))
+_RING_MASK_ROT = ((_RR >= 13.0) & (_RR <= 42.0) & (~_CONE_EDGE_MASK)).astype(np.uint8) * 255
 _HANNING_2D = np.outer(np.hanning(VO_SIZE), np.hanning(VO_SIZE)).astype(np.float32)
 
 
@@ -45,6 +49,8 @@ class VoStep:
     inliers: int
     psr: float
     dt: float
+    heading_deg: float | None = None
+    minimap_rotate: bool | None = None
 
 
 def decode_minimap_frame_96(frame: np.ndarray | bytes | bytearray | memoryview | None) -> np.ndarray | None:
@@ -87,14 +93,24 @@ def derotate_minimap_96(gray_96: np.ndarray, heading_deg: float) -> np.ndarray:
     )
 
 
-def _build_mask_and_grad(gray_96: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Build annular terrain mask excluding high-luminance white UI arcs and Sobel magnitude."""
-    mask = ((_RING_MASK > 0) & (gray_96 <= 235)).astype(np.uint8) * 255
+def _build_mask(gray_96: np.ndarray, *, rotate: bool = False) -> np.ndarray:
+    """Build annular terrain mask excluding high-luminance white UI arcs."""
+    base = _RING_MASK_ROT if rotate else _RING_MASK
+    return ((base > 0) & (gray_96 <= 235)).astype(np.uint8) * 255
+
+
+def _build_grad(gray_96: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Compute masked Sobel gradient magnitude on demand for FFT fallback."""
     gf = gray_96.astype(np.float32)
     gx = cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3)
-    mag = np.hypot(gx, gy) * (mask > 0).astype(np.float32)
-    return mask, mag
+    return np.hypot(gx, gy) * (mask > 0).astype(np.float32)
+
+
+def _build_mask_and_grad(gray_96: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Build annular terrain mask excluding high-luminance white UI arcs and Sobel magnitude."""
+    mask = _build_mask(gray_96, rotate=False)
+    return mask, _build_grad(gray_96, mask)
 
 
 def estimate_vo_step_lk_ransac(
@@ -267,7 +283,7 @@ def estimate_vo_step_fft(
     mag1: np.ndarray,
     mag2: np.ndarray,
 ) -> tuple[float, float, float]:
-    """Estimate player North-up displacement (dx_px, dy_px, psr) via masked 2D FFT.
+    """Estimate player North-up displacement (dx_px, dy_px, psr) via single-pass masked 2D FFT.
 
     Sign convention matches estimate_vo_step_lk_ransac: terrain shift (tx, ty)
     from frame 1 to frame 2 maps to player displacement (-tx, -ty).
@@ -277,7 +293,7 @@ def estimate_vo_step_fft(
     if float(f1.max()) < 1e-3 or float(f2.max()) < 1e-3:
         return 0.0, 0.0, 0.0
 
-    (tx, ty), _ = cv2.phaseCorrelate(f1, f2)
+    # 合并相位相关与峰旁瓣比到单次二维快速傅里叶变换 消除重复变换开销
     F1 = np.fft.rfft2(f1)
     F2 = np.fft.rfft2(f2)
     cross = F2 * np.conj(F1)
@@ -285,6 +301,25 @@ def estimate_vo_step_fft(
     corr = np.fft.fftshift(np.fft.irfft2(cross, s=(VO_SIZE, VO_SIZE)))
     cy, cx = np.unravel_index(int(np.argmax(corr)), corr.shape)
     peak = float(corr[cy, cx])
+
+    # 三点抛物线亚像素峰值精化
+    sub_x = 0.0
+    sub_y = 0.0
+    if 0 < cx < VO_SIZE - 1:
+        l_v, r_v = float(corr[cy, cx - 1]), float(corr[cy, cx + 1])
+        denom = l_v - 2.0 * peak + r_v
+        if abs(denom) > 1e-9:
+            sub_x = float(np.clip(0.5 * (l_v - r_v) / denom, -0.5, 0.5))
+    if 0 < cy < VO_SIZE - 1:
+        u_v, d_v = float(corr[cy - 1, cx]), float(corr[cy + 1, cx])
+        denom = u_v - 2.0 * peak + d_v
+        if abs(denom) > 1e-9:
+            sub_y = float(np.clip(0.5 * (u_v - d_v) / denom, -0.5, 0.5))
+
+    half = float(VO_SIZE // 2)
+    tx = (float(cx) + sub_x) - half
+    ty = (float(cy) + sub_y) - half
+
     sidelobe = corr.copy()
     sidelobe[max(0, cy - 4) : min(VO_SIZE, cy + 5), max(0, cx - 4) : min(VO_SIZE, cx + 5)] = np.nan
     mu = float(np.nanmean(sidelobe))
@@ -340,15 +375,21 @@ def estimate_trajectory_odometry(
             )
             use_rotate = mode == "rotate"
 
-    # 缓存基础灰度帧与掩码梯度 旋转模式不在全局提前反旋 避免缺朝向帧造成双倍断档
-    prepped: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = []
-    for i in range(n):
-        g = decoded[i]
-        if g is None:
-            prepped.append(None)
-            continue
-        mask, mag = _build_mask_and_grad(g)
-        prepped.append((g, mask, mag))
+    # 仅预建轻量掩码 梯度图改为惰性按需计算 避免九成光流成功帧白算梯度
+    prepped_mask: list[np.ndarray | None] = [
+        _build_mask(g, rotate=use_rotate) if g is not None else None for g in decoded
+    ]
+    grad_cache: list[np.ndarray | None] = [None] * n
+
+    def get_grad(idx: int) -> np.ndarray:
+        mg = grad_cache[idx]
+        if mg is None:
+            g_im = decoded[idx]
+            mk = prepped_mask[idx]
+            assert g_im is not None and mk is not None
+            mg = _build_grad(g_im, mk)
+            grad_cache[idx] = mg
+        return mg
 
     steps: list[VoStep] = []
     cum_x = 0.0
@@ -367,7 +408,7 @@ def estimate_trajectory_odometry(
             cum_y = 0.0
             prev_seg = seg_cur
             fused_heading = h_obs
-            if prepped[i] is None or (use_rotate and fused_heading is None):
+            if decoded[i] is None or (use_rotate and fused_heading is None):
                 steps.append(
                     VoStep(
                         t=t_cur,
@@ -382,6 +423,8 @@ def estimate_trajectory_odometry(
                         inliers=0,
                         psr=0.0,
                         dt=0.0,
+                        heading_deg=round(fused_heading, 2) if fused_heading is not None else None,
+                        minimap_rotate=use_rotate,
                     )
                 )
             else:
@@ -399,14 +442,17 @@ def estimate_trajectory_odometry(
                         inliers=0,
                         psr=0.0,
                         dt=0.0,
+                        heading_deg=round(fused_heading, 2) if fused_heading is not None else None,
+                        minimap_rotate=use_rotate,
                     )
                 )
             continue
 
         dt = t_cur - float(t_secs[i - 1])
-        p_prev = prepped[i - 1]
-        p_cur = prepped[i]
-        if p_prev is None or p_cur is None or dt <= 0.0 or dt > max_dt_sec:
+        g1 = decoded[i - 1]
+        g2 = decoded[i]
+        mask1 = prepped_mask[i - 1]
+        if g1 is None or g2 is None or mask1 is None or dt <= 0.0 or dt > max_dt_sec:
             if h_obs is not None:
                 fused_heading = h_obs
             steps.append(
@@ -423,12 +469,12 @@ def estimate_trajectory_odometry(
                     inliers=0,
                     psr=0.0,
                     dt=round(max(dt, 0.0), 4),
+                    heading_deg=round(fused_heading, 2) if fused_heading is not None else None,
+                    minimap_rotate=use_rotate,
                 )
             )
             continue
 
-        g1, mask1, mag1 = p_prev
-        g2, _, mag2 = p_cur
         max_step = max(6.0, float(max_speed_px_per_sec) * max(dt, 0.25))
 
         dx_out: float | None = None
@@ -446,7 +492,7 @@ def estimate_trajectory_odometry(
                     fused_heading = h_obs
             else:
                 dth_prior = circular_diff_deg(h_obs, h_prev) if h_obs is not None else 0.0
-                rot_step_cap = min(max_step, max(8.0, 12.0 * max(dt, 0.5)))
+                rot_step_cap = min(max_step, max(8.0, 14.0 * max(dt, 0.5)))
                 ok_r, dx_b, dy_b, dth_est, n_in, in_ratio = estimate_vo_step_rigid_lk(
                     g1,
                     g2,
@@ -467,11 +513,11 @@ def estimate_trajectory_odometry(
                 else:
                     if h_obs is not None:
                         fused_heading = h_obs
-                    # 旋转模式 FFT 兜底要求更高峰旁瓣比并限制单步位移 防止旋转黑边诱发假跳变
+                    # 旋转模式 FFT 兜底要求更高峰旁瓣比并按时间间隔放宽滑索单步限幅
                     g2_fft = derotate_minimap_96(g2, dth_prior) if (h_obs is not None and abs(dth_prior) > 6.0) else g2
                     _, mag2_fft = _build_mask_and_grad(g2_fft)
-                    fx, fy, psr = estimate_vo_step_fft(mag1, mag2_fft)
-                    fft_cap = min(max_step, 7.0)
+                    fx, fy, psr = estimate_vo_step_fft(get_grad(i - 1), mag2_fft)
+                    fft_cap = min(max_step, max(8.0, 14.0 * max(dt, 0.5)))
                     if psr >= max(min_fft_psr, 22.0) and math.hypot(fx, fy) <= fft_cap:
                         cur_h = h_obs if h_obs is not None else h_prev
                         h_mid = (h_prev + 0.5 * circular_diff_deg(cur_h, h_prev)) % 360.0
@@ -482,6 +528,8 @@ def estimate_trajectory_odometry(
                         state = "estimated"
                         conf = min(1.0, psr / 45.0)
         else:
+            if h_obs is not None:
+                fused_heading = h_obs
             lk_ok, lx, ly, n_in, in_ratio = estimate_vo_step_lk_ransac(
                 g1, g2, mask1, min_inliers=min_lk_inliers
             )
@@ -494,7 +542,7 @@ def estimate_trajectory_odometry(
                 state = "locked"
                 conf = min(1.0, 0.65 + 0.35 * min(1.0, n_in / 35.0) * in_ratio)
             else:
-                fx, fy, psr = estimate_vo_step_fft(mag1, mag2)
+                fx, fy, psr = estimate_vo_step_fft(get_grad(i - 1), get_grad(i))
                 fft_step_ok = (psr >= min_fft_psr) and (float(np.hypot(fx, fy)) <= max_step)
                 if lk_step_ok:
                     if fft_step_ok and psr >= 18.0 and float(np.hypot(lx - fx, ly - fy)) > 3.5:
@@ -533,6 +581,8 @@ def estimate_trajectory_odometry(
                 inliers=n_in,
                 psr=round(psr, 2),
                 dt=round(dt, 4),
+                heading_deg=round(fused_heading, 2) if fused_heading is not None else None,
+                minimap_rotate=use_rotate,
             )
         )
 

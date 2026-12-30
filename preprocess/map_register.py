@@ -1,15 +1,16 @@
 """Zero-PyTorch pure-CV map registration and absolute [0, 1] trajectory closure.
 
 Implements the four post-match absolute localization primitives:
-1. is_fullmap_open / crop_fullmap_512: lightweight in-match M full-screen map
-   detector and 512x512 square map cropper immune to Tab inventory false positives.
-2. extract_fullmap_anchor: registers unzoomed or scroll-zoomed M frames onto a
-   reference map atlas (4096x4096 PNG or 2048x2048 WebP) and extracts player_xy,
-   teammates_xy, and white safe_zone circle in normalized [0, 1] coordinates.
-3. register_vo_mosaic_to_map: no-M cold-start and periodic re-anchoring using
-   multi-scale masked NCC over 96x96 minimap keyframes with VO-displacement
-   RANSAC consensus, supporting both fixed-north and heading-up rotating minimaps
-   as well as automatic minimap zoom changes in late rings.
+1. is_fullmap_open / crop_fullmap_512: sub-millisecond in-match M full-screen
+   map detector and 512x512 square map cropper immune to Tab false positives.
+2. extract_fullmap_anchor: registers unzoomed (fast path) or scroll-zoomed M
+   frames onto a reference map atlas, extracts colorblind-invariant squad arrows
+   with nearby-minimap self-centering or view-cone local-player disambiguation,
+   and detects the safe-zone circle via vectorized atlas-subtracted RANSAC.
+3. register_vo_mosaic_to_map: fast 256-pyramid cached-variance coarse search
+   plus 1024 sub-pixel refinement over 96x96 minimap keyframes with VO-guided
+   RANSAC consensus, supporting fixed-north, heading-up rotating minimaps with
+   micro-angle sweep, optional M-anchor seeds, and late-ring auto-zoom.
 4. fuse_vo_and_anchors: uncertainty-weighted bidirectional anchor-pinned smoother
    converting relative VoStep chains into absolute [0, 1] minimap_xy trajectories
    with explicit four-state status (skydive / locked / estimated / lost).
@@ -17,6 +18,7 @@ Implements the four post-match absolute localization primitives:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import json
 import math
@@ -26,12 +28,15 @@ from typing import Any, Sequence
 import cv2
 import numpy as np
 
+from .compass_reader import circular_diff_deg
 from .inmatch_cropper import has_minimap_frame, resolve_bars
-from .minimap_vo import VoStep, decode_minimap_frame_96, derotate_minimap_96
+from .minimap_vo import VoStep, derotate_minimap_96
 
 DEFAULT_CALIB_PATH = Path(__file__).resolve().parent.parent / "config" / "map_calibration.json"
 FULLMAP_CROP_SIZE = 512
 FULLMAP_FOOTER_Y = 0.935
+_ATLAS_PYR_CACHE: OrderedDict[tuple[str, int], "MapAtlasPyramid"] = OrderedDict()
+_ATLAS_PYR_CACHE_MAX = 8
 
 
 @dataclass(frozen=True)
@@ -86,33 +91,87 @@ class MapTrackPoint:
     safe_zone: dict[str, float] | None = None
 
 
+def _static_geom_mask(sz: int, *, circular_outer: bool, center_frac: float = 0.14, border_frac: float = 0.05) -> np.ndarray:
+    """Build static geometric terrain mask shared across all frames of one scale tier."""
+    mask = np.ones((sz, sz), dtype=np.uint8)
+    yy, xx = np.mgrid[0:sz, 0:sz]
+    c = (sz - 1) / 2.0
+    rr = np.hypot(xx - c, yy - c)
+    if center_frac > 0.0:
+        mask[rr < sz * center_frac] = 0
+    if circular_outer:
+        mask[rr > sz * 0.45] = 0
+    pad = max(2, int(round(sz * border_frac)))
+    if sz > 2 * pad:
+        mask[:pad, :] = 0
+        mask[-pad:, :] = 0
+        mask[:, :pad] = 0
+        mask[:, -pad:] = 0
+    return mask
+
+
 class MapAtlasPyramid:
-    """Reusable multi-resolution atlas cache for fast post-match registration."""
+    """Reusable multi-resolution atlas cache with precomputed 256 local-energy maps."""
 
     def __init__(
         self,
         bgr_256: np.ndarray,
         bgr_512: np.ndarray,
         bgr_1024: np.ndarray,
+        gray_256: np.ndarray,
         gray_512: np.ndarray,
         gray_1024: np.ndarray,
     ) -> None:
         self.bgr_256 = bgr_256
         self.bgr_512 = bgr_512
         self.bgr_1024 = bgr_1024
+        self.gray_256 = gray_256
         self.gray_512 = gray_512
         self.gray_1024 = gray_1024
+        self._bgr_256_f32 = tuple(bgr_256[:, :, ch].astype(np.float32) for ch in range(3))
+        self._var256_cache: dict[tuple[bool, int, bool], tuple[tuple[np.ndarray, ...], float]] = {}
+
+    def get_inv_std_256(self, is_bgr: bool, sz: int, circular_outer: bool) -> tuple[tuple[np.ndarray, ...], float]:
+        """Lazily precompute 1 / std(atlas_256) under static geometric mask for 0.33 ms coarse NCC."""
+        key = (bool(is_bgr), int(sz), bool(circular_outer))
+        hit = self._var256_cache.get(key)
+        if hit is not None:
+            return hit
+        m_u8 = _static_geom_mask(sz, circular_outer=circular_outer)
+        m = m_u8.astype(np.float32)
+        m_area = max(float(m.sum()), 1.0)
+        channels = self._bgr_256_f32 if is_bgr else (self.gray_256,)
+        inv_stds: list[np.ndarray] = []
+        for im in channels:
+            i_sum = cv2.matchTemplate(im, m, cv2.TM_CCORR)
+            i2_sum = cv2.matchTemplate(im * im, m, cv2.TM_CCORR)
+            var = np.maximum(i2_sum - (i_sum * i_sum) / m_area, 1.0)
+            inv_stds.append((1.0 / np.sqrt(var)).astype(np.float32))
+        val = (tuple(inv_stds), m_area)
+        self._var256_cache[key] = val
+        return val
 
     @classmethod
     def from_image(cls, atlas_input: np.ndarray | str | Path | "MapAtlasPyramid") -> "MapAtlasPyramid":
         if isinstance(atlas_input, MapAtlasPyramid):
             return atlas_input
+        cache_key: tuple[str, int] | None = None
         if isinstance(atlas_input, (str, Path)):
-            img = cv2.imread(str(atlas_input), cv2.IMREAD_UNCHANGED)
+            fp = Path(atlas_input)
+            try:
+                st = fp.stat()
+                cache_key = (str(fp.resolve()), int(st.st_mtime_ns))
+            except OSError:
+                cache_key = None
+            if cache_key is not None and cache_key in _ATLAS_PYR_CACHE:
+                _ATLAS_PYR_CACHE.move_to_end(cache_key)
+                return _ATLAS_PYR_CACHE[cache_key]
+            img = cv2.imread(str(fp), cv2.IMREAD_UNCHANGED)
             if img is None or img.size == 0:
                 raise FileNotFoundError(f"Failed to read map atlas image: {atlas_input}")
         else:
             img = np.asarray(atlas_input)
+
         if img.ndim == 2:
             bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
         elif img.ndim == 3 and img.shape[2] == 4:
@@ -135,7 +194,20 @@ class MapAtlasPyramid:
         bgr_256 = cv2.resize(bgr_512, (256, 256), interpolation=cv2.INTER_AREA)
         gray_1024 = cv2.cvtColor(bgr_1024, cv2.COLOR_BGR2GRAY).astype(np.float32)
         gray_512 = cv2.cvtColor(bgr_512, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        return cls(bgr_256=bgr_256, bgr_512=bgr_512, bgr_1024=bgr_1024, gray_512=gray_512, gray_1024=gray_1024)
+        gray_256 = cv2.cvtColor(bgr_256, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        pyr = cls(
+            bgr_256=bgr_256,
+            bgr_512=bgr_512,
+            bgr_1024=bgr_1024,
+            gray_256=gray_256,
+            gray_512=gray_512,
+            gray_1024=gray_1024,
+        )
+        if cache_key is not None:
+            _ATLAS_PYR_CACHE[cache_key] = pyr
+            while len(_ATLAS_PYR_CACHE) > _ATLAS_PYR_CACHE_MAX:
+                _ATLAS_PYR_CACHE.popitem(last=False)
+        return pyr
 
 
 def load_map_calibration(path: str | Path | None = None) -> dict[str, Any]:
@@ -161,17 +233,29 @@ def resolve_map_calib(calib_or_entry: dict[str, Any] | None, map_key: str | None
     return calib_or_entry
 
 
-def _active_game_rect(frame_bgr: np.ndarray, *, aspect: str | float | None = None, bars: Any = "auto") -> tuple[int, int, int, int]:
-    h, w = frame_bgr.shape[:2]
-    _, resolved = resolve_bars(frame_bgr, aspect=aspect, bars=bars)
+def _rect_from_bars(h: int, w: int, resolved: tuple[float, float, float, float] | None) -> tuple[int, int, int, int]:
+    """Convert unified (left, top, right, bottom) bar fractions into active pixel rect (x0, y0, gw, gh)."""
     if resolved is None:
         return 0, 0, w, h
-    bl, br, bt, bb = resolved
+    # 严格遵守统一四元组顺序 左 上 右 下 与 screen_cropper 和底座保持一致
+    bl, bt, br, bb = resolved
     x0 = max(0, min(w - 1, int(round(bl * w))))
     x1 = max(x0 + 1, min(w, int(round((1.0 - br) * w))))
     y0 = max(0, min(h - 1, int(round(bt * h))))
     y1 = max(y0 + 1, min(h, int(round((1.0 - bb) * h))))
     return x0, y0, x1 - x0, y1 - y0
+
+
+def _active_game_rect(frame_bgr: np.ndarray, *, aspect: str | float | None = None, bars: Any = "auto") -> tuple[int, int, int, int]:
+    h, w = frame_bgr.shape[:2]
+    _, resolved = resolve_bars(frame_bgr, aspect=aspect, bars=bars)
+    return _rect_from_bars(h, w, resolved)
+
+
+def _to_gray_slice(patch: np.ndarray) -> np.ndarray:
+    if patch.ndim == 2:
+        return patch
+    return cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
 
 
 def is_fullmap_open(
@@ -180,34 +264,41 @@ def is_fullmap_open(
     aspect: str | float | None = None,
     bars: Any = "auto",
 ) -> bool:
-    """Detect whether the player currently has the M full-screen tactical map open.
+    """Detect whether the player currently has the M full-screen tactical map open (<0.15 ms).
 
-    Combines four fast visual cues (<0.3 ms on 1080p) that cleanly reject normal
-    gameplay frames, Tab inventory screens, and dark loading/summary pages:
-    1. Top-left HUD minimap frame is absent.
-    2. Full-width pitch-black hotkey footer strip exists at y in [0.945, 0.992]
-       with crisp white hotkey glyphs (2%-25% pixels > 160).
-    3. Center map square has dark-to-medium map texture without bright Tab UI cards.
-    4. No bright red/green top-banner or solid black loading screen.
+    Uses an inverted short-circuit pipeline: probes a tiny decimated slice of the
+    bottom hotkey footer bar first so 99% of gameplay frames exit in ~0.03 ms
+    without full-frame color conversion or redundant black-bar scans.
     """
     if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim < 2:
         return False
-    mm_ok, _ = has_minimap_frame(frame_bgr, aspect=aspect, bars=bars)
-    if mm_ok:
+    h, w = frame_bgr.shape[:2]
+    if w < 160 or h < 120:
         return False
 
-    x0, y0, gw, gh = _active_game_rect(frame_bgr, aspect=aspect, bars=bars)
+    # 第一步极速预筛 若自动黑边模式且画面最底边本来就很亮 则既无黑边也无全屏地图黑底栏 直接短路返回
+    if bars == "auto":
+        r_by0 = int(round(h * 0.945))
+        r_by1 = max(r_by0 + 2, int(round(h * 0.992)))
+        r_bx0 = int(round(w * 0.12))
+        r_bx1 = max(r_bx0 + 4, int(round(w * 0.88)))
+        raw_bot = _to_gray_slice(frame_bgr[r_by0:r_by1:2, r_bx0:r_bx1:4])
+        if raw_bot.size == 0 or float(np.median(raw_bot)) > 12.0:
+            return False
+        asp, resolved = resolve_bars(frame_bgr, aspect=aspect, bars="auto")
+    else:
+        asp, resolved = resolve_bars(frame_bgr, aspect=aspect, bars=bars)
+
+    x0, y0, gw, gh = _rect_from_bars(h, w, resolved)
     if gw < 160 or gh < 120:
         return False
-    active = frame_bgr[y0 : y0 + gh, x0 : x0 + gw]
-    gray = cv2.cvtColor(active, cv2.COLOR_BGR2GRAY) if active.ndim == 3 else active
 
-    # 校验底部全宽纯黑按键提示栏 背景极暗且含少量明亮白色按键文字
-    by0 = int(round(gh * 0.945))
-    by1 = max(by0 + 2, int(round(gh * 0.992)))
-    bx0 = int(round(gw * 0.12))
-    bx1 = max(bx0 + 4, int(round(gw * 0.88)))
-    bot = gray[by0:by1:2, bx0:bx1:2]
+    # 第二步仅对有效画面底部按键黑条小切片转灰度 校验纯黑背景与白色按键字比例
+    by0 = y0 + int(round(gh * 0.945))
+    by1 = y0 + max(int(round(gh * 0.945)) + 2, int(round(gh * 0.992)))
+    bx0 = x0 + int(round(gw * 0.12))
+    bx1 = x0 + max(int(round(gw * 0.12)) + 4, int(round(gw * 0.88)))
+    bot = _to_gray_slice(frame_bgr[by0:by1:2, bx0:bx1:4])
     if bot.size == 0:
         return False
     bot_p50 = float(np.median(bot))
@@ -219,14 +310,14 @@ def is_fullmap_open(
     if not (0.015 <= bot_white <= 0.28):
         return False
 
-    # 校验中央地图方框纹理 排除纯黑过场与含大面积高亮卡片的背包界面
+    # 第三步仅对中央地图方框稀疏抽样切片转灰度 排除纯黑过场与含大面积高亮卡片的背包页
     sq = int(round(gh * FULLMAP_FOOTER_Y))
-    cx = gw // 2
-    mx0 = max(0, cx - sq // 2)
-    mx1 = min(gw, cx + sq // 2)
-    my0 = int(round(sq * 0.08))
-    my1 = int(round(sq * 0.92))
-    mid = gray[my0:my1:4, mx0:mx1:4]
+    cx = x0 + gw // 2
+    mx0 = max(x0, cx - sq // 2)
+    mx1 = min(x0 + gw, cx + sq // 2)
+    my0 = y0 + int(round(sq * 0.08))
+    my1 = y0 + int(round(sq * 0.92))
+    mid = _to_gray_slice(frame_bgr[my0:my1:6, mx0:mx1:6])
     if mid.size == 0:
         return False
     mid_mean = float(mid.mean())
@@ -239,7 +330,9 @@ def is_fullmap_open(
     if mid_hi230 > 0.008:
         return False
 
-    return True
+    # 第四步复用已解析黑边确认左上角局内小地图边框确已消失 零重复扫描黑边
+    mm_ok, _ = has_minimap_frame(frame_bgr, aspect=asp, bars=resolved)
+    return not mm_ok
 
 
 def crop_fullmap_512(
@@ -291,10 +384,9 @@ def _trim_footer_bar(img_bgr: np.ndarray) -> np.ndarray:
     h, w = img_bgr.shape[:2]
     if h < 64:
         return img_bgr
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     tail_start = int(round(h * 0.90))
-    row_p50 = np.median(gray[tail_start:, :], axis=1)
-    # 若底部存在连续极暗按键条则裁到按键条上方
+    gray_tail = cv2.cvtColor(img_bgr[tail_start:, :], cv2.COLOR_BGR2GRAY)
+    row_p50 = np.median(gray_tail, axis=1)
     dark_rows = np.where(row_p50 <= 8.0)[0]
     if len(dark_rows) >= max(4, int(h * 0.035)):
         cut_y = tail_start + int(dark_rows[0])
@@ -315,6 +407,7 @@ def _build_terrain_mask(
     if img.ndim == 3:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        # 屏蔽高于 165 的高亮界面文字水印及高饱和霓虹图标 避免降采样混叠污染地形相关
         overlay = (gray > 165) | ((hsv[:, :, 1] > 135) & (hsv[:, :, 2] > 95))
     else:
         gray = img
@@ -323,7 +416,7 @@ def _build_terrain_mask(
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
     overlay = cv2.dilate(overlay.astype(np.uint8), k) > 0
     mask = (~overlay).astype(np.uint8)
-    # 屏蔽旋转小地图旋正产生的黑边零像素
+    # 仅在旋转模式下屏蔽旋正黑边零像素与外接圆四角 固定北保留完整方形四角地形
     if circular_outer:
         mask[gray <= 2] = 0
     if mask_center_frac > 0.0 or circular_outer:
@@ -343,17 +436,40 @@ def _build_terrain_mask(
     return mask
 
 
+def _resize_with_native_mask(
+    img_native: np.ndarray,
+    mask_native: np.ndarray,
+    dst_w: int,
+    dst_h: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resize image and native overlay mask together so bright overlays never bleed into downsampled terrain."""
+    src_h, src_w = img_native.shape[:2]
+    if src_w == dst_w and src_h == dst_h:
+        return img_native, mask_native
+    interp = cv2.INTER_AREA if (dst_w <= src_w and dst_h <= src_h) else cv2.INTER_LINEAR
+    img_r = cv2.resize(img_native, (dst_w, dst_h), interpolation=interp)
+    if dst_w <= src_w and dst_h <= src_h:
+        # 严格剔除包含高亮图标混叠像素的降采样单元 若剩余面积不足则温和回退
+        m_area = cv2.resize(mask_native * 255, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+        m_r = (m_area >= 242).astype(np.uint8)
+        if int(m_r.sum()) < max(36, int(dst_w * dst_h * 0.16)):
+            m_r = (m_area >= 180).astype(np.uint8)
+    else:
+        m_r = (cv2.resize(mask_native * 255, (dst_w, dst_h), interpolation=cv2.INTER_NEAREST) >= 128).astype(np.uint8)
+    return img_r, m_r
+
+
 def _masked_ncc_map(
     atlas_arr: np.ndarray,
     tpl_arr: np.ndarray,
     mask_u8: np.ndarray,
 ) -> np.ndarray | None:
-    """Compute masked zero-mean NCC response map across 1 (gray) or 3 (BGR) channels."""
+    """Compute exact masked zero-mean NCC response map across 1 (gray) or 3 (BGR) channels."""
     if atlas_arr.shape[0] < tpl_arr.shape[0] or atlas_arr.shape[1] < tpl_arr.shape[1]:
         return None
     m = mask_u8.astype(np.float32)
     msum = float(m.sum())
-    if msum < 32.0:
+    if msum < 24.0:
         return None
 
     if atlas_arr.ndim == 3 and tpl_arr.ndim == 3:
@@ -392,6 +508,45 @@ def _masked_ncc_map(
     return num / (np.sqrt(var) * t_norm)
 
 
+def _fast_cached_ncc_256(
+    pyr: MapAtlasPyramid,
+    tpl_arr: np.ndarray,
+    mask_u8: np.ndarray,
+    *,
+    is_bgr: bool,
+    circular_outer: bool,
+) -> np.ndarray | None:
+    """Single-CCORR per channel coarse NCC on 256x256 atlas using cached local energy (~0.33 ms)."""
+    sz = int(tpl_arr.shape[0])
+    if sz >= 254 or sz < 16:
+        return None
+    m = mask_u8.astype(np.float32)
+    msum = float(m.sum())
+    if msum < 24.0:
+        return None
+    inv_stds, geom_area = pyr.get_inv_std_256(is_bgr, sz, circular_outer)
+    area_ratio = float(np.clip(msum / max(geom_area, 1.0), 0.25, 1.0))
+    scale_corr = 1.0 / math.sqrt(area_ratio)
+
+    channels_im = pyr._bgr_256_f32 if is_bgr else (pyr.gray_256,)
+    acc = None
+    used = 0
+    for ch, im in enumerate(channels_im):
+        tp = tpl_arr[:, :, ch].astype(np.float32) if is_bgr else tpl_arr.astype(np.float32)
+        t_mean = float((tp * m).sum() / msum)
+        t_zm = (tp - t_mean) * m
+        t_norm = float(np.sqrt((t_zm * t_zm).sum()))
+        if t_norm < 1e-4:
+            continue
+        num = cv2.matchTemplate(im, t_zm, cv2.TM_CCORR)
+        ncc = (num * inv_stds[ch]) * (scale_corr / t_norm)
+        acc = ncc if acc is None else (acc + ncc)
+        used += 1
+    if acc is None or used == 0:
+        return None
+    return acc / float(used)
+
+
 def _subpixel_peak(ncc_map: np.ndarray, mx: int, my: int, tw: int, th: int) -> tuple[float, float]:
     h_n, w_n = ncc_map.shape
     dx = 0.0
@@ -409,7 +564,7 @@ def _subpixel_peak(ncc_map: np.ndarray, mx: int, my: int, tw: int, th: int) -> t
     return mx + dx + (tw - 1) / 2.0, my + dy + (th - 1) / 2.0
 
 
-def _top_k_peaks(ncc_map: np.ndarray, tw: int, th: int, *, k: int = 3, min_sep: int = 24) -> list[tuple[float, float, float]]:
+def _top_k_peaks(ncc_map: np.ndarray, tw: int, th: int, *, k: int = 3, min_sep: int = 12) -> list[tuple[float, float, float]]:
     work = ncc_map.copy()
     peaks: list[tuple[float, float, float]] = []
     h_n, w_n = work.shape
@@ -428,74 +583,210 @@ def _top_k_peaks(ncc_map: np.ndarray, tw: int, th: int, *, k: int = 3, min_sep: 
     return peaks
 
 
+def _score_view_cone(
+    delta_gray: np.ndarray,
+    px: float,
+    py: float,
+    *,
+    heading_deg: float | None = None,
+) -> float:
+    """Score the player-only semi-transparent white forward view cone around an M-map arrow."""
+    h, w = delta_gray.shape
+    rad_steps = np.linspace(10.0, 26.0, 6)
+    # 沿 12 个方向扇区采样差分亮度 玩家本人箭头的朝向前方存在显著白雾视锥
+    if heading_deg is not None:
+        # 指南针 0 度朝北即图像负 Y 轴 顺时针增加
+        ang_c = math.radians(float(heading_deg) - 90.0)
+        angles_test = [ang_c]
+    else:
+        angles_test = [k * (2.0 * math.pi / 12.0) for k in range(12)]
+
+    sector_means: list[float] = []
+    all_angles = [k * (2.0 * math.pi / 12.0) for k in range(12)]
+    for base_a in all_angles:
+        vals: list[float] = []
+        for da in (-0.30, -0.15, 0.0, 0.15, 0.30):
+            ca = math.cos(base_a + da)
+            sa = math.sin(base_a + da)
+            for rr in rad_steps:
+                ix = int(round(px + rr * ca))
+                iy = int(round(py + rr * sa))
+                if 0 <= ix < w and 0 <= iy < h:
+                    vals.append(float(delta_gray[iy, ix]))
+        sector_means.append(float(np.mean(vals)) if vals else 0.0)
+
+    med_bg = float(np.median(sector_means))
+    if heading_deg is not None:
+        ang_c = math.radians(float(heading_deg) - 90.0)
+        vals_h: list[float] = []
+        for da in (-0.35, -0.18, 0.0, 0.18, 0.35):
+            ca = math.cos(ang_c + da)
+            sa = math.sin(ang_c + da)
+            for rr in rad_steps:
+                ix = int(round(px + rr * ca))
+                iy = int(round(py + rr * sa))
+                if 0 <= ix < w and 0 <= iy < h:
+                    vals_h.append(float(delta_gray[iy, ix]))
+        return (float(np.mean(vals_h)) if vals_h else med_bg) - med_bg
+    return float(max(sector_means) - med_bg)
+
+
 def _detect_fullmap_arrows(
     map_bgr: np.ndarray,
     viewport_norm: tuple[float, float, float, float],
+    pyr: MapAtlasPyramid,
     *,
     prior_xy: tuple[float, float] | None = None,
+    nearby_minimap_96: np.ndarray | bytes | bytearray | memoryview | None = None,
+    nearby_heading_deg: float | None = None,
+    minimap_rotate: bool = False,
+    map_calib: dict[str, Any] | None = None,
 ) -> tuple[tuple[float, float] | None, list[tuple[float, float]]]:
-    """Extract local player and teammate normalized [0, 1] positions from a registered M-map crop."""
+    """Extract local player and teammate [0, 1] coordinates via colorblind-proof atlas diff + disambiguation."""
     h, w = map_bgr.shape[:2]
     ax0, ay0, ax1, ay1 = viewport_norm
+    view_span_x = ax1 - ax0
+    view_span_y = ay1 - ay0
+    if view_span_x <= 0.05 or view_span_y <= 0.05:
+        return None, []
+
+    # 用参考底图对应视口做三维 BGR 色差 兼容原色全部三色队标及所有色盲模式
+    cx0 = int(round(np.clip(ax0, 0.0, 1.0) * 512.0))
+    cy0 = int(round(np.clip(ay0, 0.0, 1.0) * 512.0))
+    cx1 = max(cx0 + 4, int(round(np.clip(ax1, 0.0, 1.0) * 512.0)))
+    cy1 = max(cy0 + 4, int(round(np.clip(ay1, 0.0, 1.0) * 512.0)))
+    atlas_view = cv2.resize(pyr.bgr_512[cy0:cy1, cx0:cx1], (w, h), interpolation=cv2.INTER_LINEAR)
+    diff_bgr = np.linalg.norm(map_bgr.astype(np.float32) - atlas_view.astype(np.float32), axis=2)
+    delta_gray = (
+        cv2.cvtColor(map_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        - cv2.cvtColor(atlas_view, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    )
+
     hsv = cv2.cvtColor(map_bgr, cv2.COLOR_BGR2HSV)
     hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
-    # 筛选高饱和高亮紧凑箭头色块 分为本地玩家黄绿色与队友青蓝绿橙色两类
-    lime_mask = (hh >= 25) & (hh <= 54) & (ss >= 145) & (vv >= 150)
-    cyan_mask = (hh >= 78) & (hh <= 108) & (ss >= 145) & (vv >= 145)
+    # 高色差加高饱和高亮度筛选紧凑队标 排除深暗毒雾与红蓝大块图标
+    fg_mask = (diff_bgr >= 68.0) & (ss >= 120) & (vv >= 135)
+    # 屏蔽外边框四像素
+    fg_mask[:4, :] = False
+    fg_mask[-4:, :] = False
+    fg_mask[:, :4] = False
+    fg_mask[:, -4:] = False
+
     scale_area = (h * w) / (512.0 * 512.0)
-    min_area = max(8.0, 12.0 * scale_area)
+    min_area = max(8.0, 11.0 * scale_area)
     max_area = max(120.0, 260.0 * scale_area)
 
-    def extract_blobs(mask_bool: np.ndarray, kind: str) -> list[dict[str, Any]]:
-        u8 = mask_bool.astype(np.uint8) * 255
-        n_lbl, _, stats, cents = cv2.connectedComponentsWithStats(u8, connectivity=8)
-        out = []
-        for idx in range(1, n_lbl):
-            area = float(stats[idx, cv2.CC_STAT_AREA])
-            bw = float(stats[idx, cv2.CC_STAT_WIDTH])
-            bh = float(stats[idx, cv2.CC_STAT_HEIGHT])
-            if not (min_area <= area <= max_area):
-                continue
-            # 排除细长指引线或大块绿色下轮毒圈弧段 箭头包围盒接近紧凑三角形
-            aspect_r = max(bw, bh) / max(min(bw, bh), 1.0)
-            fill_r = area / max(bw * bh, 1.0)
-            if aspect_r > 2.8 or fill_r < 0.22 or max(bw, bh) > 36.0 * math.sqrt(scale_area):
-                continue
-            cx_px, cy_px = float(cents[idx, 0]), float(cents[idx, 1])
-            nx = ax0 + (cx_px / float(w)) * (ax1 - ax0)
-            ny = ay0 + (cy_px / float(h)) * (ay1 - ay0)
-            if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
-                continue
-            # 采样箭头内部最大亮度用于排序
-            x_b = int(stats[idx, cv2.CC_STAT_LEFT])
-            y_b = int(stats[idx, cv2.CC_STAT_TOP])
-            peak_v = float(vv[y_b : y_b + int(bh), x_b : x_b + int(bw)].max())
-            out.append({"xy": (nx, ny), "kind": kind, "area": area, "peak_v": peak_v})
-        return out
+    u8 = fg_mask.astype(np.uint8) * 255
+    n_lbl, _, stats, cents = cv2.connectedComponentsWithStats(u8, connectivity=8)
+    cands: list[dict[str, Any]] = []
+    for idx in range(1, n_lbl):
+        area = float(stats[idx, cv2.CC_STAT_AREA])
+        bw = float(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = float(stats[idx, cv2.CC_STAT_HEIGHT])
+        if not (min_area <= area <= max_area):
+            continue
+        aspect_r = max(bw, bh) / max(min(bw, bh), 1.0)
+        fill_r = area / max(bw * bh, 1.0)
+        if aspect_r > 2.8 or fill_r < 0.22 or max(bw, bh) > 36.0 * math.sqrt(scale_area):
+            continue
+        cx_px, cy_px = float(cents[idx, 0]), float(cents[idx, 1])
+        nx = ax0 + (cx_px / float(w)) * view_span_x
+        ny = ay0 + (cy_px / float(h)) * view_span_y
+        if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            continue
+        xb = int(stats[idx, cv2.CC_STAT_LEFT])
+        yb = int(stats[idx, cv2.CC_STAT_TOP])
+        sub_h = hh[yb : yb + int(bh), xb : xb + int(bw)]
+        sub_s = ss[yb : yb + int(bh), xb : xb + int(bw)]
+        sub_v = vv[yb : yb + int(bh), xb : xb + int(bw)]
+        sub_m = fg_mask[yb : yb + int(bh), xb : xb + int(bw)]
+        med_h = float(np.median(sub_h[sub_m])) if sub_m.any() else 0.0
+        peak_v = float(sub_v[sub_m].max()) if sub_m.any() else 0.0
+        med_s = float(np.median(sub_s[sub_m])) if sub_m.any() else 0.0
+        # 区分常见原色与色盲队标色相 排除深红毒区标志与紫红死亡箱干扰
+        is_squad_hue = (10.0 <= med_h <= 115.0) or (med_s >= 140.0 and peak_v >= 185.0)
+        if not is_squad_hue:
+            continue
+        cone_sc = _score_view_cone(delta_gray, cx_px, cy_px, heading_deg=nearby_heading_deg)
+        cands.append(
+            {
+                "xy": (nx, ny),
+                "px": (cx_px, cy_px),
+                "area": area,
+                "peak_v": peak_v,
+                "med_h": med_h,
+                "cone_sc": cone_sc,
+                "mm_ncc": 0.0,
+            }
+        )
 
-    cands = extract_blobs(lime_mask, "lime") + extract_blobs(cyan_mask, "cyan")
-    if not cands:
-        return None, []
+    # 优先使用紧邻局内 96x96 小地图做自中心交叉核验 小地图中心永远物理锁定玩家本人
+    player_xy: tuple[float, float] | None = None
+    if nearby_minimap_96 is not None:
+        mm, is_bgr = _decode_minimap_keep_mode(nearby_minimap_96)
+        if mm is not None and (not minimap_rotate or nearby_heading_deg is not None):
+            if minimap_rotate and nearby_heading_deg is not None:
+                mm = _derotate_any_96(mm, float(nearby_heading_deg))
+            entry = resolve_map_calib(map_calib)
+            tiers = list(entry.get("minimap_sz4k_tiers") or [664, 830])
+            late_tiers = list(entry.get("minimap_late_ring_sz4k_tiers") or [384, 512])
+            s2_cands = sorted({max(20, int(round(s / 16.0))) for s in (tiers[:2] + late_tiers[:1])})
+            # 先在 256 视口范围内直接搜索小地图精确中心 即使本人箭头被信标或队友遮挡也能命中
+            m96_nat = _build_terrain_mask(mm, mask_center_frac=0.14, border_frac=0.05, circular_outer=minimap_rotate)
+            best_vp = (0.0, 0.0, 0.0, 52)
+            vx0_2 = max(0, int(math.floor(ax0 * 256.0)) - 12)
+            vy0_2 = max(0, int(math.floor(ay0 * 256.0)) - 12)
+            vx1_2 = min(256, int(math.ceil(ax1 * 256.0)) + 12)
+            vy1_2 = min(256, int(math.ceil(ay1 * 256.0)) + 12)
+            for sz2 in s2_cands:
+                mm_r, mr = _resize_with_native_mask(mm, m96_nat, sz2, sz2)
+                ncc2 = _fast_cached_ncc_256(pyr, mm_r, mr, is_bgr=is_bgr, circular_outer=minimap_rotate)
+                if ncc2 is None:
+                    continue
+                # 仅在当前 M 图视口对应中心坐标范围内取峰值
+                half_s = (sz2 - 1) / 2.0
+                rx0 = max(0, int(round(vx0_2 - half_s)))
+                ry0 = max(0, int(round(vy0_2 - half_s)))
+                rx1 = min(ncc2.shape[1], int(round(vx1_2 - half_s)) + 1)
+                ry1 = min(ncc2.shape[0], int(round(vy1_2 - half_s)) + 1)
+                if rx1 <= rx0 or ry1 <= ry0:
+                    continue
+                sub = ncc2[ry0:ry1, rx0:rx1]
+                _, mv, _, ml = cv2.minMaxLoc(sub)
+                if float(mv) > best_vp[0]:
+                    lcx, lcy = _subpixel_peak(ncc2, rx0 + int(ml[0]), ry0 + int(ml[1]), sz2, sz2)
+                    best_vp = (float(mv), lcx * 2.0, lcy * 2.0, sz2 * 2)
+            if best_vp[0] >= 0.44:
+                ncc_r, rnx, rny, _ = _refine_minimap_1024(
+                    mm,
+                    is_bgr,
+                    pyr,
+                    best_vp[1],
+                    best_vp[2],
+                    best_vp[3],
+                    pad_1k=26,
+                    sweep_scale=False,
+                    circular_outer=minimap_rotate,
+                )
+                if ncc_r >= 0.45:
+                    player_xy = (rnx, rny)
 
-    # 优先选靠近先验坐标的箭头 无先验时优先选最紧凑明亮的黄绿色箭头作为本人
-    if prior_xy is not None:
-        cands.sort(key=lambda c: math.hypot(c["xy"][0] - prior_xy[0], c["xy"][1] - prior_xy[1]))
-        player_xy = cands[0]["xy"]
-    else:
-        lime_c = [c for c in cands if c["kind"] == "lime"]
-        if lime_c:
-            lime_c.sort(key=lambda c: (-c["peak_v"], -c["area"]))
-            player_xy = lime_c[0]["xy"]
-        else:
-            cands.sort(key=lambda c: (-c["peak_v"], -c["area"]))
+    if player_xy is None and cands:
+        if prior_xy is not None:
+            cands.sort(key=lambda c: math.hypot(c["xy"][0] - prior_xy[0], c["xy"][1] - prior_xy[1]))
             player_xy = cands[0]["xy"]
+        else:
+            # 无先验也无邻近小地图时 综合玩家专属白色视锥得分与亮度紧凑度选出本人
+            cands.sort(key=lambda c: (c["cone_sc"] >= 3.5, round(c["cone_sc"], 1), c["peak_v"], c["area"]), reverse=True)
+            player_xy = cands[0]["xy"]
+
+    if player_xy is None:
+        return None, []
 
     teammates: list[tuple[float, float]] = []
     for c in cands:
-        if c["xy"] == player_xy:
-            continue
-        if math.hypot(c["xy"][0] - player_xy[0], c["xy"][1] - player_xy[1]) < 0.002:
+        if math.hypot(c["xy"][0] - player_xy[0], c["xy"][1] - player_xy[1]) < 0.004:
             continue
         teammates.append(c["xy"])
         if len(teammates) >= 2:
@@ -508,7 +799,7 @@ def _extract_fullmap_safe_zone(
     viewport_norm: tuple[float, float, float, float],
     pyr: MapAtlasPyramid,
 ) -> dict[str, float] | None:
-    """Detect the safe-zone circle on an M-map viewport using reference-atlas subtraction + RANSAC."""
+    """Detect the safe-zone circle on an M-map viewport using vectorized atlas-subtracted RANSAC."""
     h, w = map_bgr.shape[:2]
     ax0, ay0, ax1, ay1 = viewport_norm
     view_span_x = ax1 - ax0
@@ -516,7 +807,6 @@ def _extract_fullmap_safe_zone(
     if view_span_x <= 0.05 or view_span_y <= 0.05:
         return None
 
-    # 统一在 256 尺度上与纯净参考底图做差分 彻底消除地形与建筑边缘干扰 只留安全区亮盘边界
     work_sz = 256
     sc_w = work_sz / float(max(h, w))
     ww = max(64, int(round(w * sc_w)))
@@ -525,14 +815,12 @@ def _extract_fullmap_safe_zone(
     wgray = cv2.cvtColor(wbgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     whsv = cv2.cvtColor(wbgr, cv2.COLOR_BGR2HSV)
 
-    # 从 512 灰度底图精确裁出对应视口并对齐尺寸
     cx0 = int(round(np.clip(ax0, 0.0, 1.0) * 512.0))
     cy0 = int(round(np.clip(ay0, 0.0, 1.0) * 512.0))
     cx1 = max(cx0 + 4, int(round(np.clip(ax1, 0.0, 1.0) * 512.0)))
     cy1 = max(cy0 + 4, int(round(np.clip(ay1, 0.0, 1.0) * 512.0)))
     atlas_crop = cv2.resize(pyr.gray_512[cy0:cy1, cx0:cx1], (ww, wh), interpolation=cv2.INTER_AREA)
 
-    # 差分图上屏蔽高亮十字准星线与高饱和图标
     delta = wgray - atlas_crop
     white_line = ((wgray >= 155) & (whsv[:, :, 1] <= 42)).astype(np.uint8)
     valid_px = np.ones((wh, ww), dtype=np.uint8)
@@ -540,23 +828,29 @@ def _extract_fullmap_safe_zone(
         valid_px[max(0, ry - 3) : min(wh, ry + 4), :] = 0
     for cx in np.where(white_line.mean(axis=0) > 0.35)[0]:
         valid_px[:, max(0, cx - 3) : min(ww, cx + 4)] = 0
-    # 用中值平滑压制细小图标文字 保留大尺度安全区亮暗阶跃边缘
-    delta_clean = delta.copy()
+
     delta_med = cv2.medianBlur(np.clip(delta + 128.0, 0, 255).astype(np.uint8), 7).astype(np.float32) - 128.0
     delta_smooth = cv2.GaussianBlur(delta_med, (5, 5), 1.2)
 
     gx = cv2.Sobel(delta_smooth, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(delta_smooth, cv2.CV_32F, 0, 1, ksize=3)
     gmag = np.hypot(gx, gy)
-    # 屏蔽地图边缘与低梯度平坦区 提取安全区阶跃边缘候选点
     gmag[:6, :] = 0
     gmag[-6:, :] = 0
     gmag[:, :6] = 0
     gmag[:, -6:] = 0
     gmag[valid_px == 0] = 0
 
-    thr = max(14.0, float(np.percentile(gmag[gmag > 0], 88)) if int((gmag > 0).sum()) > 100 else 18.0)
-    edge_mask = (gmag >= thr).astype(np.uint8)
+    # 同时保留低饱和明亮白圈细脊像素 兼顾等待期内外无亮暗阶跃的新白圈
+    white_ridge = ((delta >= 26.0) & (wgray >= 145.0) & (whsv[:, :, 1] <= 55) & (valid_px > 0)).astype(np.uint8)
+    white_ridge[:6, :] = 0
+    white_ridge[-6:, :] = 0
+    white_ridge[:, :6] = 0
+    white_ridge[:, -6:] = 0
+
+    pos_g = gmag[gmag > 0]
+    thr = max(14.0, float(np.percentile(pos_g, 88)) if pos_g.size > 100 else 18.0)
+    edge_mask = ((gmag >= thr) | (white_ridge > 0)).astype(np.uint8)
     ys, xs = np.nonzero(edge_mask)
     if len(xs) < 40:
         return None
@@ -571,78 +865,95 @@ def _extract_fullmap_safe_zone(
     if r_min_px >= r_max_px:
         return None
 
+    # 向量化批量生成 1400 组三点外接圆候选 避免 Python 内循环开销
     rng = np.random.default_rng(2026)
     n_pts = len(pts)
+    n_trials = 1400
+    tri = rng.integers(0, n_pts, size=(n_trials, 3))
+    p1 = pts[tri[:, 0]]
+    p2 = pts[tri[:, 1]]
+    p3 = pts[tri[:, 2]]
+    d12 = np.hypot(p2[:, 0] - p1[:, 0], p2[:, 1] - p1[:, 1])
+    d23 = np.hypot(p3[:, 0] - p2[:, 0], p3[:, 1] - p2[:, 1])
+    denom = 2.0 * (p1[:, 0] * (p2[:, 1] - p3[:, 1]) + p2[:, 0] * (p3[:, 1] - p1[:, 1]) + p3[:, 0] * (p1[:, 1] - p2[:, 1]))
+    ok_tri = (d12 >= r_min_px * 0.40) & (d23 >= r_min_px * 0.40) & (np.abs(denom) >= 1e-3)
+    if not np.any(ok_tri):
+        return None
+
+    p1, p2, p3, denom = p1[ok_tri], p2[ok_tri], p3[ok_tri], denom[ok_tri]
+    n1 = p1[:, 0] ** 2 + p1[:, 1] ** 2
+    n2 = p2[:, 0] ** 2 + p2[:, 1] ** 2
+    n3 = p3[:, 0] ** 2 + p3[:, 1] ** 2
+    ux = (n1 * (p2[:, 1] - p3[:, 1]) + n2 * (p3[:, 1] - p1[:, 1]) + n3 * (p1[:, 1] - p2[:, 1])) / denom
+    uy = (n1 * (p3[:, 0] - p2[:, 0]) + n2 * (p1[:, 0] - p3[:, 0]) + n3 * (p2[:, 0] - p1[:, 0])) / denom
+    rad = np.hypot(p1[:, 0] - ux, p1[:, 1] - uy)
+    ok_c = (
+        (rad >= r_min_px)
+        & (rad <= r_max_px)
+        & (ux >= -ww * 0.45)
+        & (ux <= ww * 1.45)
+        & (uy >= -wh * 0.45)
+        & (uy <= wh * 1.45)
+    )
+    if not np.any(ok_c):
+        return None
+
+    ux, uy, rad = ux[ok_c], uy[ok_c], rad[ok_c]
+    edge_lut = cv2.dilate(edge_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+    ridge_lut = cv2.dilate(white_ridge, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+
+    angles_sample = np.linspace(0.0, 2.0 * math.pi, 144, endpoint=False)
+    cos_a = np.cos(angles_sample)[None, :]
+    sin_a = np.sin(angles_sample)[None, :]
+    sx = np.rint(ux[:, None] + rad[:, None] * cos_a).astype(np.int32)
+    sy = np.rint(uy[:, None] + rad[:, None] * sin_a).astype(np.int32)
+    inb = (sx >= 6) & (sx < ww - 6) & (sy >= 6) & (sy < wh - 6)
+    vis_n = inb.sum(axis=1)
+    sx_c = np.clip(sx, 0, ww - 1)
+    sy_c = np.clip(sy, 0, wh - 1)
+    hits = (edge_lut[sy_c, sx_c] & inb).sum(axis=1)
+    cov = hits / np.maximum(vis_n, 1).astype(np.float64)
+    cand_ids = np.where((vis_n >= 32) & (cov >= 0.42))[0]
+    if cand_ids.size == 0:
+        return None
+
     best_score = 0.0
     best_circle: tuple[float, float, float] | None = None
-
-    edge_lut = cv2.dilate(edge_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
-    angles_sample = np.linspace(0.0, 2.0 * math.pi, 160, endpoint=False)
-    cos_a = np.cos(angles_sample)
-    sin_a = np.sin(angles_sample)
-
-    for _ in range(1200):
-        i, j, k = rng.choice(n_pts, 3, replace=False)
-        x1, y1 = pts[i]
-        x2, y2 = pts[j]
-        x3, y3 = pts[k]
-        if math.hypot(x2 - x1, y2 - y1) < r_min_px * 0.40 or math.hypot(x3 - x2, y3 - y2) < r_min_px * 0.40:
-            continue
-        d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-        if abs(d) < 1e-3:
-            continue
-        ux = (
-            (x1 * x1 + y1 * y1) * (y2 - y3)
-            + (x2 * x2 + y2 * y2) * (y3 - y1)
-            + (x3 * x3 + y3 * y3) * (y1 - y2)
-        ) / d
-        uy = (
-            (x1 * x1 + y1 * y1) * (x3 - x2)
-            + (x2 * x2 + y2 * y2) * (x1 - x3)
-            + (x3 * x3 + y3 * y3) * (x2 - x1)
-        ) / d
-        rad = math.hypot(x1 - ux, y1 - uy)
-        if not (r_min_px <= rad <= r_max_px):
-            continue
-        if not (-ww * 0.45 <= ux <= ww * 1.45 and -wh * 0.45 <= uy <= wh * 1.45):
-            continue
-
-        sx = np.rint(ux + rad * cos_a).astype(np.int32)
-        sy = np.rint(uy + rad * sin_a).astype(np.int32)
-        inb = (sx >= 6) & (sx < ww - 6) & (sy >= 6) & (sy < wh - 6)
-        vis_n = int(inb.sum())
-        if vis_n < 36:
-            continue
-        hits = int(edge_lut[sy[inb], sx[inb]].sum())
-        cov = hits / float(vis_n)
-        if cov < 0.42:
-            continue
-        # 校验差分图上圆周内外亮度阶跃 安全区内部应显著亮于外部
-        in_x = np.clip(np.rint(ux + max(rad - 7.0, 2.0) * cos_a[inb]).astype(np.int32), 0, ww - 1)
-        in_y = np.clip(np.rint(uy + max(rad - 7.0, 2.0) * sin_a[inb]).astype(np.int32), 0, wh - 1)
-        out_x = np.clip(np.rint(ux + (rad + 7.0) * cos_a[inb]).astype(np.int32), 0, ww - 1)
-        out_y = np.clip(np.rint(uy + (rad + 7.0) * sin_a[inb]).astype(np.int32), 0, wh - 1)
+    cos_1d = cos_a[0]
+    sin_1d = sin_a[0]
+    for ci in cand_ids:
+        u_x, u_y, r_v = float(ux[ci]), float(uy[ci]), float(rad[ci])
+        ib = inb[ci]
+        v_n = int(vis_n[ci])
+        c_v = float(cov[ci])
+        in_x = np.clip(np.rint(u_x + max(r_v - 7.0, 2.0) * cos_1d[ib]).astype(np.int32), 0, ww - 1)
+        in_y = np.clip(np.rint(u_y + max(r_v - 7.0, 2.0) * sin_1d[ib]).astype(np.int32), 0, wh - 1)
+        out_x = np.clip(np.rint(u_x + (r_v + 7.0) * cos_1d[ib]).astype(np.int32), 0, ww - 1)
+        out_y = np.clip(np.rint(u_y + (r_v + 7.0) * sin_1d[ib]).astype(np.int32), 0, wh - 1)
         step_io = float(np.median(delta_smooth[in_y, in_x] - delta_smooth[out_y, out_x]))
-        if step_io < 10.0:
+
+        # 支持两类真实安全区特征 亮暗阶跃边界或高覆盖低饱和纯白细圈
+        ridge_cov = float(ridge_lut[sy_c[ci, ib], sx_c[ci, ib]].mean())
+        rad_gx = gx[sy_c[ci, ib], sx_c[ci, ib]]
+        rad_gy = gy[sy_c[ci, ib], sx_c[ci, ib]]
+        radial_ok = float(np.mean(-(rad_gx * cos_1d[ib] + rad_gy * sin_1d[ib]) > 6.0))
+
+        is_disk = step_io >= 10.0 and radial_ok >= 0.42
+        is_white_ring = ridge_cov >= 0.56 and step_io >= -3.0
+        if not (is_disk or is_white_ring):
             continue
-        # 校验梯度方向指向圆心 确认是内亮外暗的圆盘边界
-        rad_gx = gx[sy[inb], sx[inb]]
-        rad_gy = gy[sy[inb], sx[inb]]
-        radial_dot = -(rad_gx * cos_a[inb] + rad_gy * sin_a[inb])
-        if float(np.mean(radial_dot > 6.0)) < 0.42:
-            continue
-        score = cov * (vis_n ** 0.55) * min(step_io, 45.0)
+        strength = min(max(step_io, 14.0 if is_white_ring else 0.0), 45.0)
+        score = c_v * (v_n ** 0.55) * strength * (1.15 if is_white_ring and is_disk else 1.0)
         if score > best_score:
             best_score = score
-            best_circle = (ux, uy, rad)
+            best_circle = (u_x, u_y, r_v)
 
     if best_circle is None:
         return None
 
-    # 用内点最小二乘精化圆心与半径
-    ux, uy, rad = best_circle
-    dists = np.hypot(pts[:, 0] - ux, pts[:, 1] - uy)
-    inl = np.abs(dists - rad) <= 3.0
+    u_x, u_y, r_v = best_circle
+    dists = np.hypot(pts[:, 0] - u_x, pts[:, 1] - u_y)
+    inl = np.abs(dists - r_v) <= 3.0
     if int(inl.sum()) >= 20:
         ip = pts[inl]
         A = np.column_stack([2.0 * ip[:, 0], 2.0 * ip[:, 1], np.ones(len(ip))])
@@ -651,12 +962,12 @@ def _extract_fullmap_safe_zone(
         rx = float(sol[0])
         ry = float(sol[1])
         rr = float(math.sqrt(max(sol[2] + rx * rx + ry * ry, 1.0)))
-        if r_min_px <= rr <= r_max_px and math.hypot(rx - ux, ry - uy) <= 8.0:
-            ux, uy, rad = rx, ry, rr
+        if r_min_px <= rr <= r_max_px and math.hypot(rx - u_x, ry - u_y) <= 8.0:
+            u_x, u_y, r_v = rx, ry, rr
 
-    cx_n = ax0 + (ux / float(ww)) * view_span_x
-    cy_n = ay0 + (uy / float(wh)) * view_span_y
-    r_n = (rad / float(ww)) * view_span_x
+    cx_n = ax0 + (u_x / float(ww)) * view_span_x
+    cy_n = ay0 + (u_y / float(wh)) * view_span_y
+    r_n = (r_v / float(ww)) * view_span_x
     if not (0.0 <= cx_n <= 1.0 and 0.0 <= cy_n <= 1.0 and 0.032 <= r_n <= 0.40):
         return None
     return {"cx": round(cx_n, 4), "cy": round(cy_n, 4), "r": round(r_n, 4)}
@@ -670,6 +981,9 @@ def extract_fullmap_anchor(
     map_calib: dict[str, Any] | None = None,
     *,
     prior_xy: tuple[float, float] | None = None,
+    nearby_minimap_96: np.ndarray | bytes | bytearray | memoryview | None = None,
+    nearby_heading_deg: float | None = None,
+    minimap_rotate: bool = False,
     min_reg_ncc: float = 0.42,
 ) -> FullMapAnchor | None:
     """Register a 512x512 M-map snapshot onto the reference atlas and extract anchors."""
@@ -682,19 +996,18 @@ def extract_fullmap_anchor(
         return None
 
     pyr = MapAtlasPyramid.from_image(map_atlas_bgr)
-
-    # 第一步在 256 缩略底图上极速粗搜视口缩放比例 覆盖未缩放全图到 4 倍滚轮放大
-    best_c = (0.0, 0, 0.0, 0.0)
     aspect_hw = mh / float(mw)
-    widths_256 = list(range(64, 257, 12))
-    if 256 not in widths_256:
-        widths_256.append(256)
-    for w2 in widths_256:
+    # 先在原始分辨率构建干净地形掩码 再随图降采样 杜绝白圈与十字准星混叠进缩略图
+    native_m_mask = _build_terrain_mask(map_sq, mask_center_frac=0.0, border_frac=0.03)
+
+    # 第一步未缩放 1 倍快路 超过九成玩家按 M 未滚轮放大 仅需不到 1 毫秒跳过全尺度扫图
+    best_c = (0.0, 0, 0.0, 0.0)
+    fast_unzoom = False
+    for w2 in (256, 248):
         h2 = int(round(w2 * aspect_hw))
         if h2 < 32 or h2 > 256 or w2 > 256:
             continue
-        r_sq = cv2.resize(map_sq, (w2, h2), interpolation=cv2.INTER_AREA)
-        m_sq = _build_terrain_mask(r_sq, mask_center_frac=0.0, border_frac=0.03)
+        r_sq, m_sq = _resize_with_native_mask(map_sq, native_m_mask, w2, h2)
         ncc_map = _masked_ncc_map(pyr.bgr_256, r_sq, m_sq)
         if ncc_map is None:
             continue
@@ -702,19 +1015,40 @@ def extract_fullmap_anchor(
         if float(mv) > best_c[0]:
             cx, cy = _subpixel_peak(ncc_map, int(ml[0]), int(ml[1]), w2, h2)
             best_c = (float(mv), w2, cx, cy)
+    if best_c[0] >= 0.62:
+        fast_unzoom = True
+    else:
+        # 玩家滚轮放大时 在 256 灰度底图极速扫全尺度 仅保留最优缩放档进入 512 彩色精化
+        map_gray = cv2.cvtColor(map_sq, cv2.COLOR_BGR2GRAY)
+        for w2 in range(64, 245, 12):
+            h2 = int(round(w2 * aspect_hw))
+            if h2 < 32 or h2 > 256:
+                continue
+            r_g, m_g = _resize_with_native_mask(map_gray, native_m_mask, w2, h2)
+            ncc_map = _masked_ncc_map(pyr.gray_256, r_g, m_g)
+            if ncc_map is None:
+                continue
+            _, mv, _, ml = cv2.minMaxLoc(ncc_map)
+            if float(mv) > best_c[0]:
+                cx, cy = _subpixel_peak(ncc_map, int(ml[0]), int(ml[1]), w2, h2)
+                best_c = (float(mv), w2, cx, cy)
 
-    if best_c[0] < min_reg_ncc * 0.80 or best_c[1] <= 0:
+    if best_c[0] < min_reg_ncc * 0.78 or best_c[1] <= 0:
         return None
 
-    # 第二步在 512 底图局部窗口精化视口尺寸与中心位置
+    # 第二步在 512 彩色底图局部窗口精化视口尺寸与中心位置
     w5_c = best_c[1] * 2
     cx5_est = best_c[2] * 2.0
     cy5_est = best_c[3] * 2.0
     best_5 = (0.0, w5_c, int(round(w5_c * aspect_hw)), cx5_est, cy5_est)
-    pad_5 = 24
-    for w5 in range(max(112, w5_c - 24), min(512, w5_c + 25), 6):
+    pad_5 = 16 if fast_unzoom else 26
+    w5_sweep = [min(512, w5_c - 8), min(512, w5_c)] if fast_unzoom else list(range(max(112, w5_c - 24), min(512, w5_c + 25), 8))
+    if fast_unzoom and 512 not in w5_sweep:
+        w5_sweep.append(512)
+
+    for w5 in sorted(set(w5_sweep)):
         h5 = int(round(w5 * aspect_hw))
-        if h5 < 60 or h5 > 512:
+        if h5 < 60 or h5 > 512 or w5 < 60:
             continue
         x0 = max(0, int(round(cx5_est - w5 / 2.0 - pad_5)))
         y0 = max(0, int(round(cy5_est - h5 / 2.0 - pad_5)))
@@ -723,8 +1057,7 @@ def extract_fullmap_anchor(
         roi = pyr.bgr_512[y0:y1, x0:x1]
         if roi.shape[0] < h5 or roi.shape[1] < w5:
             continue
-        r_sq = cv2.resize(map_sq, (w5, h5), interpolation=cv2.INTER_AREA)
-        m_sq = _build_terrain_mask(r_sq, mask_center_frac=0.0, border_frac=0.03)
+        r_sq, m_sq = _resize_with_native_mask(map_sq, native_m_mask, w5, h5)
         ncc_map = _masked_ncc_map(roi, r_sq, m_sq)
         if ncc_map is None:
             continue
@@ -744,7 +1077,16 @@ def extract_fullmap_anchor(
     viewport = (ax0, ay0, ax1, ay1)
     zoomed = bool((ax1 - ax0) < 0.82)
 
-    player_xy, teammates_xy = _detect_fullmap_arrows(map_sq, viewport, prior_xy=prior_xy)
+    player_xy, teammates_xy = _detect_fullmap_arrows(
+        map_sq,
+        viewport,
+        pyr,
+        prior_xy=prior_xy,
+        nearby_minimap_96=nearby_minimap_96,
+        nearby_heading_deg=nearby_heading_deg,
+        minimap_rotate=minimap_rotate,
+        map_calib=map_calib,
+    )
     safe_zone = _extract_fullmap_safe_zone(map_sq, viewport, pyr)
 
     return FullMapAnchor(
@@ -801,37 +1143,85 @@ def _derotate_any_96(img_96: np.ndarray, heading_deg: float) -> np.ndarray:
     )
 
 
-def _match_minimap_global_512(
+def _match_minimap_global_256(
     mm_96: np.ndarray,
     is_bgr: bool,
     pyr: MapAtlasPyramid,
-    sz512_cands: Sequence[int],
+    sz256_cands: Sequence[int],
     *,
+    circular_outer: bool = False,
     top_k: int = 3,
-) -> list[tuple[float, float, float, int]]:
-    """Return top-k (ncc, cx512, cy512, sz512) global peaks across scale tiers."""
-    all_cands: list[tuple[float, float, float, int]] = []
-    atlas_ref = pyr.bgr_512 if is_bgr else pyr.gray_512
-    for sz in sz512_cands:
-        if sz < 32 or sz > 200:
-            continue
-        interp = cv2.INTER_AREA if sz <= 96 else cv2.INTER_LINEAR
-        mm_r = cv2.resize(mm_96, (sz, sz), interpolation=interp)
-        mask = _build_terrain_mask(mm_r, mask_center_frac=0.14, border_frac=0.05, circular_outer=True)
-        ncc_map = _masked_ncc_map(atlas_ref, mm_r, mask)
-        if ncc_map is None:
-            continue
-        for val, cx, cy in _top_k_peaks(ncc_map, sz, sz, k=top_k, min_sep=22):
-            all_cands.append((val, cx, cy, int(sz)))
+    heading_deg: float | None = None,
+    angle_offsets: Sequence[float] = (0.0,),
+) -> list[tuple[float, float, float, int, float]]:
+    """Fast 256x256 cached-energy global search returning top-k (ncc, cx512, cy512, sz512, best_hdg)."""
+    all_cands: list[tuple[float, float, float, int, float]] = []
+    for d_ang in angle_offsets:
+        if heading_deg is not None:
+            hdg_use = float((float(heading_deg) + float(d_ang)) % 360.0)
+            work_mm = _derotate_any_96(mm_96, hdg_use)
+        else:
+            hdg_use = 0.0
+            work_mm = mm_96
+
+        # 在原生 96x96 先建清晰界面遮挡掩码 再同步降采样到 256 杜绝图标与水印混叠污染
+        m_nat = _build_terrain_mask(work_mm, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
+        for sz2 in sz256_cands:
+            if sz2 < 20 or sz2 > 110:
+                continue
+            mm_r, mask = _resize_with_native_mask(work_mm, m_nat, sz2, sz2)
+            ncc_map = _fast_cached_ncc_256(pyr, mm_r, mask, is_bgr=is_bgr, circular_outer=circular_outer)
+            if ncc_map is None:
+                continue
+            for val, cx2, cy2 in _top_k_peaks(ncc_map, sz2, sz2, k=top_k, min_sep=11):
+                all_cands.append((val, cx2 * 2.0, cy2 * 2.0, int(sz2 * 2), hdg_use))
+
     all_cands.sort(key=lambda r: -r[0])
-    # 按空间距离去重 保留不重叠的前 k 个候选位置
-    kept: list[tuple[float, float, float, int]] = []
+    kept: list[tuple[float, float, float, int, float]] = []
     for cand in all_cands:
         if all(math.hypot(cand[1] - p[1], cand[2] - p[2]) >= 18.0 for p in kept):
             kept.append(cand)
             if len(kept) >= top_k:
                 break
     return kept
+
+
+def _refine_minimap_512(
+    mm_96: np.ndarray,
+    is_bgr: bool,
+    pyr: MapAtlasPyramid,
+    cx512: float,
+    cy512: float,
+    sz512_est: int,
+    *,
+    pad_512: int = 18,
+    sweep_scale: bool = False,
+    circular_outer: bool = False,
+) -> tuple[float, float, float, float]:
+    """Fast sub-pixel minimap refinement on 512x512 atlas (~0.52 ms gray / 1.57 ms BGR)."""
+    atlas_ref = pyr.bgr_512 if is_bgr else pyr.gray_512
+    sz5_c = int(round(sz512_est))
+    sz_list = [max(32, sz5_c - 4), sz5_c, min(160, sz5_c + 4)] if sweep_scale else [sz5_c]
+    best = (0.0, cx512 / 512.0, cy512 / 512.0, float(sz5_c * 8))
+
+    m_nat = _build_terrain_mask(mm_96, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
+    for sz5 in sz_list:
+        x0 = max(0, int(round(cx512 - sz5 / 2.0 - pad_512)))
+        y0 = max(0, int(round(cy512 - sz5 / 2.0 - pad_512)))
+        x1 = min(512, int(round(cx512 + sz5 / 2.0 + pad_512)))
+        y1 = min(512, int(round(cy512 + sz5 / 2.0 + pad_512)))
+        roi = atlas_ref[y0:y1, x0:x1]
+        if roi.shape[0] <= sz5 + 2 or roi.shape[1] <= sz5 + 2:
+            continue
+        mm_r, mask = _resize_with_native_mask(mm_96, m_nat, sz5, sz5)
+        ncc_map = _masked_ncc_map(roi, mm_r, mask)
+        if ncc_map is None:
+            continue
+        _, mv, _, ml = cv2.minMaxLoc(ncc_map)
+        if float(mv) > best[0]:
+            lcx, lcy = _subpixel_peak(ncc_map, int(ml[0]), int(ml[1]), sz5, sz5)
+            best = (float(mv), (x0 + lcx) / 512.0, (y0 + lcy) / 512.0, float(sz5 * 8))
+    return best
 
 
 def _refine_minimap_1024(
@@ -844,6 +1234,7 @@ def _refine_minimap_1024(
     *,
     pad_1k: int = 28,
     sweep_scale: bool = False,
+    circular_outer: bool = False,
 ) -> tuple[float, float, float, float]:
     """Refine minimap match on 1024x1024 atlas returning (ncc, nx, ny, sz4k)."""
     atlas_ref = pyr.bgr_1024 if is_bgr else pyr.gray_1024
@@ -853,6 +1244,7 @@ def _refine_minimap_1024(
     sz_list = [max(56, sz1k_c - 6), sz1k_c, min(320, sz1k_c + 6)] if sweep_scale else [sz1k_c]
     best = (0.0, cx1k_est / 1024.0, cy1k_est / 1024.0, float(sz1k_c * 4))
 
+    m_nat = _build_terrain_mask(mm_96, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
     for sz1k in sz_list:
         x0 = max(0, int(round(cx1k_est - sz1k / 2.0 - pad_1k)))
         y0 = max(0, int(round(cy1k_est - sz1k / 2.0 - pad_1k)))
@@ -861,9 +1253,7 @@ def _refine_minimap_1024(
         roi = atlas_ref[y0:y1, x0:x1]
         if roi.shape[0] <= sz1k + 2 or roi.shape[1] <= sz1k + 2:
             continue
-        interp = cv2.INTER_AREA if sz1k <= 96 else cv2.INTER_LINEAR
-        mm_r = cv2.resize(mm_96, (sz1k, sz1k), interpolation=interp)
-        mask = _build_terrain_mask(mm_r, mask_center_frac=0.14, border_frac=0.05, circular_outer=True)
+        mm_r, mask = _resize_with_native_mask(mm_96, m_nat, sz1k, sz1k)
         ncc_map = _masked_ncc_map(roi, mm_r, mask)
         if ncc_map is None:
             continue
@@ -874,22 +1264,41 @@ def _refine_minimap_1024(
     return best
 
 
+def _build_lost_time_prefix(vo_steps: Sequence[VoStep]) -> np.ndarray:
+    """Compute prefix sum of non-locked VO time so anchor chaining tolerates lost-VO gaps accurately."""
+    n = len(vo_steps)
+    pref = np.zeros(n, dtype=np.float64)
+    for i in range(1, n):
+        st = vo_steps[i]
+        dt = max(0.0, float(st.dt)) if st.segment_id == vo_steps[i - 1].segment_id else 0.0
+        if st.state == "lost":
+            pref[i] = pref[i - 1] + dt
+        elif st.state == "estimated":
+            pref[i] = pref[i - 1] + 0.45 * dt
+        else:
+            pref[i] = pref[i - 1]
+    return pref
+
+
 def _prune_outlier_anchors(
     anchors: Sequence[MapAnchor],
     vo_steps: Sequence[VoStep],
-    norm_per_px96: float,
+    fallback_norm_per_px96: float,
+    lost_time_pref: np.ndarray | None = None,
 ) -> list[MapAnchor]:
-    """Keep the highest-weight temporally consistent anchor chain via VO displacement + speed DAG."""
+    """Keep the highest-weight temporally consistent anchor chain supporting late-ring scale and lost-VO gaps."""
     if len(anchors) <= 2:
         return list(anchors)
     ordered = sorted(anchors, key=lambda a: a.t)
     m = len(ordered)
-    # 用最长加权有向无环链找出严格符合物理速度与 VO 位移一致性的锚点序列
-    dp = [a.conf for a in ordered]
+    pref = lost_time_pref if lost_time_pref is not None else _build_lost_time_prefix(vo_steps)
+    dp = [a.conf + (0.45 if a.source == "fullmap_m" else 0.0) for a in ordered]
     parent = [-1] * m
 
     for j in range(m):
         aj = ordered[j]
+        sj = (aj.sz4k / 96.0 / 4096.0) if (aj.sz4k is not None and aj.sz4k > 200.0) else fallback_norm_per_px96
+        w_j = aj.conf + (0.45 if aj.source == "fullmap_m" else 0.0)
         for i in range(j):
             ai = ordered[i]
             dt = max(aj.t - ai.t, 0.5)
@@ -898,16 +1307,26 @@ def _prune_outlier_anchors(
             if d_map > 0.018 * dt + 0.018:
                 continue
             if ai.frame_idx is not None and aj.frame_idx is not None:
+                si = (ai.sz4k / 96.0 / 4096.0) if (ai.sz4k is not None and ai.sz4k > 200.0) else fallback_norm_per_px96
                 va = vo_steps[ai.frame_idx]
                 vb = vo_steps[aj.frame_idx]
-                dvo_x = (vb.cum_x_px - va.cum_x_px) * norm_per_px96
-                dvo_y = (vb.cum_y_px - va.cum_y_px) * norm_per_px96
-                dvo_mag = math.hypot(dvo_x, dvo_y)
+                dvx = vb.cum_x_px - va.cum_x_px
+                dvy = vb.cum_y_px - va.cum_y_px
+                s_mid = 0.5 * (si + sj)
+                s_half_span = 0.5 * abs(si - sj)
+                dvo_x = dvx * s_mid
+                dvo_y = dvy * s_mid
+                dvo_mag = math.hypot(dvx, dvy) * s_mid
+                scale_unc = math.hypot(dvx, dvy) * s_half_span
+                dt_lost = max(0.0, float(pref[aj.frame_idx] - pref[ai.frame_idx]))
                 err = math.hypot((aj.xy[0] - ai.xy[0]) - dvo_x, (aj.xy[1] - ai.xy[1]) - dvo_y)
-                tol = max(0.028, 0.42 * dvo_mag + 0.00014 * dt)
+                # 失锁时间放宽不确定度并封顶防止跨区弱峰混入 长失锁桥接要求更高置信度
+                tol = min(0.14, max(0.028, 0.36 * dvo_mag + scale_unc + 0.0038 * dt_lost + 0.00014 * dt))
                 if err > tol:
                     continue
-            cand = dp[i] + aj.conf
+                if err > 0.055 and min(ai.conf, aj.conf) < 0.50:
+                    continue
+            cand = dp[i] + w_j
             if cand > dp[j]:
                 dp[j] = cand
                 parent[j] = i
@@ -922,6 +1341,42 @@ def _prune_outlier_anchors(
     return chain
 
 
+def _smooth_anchor_scales(anchors: Sequence[MapAnchor]) -> list[MapAnchor]:
+    """Apply 3-point median and monotonic non-increasing clamp to per-segment sz4k estimates."""
+    if len(anchors) < 3:
+        return list(anchors)
+    ordered = sorted(anchors, key=lambda a: a.t)
+    sz_raw = [a.sz4k for a in ordered]
+    valid_vals = [float(s) for s in sz_raw if s is not None and s > 200.0]
+    if len(valid_vals) < 3:
+        return ordered
+    filled = [float(s) if (s is not None and s > 200.0) else float(np.median(valid_vals)) for s in sz_raw]
+    # 三点中值滤波加单调非增约束 贴合游戏前期固定视野后期缩圈放大的真实规律
+    med = [
+        float(np.median(filled[max(0, k - 1) : min(len(filled), k + 2)]))
+        for k in range(len(filled))
+    ]
+    mono = list(med)
+    for k in range(1, len(mono)):
+        if mono[k] > mono[k - 1] + 24.0:
+            mono[k] = mono[k - 1]
+    out: list[MapAnchor] = []
+    for a, sv in zip(ordered, mono):
+        out.append(
+            MapAnchor(
+                t=a.t,
+                segment_id=a.segment_id,
+                xy=a.xy,
+                conf=a.conf,
+                source=a.source,
+                frame_idx=a.frame_idx,
+                sz4k=round(sv, 1) if a.sz4k is not None else round(sv, 1),
+                safe_zone=a.safe_zone,
+            )
+        )
+    return out
+
+
 def register_vo_mosaic_to_map(
     frames_96: Sequence[np.ndarray | bytes | bytearray | memoryview | None],
     vo_steps: Sequence[VoStep],
@@ -929,14 +1384,16 @@ def register_vo_mosaic_to_map(
     map_calib: dict[str, Any] | None = None,
     *,
     headings_deg: Sequence[float | None] | None = None,
-    minimap_rotate: bool = False,
+    minimap_rotate: bool | None = None,
+    seed_anchors: Sequence[MapAnchor | FullMapAnchor] | None = None,
     max_anchors: int = 16,
     local_refine_interval_sec: float = 35.0,
 ) -> list[MapAnchor]:
     """Cold-start global map localization from 96x96 minimap keyframes + VO displacement consensus.
 
-    Works with zero M-map presses on both 96x96 grayscale and BGR frame buffers,
-    handling fixed-north or heading-up rotating minimaps and late-ring auto-zoom.
+    Works with zero M-map presses or seeded by partial M-map anchors on both
+    96x96 grayscale and BGR frame buffers, handling fixed-north or heading-up
+    rotating minimaps and late-ring auto-zoom in ~0.2-0.8s per match.
     """
     n = min(len(frames_96), len(vo_steps))
     if n == 0:
@@ -944,154 +1401,246 @@ def register_vo_mosaic_to_map(
     pyr = MapAtlasPyramid.from_image(map_atlas_bgr)
     entry = resolve_map_calib(map_calib)
 
-    # 读取该地图先验小地图缩放档位 同时兼容常规档与决赛圈自动放大档
+    # 未显式传入旋转标记时 自动继承 minimap_vo 已判别的真实旋转状态
+    if minimap_rotate is None:
+        inferred_rot = next((s.minimap_rotate for s in vo_steps[:n] if s.minimap_rotate is not None), False)
+        use_rot = bool(inferred_rot)
+    else:
+        use_rot = bool(minimap_rotate)
+
+    # 融合外部传入朝向与 VO 内部刚体光流连续递推朝向 消除亮天空漏读断档
+    eff_headings: list[float | None] = []
+    for i in range(n):
+        h_ext = headings_deg[i] if (headings_deg is not None and i < len(headings_deg)) else None
+        h_vo = vo_steps[i].heading_deg
+        eff_headings.append(float(h_ext) if h_ext is not None else (float(h_vo) if h_vo is not None else None))
+
     tiers_4k = list(entry.get("minimap_sz4k_tiers") or [664, 830])
     late_tiers_4k = list(entry.get("minimap_late_ring_sz4k_tiers") or [384, 512])
-    primary_sz512 = sorted({max(36, int(round(s / 8.0))) for s in tiers_4k[:2]})
-    all_sz512 = sorted({max(36, int(round(s / 8.0))) for s in (tiers_4k + late_tiers_4k)})
+    primary_sz256 = sorted({max(20, int(round(s / 16.0))) for s in tiers_4k[:2]})
+    all_sz256 = sorted({max(20, int(round(s / 16.0))) for s in (tiers_4k + late_tiers_4k)})
+    default_sz4k = float(tiers_4k[1] if len(tiers_4k) >= 2 else tiers_4k[0])
 
-    # 按 segment_id 分段独立配准 绝不跨复活段强行连线
+    # 规范化外部传入的 M 图硬种子锚点
+    seeds_by_seg: dict[int, list[MapAnchor]] = {}
+    if seed_anchors:
+        for sa in _normalize_anchor_list(seed_anchors, vo_steps):
+            if sa.frame_idx is not None:
+                seeds_by_seg.setdefault(sa.segment_id, []).append(sa)
+
     by_seg: dict[int, list[int]] = {}
     for i in range(n):
         by_seg.setdefault(int(vo_steps[i].segment_id), []).append(i)
 
+    lost_pref = _build_lost_time_prefix(vo_steps[:n])
     final_anchors: list[MapAnchor] = []
+    rot_angles_global = (-5.0, 0.0, 5.0) if use_rot else (0.0,)
+
     for seg_id, idxs in by_seg.items():
         if not idxs:
             continue
-        # 挑选分布均匀且 VO 锁定良好的关键帧 旋转模式额外要求具备有效朝向
         valid_idxs = [
             i
             for i in idxs
             if frames_96[i] is not None
             and vo_steps[i].state in ("locked", "init")
-            and (not minimap_rotate or (headings_deg is not None and i < len(headings_deg) and headings_deg[i] is not None))
+            and (not use_rot or eff_headings[i] is not None)
         ]
         if not valid_idxs:
-            valid_idxs = [i for i in idxs if frames_96[i] is not None]
+            valid_idxs = [i for i in idxs if frames_96[i] is not None and (not use_rot or eff_headings[i] is not None)]
         if not valid_idxs:
             continue
 
-        k_global = min(max(4, int(max_anchors)), len(valid_idxs))
-        pick_pos = np.linspace(0, len(valid_idxs) - 1, k_global, dtype=int)
-        kf_idxs = sorted({valid_idxs[int(p)] for p in pick_pos})
+        # 旋转模式提高全局关键帧采样密度并优选低角速度平稳帧 仅增加约 40 毫秒却能跨过失锁段
+        target_k = max(int(max_anchors), 24) if use_rot else int(max_anchors)
+        if use_rot and len(valid_idxs) > target_k:
+            steady_idxs = [
+                i
+                for i in valid_idxs
+                if i > idxs[0]
+                and eff_headings[i] is not None
+                and eff_headings[i - 1] is not None
+                and abs(circular_diff_deg(eff_headings[i], eff_headings[i - 1])) <= 6.0
+            ]
+            kf_pool = steady_idxs if len(steady_idxs) >= max(4, target_k // 2) else valid_idxs
+        else:
+            kf_pool = valid_idxs
 
-        # 为每个关键帧计算前 3 个全局候选峰值
-        kf_cands: list[tuple[int, np.ndarray, bool, list[tuple[float, float, float, int]]]] = []
+        k_global = min(max(4, target_k), len(kf_pool))
+        pick_pos = np.linspace(0, len(kf_pool) - 1, k_global, dtype=int)
+        kf_idxs = sorted({kf_pool[int(p)] for p in pick_pos})
+
+        # 第一阶段在 256 缓存能量金字塔上极速全局粗搜
+        kf_cands: list[tuple[int, np.ndarray, bool, list[tuple[float, float, float, int, float]]]] = []
         for idx in kf_idxs:
             mm, is_bgr = _decode_minimap_keep_mode(frames_96[idx])
             if mm is None:
                 continue
-            if minimap_rotate:
-                hdg = headings_deg[idx] if (headings_deg is not None and idx < len(headings_deg)) else None
-                if hdg is None:
-                    continue
-                mm = _derotate_any_96(mm, float(hdg))
-            cands = _match_minimap_global_512(mm, is_bgr, pyr, primary_sz512, top_k=3)
-            # 若常规档得分偏低 则补充决赛圈小视野档位重搜
-            if not cands or cands[0][0] < 0.50:
-                late_cands = _match_minimap_global_512(mm, is_bgr, pyr, all_sz512, top_k=3)
+            hdg_i = eff_headings[idx] if use_rot else None
+            if use_rot and hdg_i is None:
+                continue
+            cands = _match_minimap_global_256(
+                mm,
+                is_bgr,
+                pyr,
+                primary_sz256,
+                circular_outer=use_rot,
+                top_k=3,
+                heading_deg=hdg_i,
+                angle_offsets=rot_angles_global,
+            )
+            if not cands or cands[0][0] < 0.48:
+                late_cands = _match_minimap_global_256(
+                    mm,
+                    is_bgr,
+                    pyr,
+                    all_sz256,
+                    circular_outer=use_rot,
+                    top_k=3,
+                    heading_deg=hdg_i,
+                    angle_offsets=rot_angles_global,
+                )
                 if late_cands and (not cands or late_cands[0][0] > cands[0][0] + 0.04):
                     cands = late_cands
-            if cands and cands[0][0] >= 0.36:
+            if cands and cands[0][0] >= 0.34:
                 kf_cands.append((idx, mm, is_bgr, cands))
 
-        if not kf_cands:
-            continue
-
-        # 用 VO 相对位移做跨帧一致性 RANSAC 投票 剔除误匹配与水印假峰
-        best_chain: list[tuple[int, tuple[float, float, float, int], np.ndarray, bool]] = []
-        best_score = -1.0
-
-        for a_pos, (ia, mma, bgra, ca_list) in enumerate(kf_cands):
-            va = vo_steps[ia]
-            for ca in ca_list:
-                if ca[0] < 0.40:
-                    continue
-                sz512_a = ca[3]
-                px512_per_px96 = sz512_a / 96.0
-                chain = [(ia, ca, mma, bgra)]
-                score_sum = ca[0]
-                for b_pos, (ib, mmb, bgrb, cb_list) in enumerate(kf_cands):
-                    if b_pos == a_pos:
-                        continue
-                    vb = vo_steps[ib]
-                    dvo_x = (vb.cum_x_px - va.cum_x_px) * px512_per_px96
-                    dvo_y = (vb.cum_y_px - va.cum_y_px) * px512_per_px96
-                    pred_x = ca[1] + dvo_x
-                    pred_y = ca[2] + dvo_y
-                    dt_ab = abs(vb.t - va.t)
-                    dvo_mag = math.hypot(dvo_x, dvo_y)
-                    # 允许里程计长期漂移及缩放微差 同时把错误跨区假峰拦在门外
-                    tol = max(16.0, 0.28 * dvo_mag + 0.015 * dt_ab)
-                    best_cb = None
-                    best_cb_val = -1.0
-                    for cb in cb_list:
-                        if cb[0] < 0.38:
-                            continue
-                        err = math.hypot(cb[1] - pred_x, cb[2] - pred_y)
-                        if err <= tol:
-                            w_val = cb[0] * (1.0 - 0.35 * (err / tol))
-                            if w_val > best_cb_val:
-                                best_cb_val = w_val
-                                best_cb = cb
-                    if best_cb is not None:
-                        chain.append((ib, best_cb, mmb, bgrb))
-                        score_sum += best_cb_val
-                if score_sum > best_score:
-                    best_score = score_sum
-                    best_chain = chain
-
-        # 至少需要 2 个互相印证的关键帧 或单帧极高置信度且明显领先次峰
         accepted_global: dict[int, MapAnchor] = {}
-        if len(best_chain) >= 2:
-            for idx, cand, mm, is_bgr in sorted(best_chain, key=lambda r: r[0]):
-                conf, nx, ny, sz4k = _refine_minimap_1024(mm, is_bgr, pyr, cand[1], cand[2], cand[3], pad_1k=28, sweep_scale=True)
-                if conf >= 0.42:
-                    accepted_global[idx] = MapAnchor(
-                        t=float(vo_steps[idx].t),
-                        segment_id=seg_id,
-                        xy=(round(nx, 5), round(ny, 5)),
-                        conf=round(conf, 4),
-                        source="minimap_global",
-                        frame_idx=idx,
-                        sz4k=round(sz4k, 1),
+        # 先注入本段外部 M 键硬锚点作为初始种子
+        for sa in seeds_by_seg.get(seg_id, []):
+            if sa.frame_idx is not None:
+                accepted_global[int(sa.frame_idx)] = sa
+
+        if kf_cands:
+            # 用网格维特比动态规划串接全局关键帧链 允许长局里程计缓慢累积漂移并剔除跨区单点假峰
+            nodes: list[tuple[int, tuple[float, float, float, int, float], np.ndarray, bool]] = []
+            for idx, mm, is_bgr, clist in kf_cands:
+                for cand in clist:
+                    if cand[0] >= 0.38:
+                        nodes.append((idx, cand, mm, is_bgr))
+
+            best_chain: list[tuple[int, tuple[float, float, float, int, float], np.ndarray, bool]] = []
+            if nodes:
+                m_nodes = len(nodes)
+                dp_sc = [nd[1][0] for nd in nodes]
+                dp_par = [-1] * m_nodes
+                for j in range(m_nodes):
+                    ij, cb, _, _ = nodes[j]
+                    vb = vo_steps[ij]
+                    for i in range(j):
+                        ii, ca, _, _ = nodes[i]
+                        if ii >= ij:
+                            continue
+                        va = vo_steps[ii]
+                        dt_ij = vb.t - va.t
+                        # 仅允许合理跨度相邻关键帧直连 避免跨数百秒单边强连进远区假峰
+                        if dt_ij <= 0.5 or dt_ij > 260.0:
+                            continue
+                        # 允许同档或后期缩圈放大即视野缩小 不允许中途视野突然变大
+                        if cb[3] > ca[3] + 12:
+                            continue
+                        d_map512 = math.hypot(cb[1] - ca[1], cb[2] - ca[2])
+                        if d_map512 > 9.5 * dt_ij + 14.0:
+                            continue
+                        s_mid = 0.5 * (ca[3] + cb[3]) / 96.0
+                        s_half = 0.5 * abs(ca[3] - cb[3]) / 96.0
+                        dvx = vb.cum_x_px - va.cum_x_px
+                        dvy = vb.cum_y_px - va.cum_y_px
+                        dvo_mag = math.hypot(dvx, dvy) * s_mid
+                        scale_unc = math.hypot(dvx, dvy) * s_half
+                        dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
+                        err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
+                        tol = min(72.0, max(16.0, 0.34 * dvo_mag + scale_unc + 1.8 * dt_lost + 0.04 * dt_ij))
+                        if err > tol:
+                            continue
+                        if err > 28.0 and min(ca[0], cb[0]) < 0.50:
+                            continue
+                        edge_gain = cb[0] * (1.0 - 0.30 * (err / tol))
+                        cand_sc = dp_sc[i] + edge_gain
+                        if cand_sc > dp_sc[j]:
+                            dp_sc[j] = cand_sc
+                            dp_par[j] = i
+
+                end_n = int(np.argmax(dp_sc))
+                cur_n = end_n
+                while cur_n >= 0:
+                    best_chain.append(nodes[cur_n])
+                    cur_n = dp_par[cur_n]
+                best_chain.reverse()
+
+            if len(best_chain) >= 2:
+                for idx, cand, mm, is_bgr in sorted(best_chain, key=lambda r: r[0]):
+                    if idx in accepted_global and accepted_global[idx].source == "fullmap_m":
+                        continue
+                    mm_ref = _derotate_any_96(mm, cand[4]) if use_rot else mm
+                    conf, nx, ny, sz4k = _refine_minimap_512(
+                        mm_ref,
+                        is_bgr,
+                        pyr,
+                        cand[1],
+                        cand[2],
+                        cand[3],
+                        pad_512=18,
+                        sweep_scale=True,
+                        circular_outer=use_rot,
                     )
-        elif len(kf_cands) > 0:
-            # 单帧高置信度兜底 需满足主峰显著高于次峰
-            best_single = max(kf_cands, key=lambda r: r[3][0][0])
-            idx, mm, is_bgr, clist = best_single
-            margin = clist[0][0] - (clist[1][0] if len(clist) > 1 else 0.0)
-            if clist[0][0] >= 0.68 and margin >= 0.08:
-                conf, nx, ny, sz4k = _refine_minimap_1024(mm, is_bgr, pyr, clist[0][1], clist[0][2], clist[0][3], pad_1k=28, sweep_scale=True)
-                if conf >= 0.65:
-                    accepted_global[idx] = MapAnchor(
-                        t=float(vo_steps[idx].t),
-                        segment_id=seg_id,
-                        xy=(round(nx, 5), round(ny, 5)),
-                        conf=round(conf, 4),
-                        source="minimap_global",
-                        frame_idx=idx,
-                        sz4k=round(sz4k, 1),
+                    if conf >= 0.40:
+                        accepted_global[idx] = MapAnchor(
+                            t=float(vo_steps[idx].t),
+                            segment_id=seg_id,
+                            xy=(round(nx, 5), round(ny, 5)),
+                            conf=round(conf, 4),
+                            source="minimap_global",
+                            frame_idx=idx,
+                            sz4k=round(sz4k, 1),
+                        )
+            elif not accepted_global:
+                best_single = max(kf_cands, key=lambda r: r[3][0][0])
+                idx, mm, is_bgr, clist = best_single
+                margin = clist[0][0] - (clist[1][0] if len(clist) > 1 else 0.0)
+                if clist[0][0] >= 0.66 and margin >= 0.08:
+                    mm_ref = _derotate_any_96(mm, clist[0][4]) if use_rot else mm
+                    conf, nx, ny, sz4k = _refine_minimap_512(
+                        mm_ref,
+                        is_bgr,
+                        pyr,
+                        clist[0][1],
+                        clist[0][2],
+                        clist[0][3],
+                        pad_512=18,
+                        sweep_scale=True,
+                        circular_outer=use_rot,
                     )
+                    if conf >= 0.62:
+                        accepted_global[idx] = MapAnchor(
+                            t=float(vo_steps[idx].t),
+                            segment_id=seg_id,
+                            xy=(round(nx, 5), round(ny, 5)),
+                            conf=round(conf, 4),
+                            source="minimap_global",
+                            frame_idx=idx,
+                            sz4k=round(sz4k, 1),
+                        )
 
         if not accepted_global:
             continue
 
-        # 先对全局关键帧跑时序一致性剪枝 剔除单点跨区离群峰
-        med_sz4k = float(np.median([a.sz4k for a in accepted_global.values() if a.sz4k is not None]))
+        sz_list = [a.sz4k for a in accepted_global.values() if a.sz4k is not None and a.sz4k > 200.0]
+        med_sz4k = float(np.median(sz_list)) if sz_list else default_sz4k
         norm_per_px96 = (med_sz4k / 96.0) / 4096.0
-        pruned_glob = _prune_outlier_anchors(list(accepted_global.values()), vo_steps, norm_per_px96)
+        pruned_glob = _prune_outlier_anchors(list(accepted_global.values()), vo_steps, norm_per_px96, lost_time_pref=lost_pref)
         accepted_global = {int(a.frame_idx): a for a in pruned_glob if a.frame_idx is not None}
         if not accepted_global:
             continue
 
-        # 第二阶段基于已锁定全局锚点 双向递推加密局部窗口配准 同步跟踪开局段与决赛圈缩图
+        # 第二阶段 512 亚像素双向递推局部加密 含失败冷却节流 旋转模式加密步长抑制漂移
         seg_anchors = dict(accepted_global)
-        if local_refine_interval_sec > 0 and len(idxs) >= 10:
-            med_sz4k = float(np.median([a.sz4k for a in accepted_global.values() if a.sz4k is not None]))
-            base_s5 = max(36, int(round(med_sz4k / 8.0)))
-            late_s5_list = sorted({max(36, int(round(s / 8.0))) for s in late_tiers_4k})
+        eff_interval = min(local_refine_interval_sec, 20.0) if use_rot else local_refine_interval_sec
+        if eff_interval > 0 and len(idxs) >= 10:
+            sz_list = [a.sz4k for a in accepted_global.values() if a.sz4k is not None and a.sz4k > 200.0]
+            med_sz4k = float(np.median(sz_list)) if sz_list else default_sz4k
+            base_s5 = max(32, int(round(med_sz4k / 8.0)))
+            late_s5_list = sorted({max(32, int(round(s / 8.0))) for s in late_tiers_4k})
 
             def _try_local_anchor(idx_c: int, ref_a: MapAnchor) -> MapAnchor | None:
                 t_c = float(vo_steps[idx_c].t)
@@ -1106,29 +1655,55 @@ def register_vo_mosaic_to_map(
                 mm, is_bgr = _decode_minimap_keep_mode(frames_96[idx_c])
                 if mm is None:
                     return None
-                if minimap_rotate:
-                    hdg = headings_deg[idx_c] if (headings_deg is not None and idx_c < len(headings_deg)) else None
-                    if hdg is None:
-                        return None
-                    mm = _derotate_any_96(mm, float(hdg))
+                hdg_c = eff_headings[idx_c] if use_rot else None
+                if use_rot and hdg_c is None:
+                    return None
 
-                ref_s5 = max(36, int(round(ref_sz / 8.0)))
-                best_loc = _refine_minimap_1024(
-                    mm, is_bgr, pyr, pred_nx * 512.0, pred_ny * 512.0, ref_s5, pad_1k=34, sweep_scale=False
-                )
-                if best_loc[0] < 0.54:
+                ref_s5 = max(32, int(round(ref_sz / 8.0)))
+                ang_offsets = (0.0, -5.0, 5.0) if use_rot else (0.0,)
+                best_loc = (0.0, pred_nx, pred_ny, ref_sz)
+                pad_loc = 20 if use_rot else 16
+                for d_ang in ang_offsets:
+                    mm_use = _derotate_any_96(mm, float((hdg_c + d_ang) % 360.0)) if (use_rot and hdg_c is not None) else mm
+                    cand = _refine_minimap_512(
+                        mm_use,
+                        is_bgr,
+                        pyr,
+                        pred_nx * 512.0,
+                        pred_ny * 512.0,
+                        ref_s5,
+                        pad_512=pad_loc,
+                        sweep_scale=False,
+                        circular_outer=use_rot,
+                    )
+                    if cand[0] > best_loc[0]:
+                        best_loc = cand
+                    if best_loc[0] >= 0.58:
+                        break
+
+                if best_loc[0] < 0.52:
+                    mm_0 = _derotate_any_96(mm, float(hdg_c)) if (use_rot and hdg_c is not None) else mm
                     for s5 in sorted({base_s5} | set(late_s5_list)):
                         if s5 == ref_s5:
                             continue
-                        cand_l = _refine_minimap_1024(
-                            mm, is_bgr, pyr, pred_nx * 512.0, pred_ny * 512.0, s5, pad_1k=34, sweep_scale=False
+                        cand_l = _refine_minimap_512(
+                            mm_0,
+                            is_bgr,
+                            pyr,
+                            pred_nx * 512.0,
+                            pred_ny * 512.0,
+                            s5,
+                            pad_512=pad_loc,
+                            sweep_scale=False,
+                            circular_outer=use_rot,
                         )
                         if cand_l[0] > best_loc[0]:
                             best_loc = cand_l
 
                 jump_norm = math.hypot(best_loc[1] - pred_nx, best_loc[2] - pred_ny)
-                min_loc_ncc = 0.46 if minimap_rotate else 0.50
-                if best_loc[0] >= min_loc_ncc and jump_norm <= 0.045:
+                dt_lost_loc = abs(float(lost_pref[idx_c] - lost_pref[ref_idx]))
+                min_loc_ncc = 0.44 if use_rot else 0.50
+                if best_loc[0] >= min_loc_ncc and jump_norm <= (0.048 + 0.0045 * dt_lost_loc):
                     return MapAnchor(
                         t=t_c,
                         segment_id=seg_id,
@@ -1140,26 +1715,30 @@ def register_vo_mosaic_to_map(
                     )
                 return None
 
-            # 先正向递推 再逆向递推 覆盖首锚点之前与末锚点之后
+            fail_cooldown = 5.0
             for direction in (valid_idxs, list(reversed(valid_idxs))):
-                last_t = -1e9 if direction is valid_idxs else 1e9
+                last_ok_t = -1e9 if direction is valid_idxs else 1e9
+                last_try_t = -1e9 if direction is valid_idxs else 1e9
                 for idx in direction:
                     t_cur = float(vo_steps[idx].t)
-                    if idx in seg_anchors or abs(t_cur - last_t) < local_refine_interval_sec:
+                    if idx in seg_anchors:
+                        continue
+                    if abs(t_cur - last_ok_t) < eff_interval or abs(t_cur - last_try_t) < fail_cooldown:
                         continue
                     known = list(seg_anchors.values())
-                    if any(abs(t_cur - ka.t) < local_refine_interval_sec * 0.45 for ka in known):
+                    if any(abs(t_cur - ka.t) < eff_interval * 0.45 for ka in known):
                         continue
                     ref_a = min(known, key=lambda a: abs(a.t - t_cur))
                     if abs(t_cur - ref_a.t) > 150.0:
                         continue
+                    last_try_t = t_cur
                     loc_a = _try_local_anchor(idx, ref_a)
                     if loc_a is not None:
                         seg_anchors[idx] = loc_a
-                        last_t = t_cur
+                        last_ok_t = t_cur
 
-        # 对最终全部锚点再跑一次时序一致剪枝 确保零跨区飞点
-        clean_seg = _prune_outlier_anchors(list(seg_anchors.values()), vo_steps, norm_per_px96)
+        clean_seg = _prune_outlier_anchors(list(seg_anchors.values()), vo_steps, norm_per_px96, lost_time_pref=lost_pref)
+        clean_seg = _smooth_anchor_scales(clean_seg)
         final_anchors.extend(clean_seg)
 
     final_anchors.sort(key=lambda a: (a.segment_id, a.t))
@@ -1171,7 +1750,6 @@ def _normalize_anchor_list(
     vo_steps: Sequence[VoStep],
 ) -> list[MapAnchor]:
     out: list[MapAnchor] = []
-    # 构建按段排序的时间索引以便将外部锚点对齐到最近的 VO 帧索引
     by_seg: dict[int, list[tuple[float, int]]] = {}
     for i, s in enumerate(vo_steps):
         by_seg.setdefault(int(s.segment_id), []).append((float(s.t), i))
@@ -1242,7 +1820,6 @@ def fuse_vo_and_anchors(
     for a in norm_anchors:
         anchors_by_seg.setdefault(a.segment_id, []).append(a)
 
-    # 仅保留真实观测到的 M 图安全区记录 严禁猜测假圈
     sz_by_seg: dict[int, list[tuple[float, dict[str, float]]]] = {}
     for raw_a in anchors:
         sz = raw_a.safe_zone
@@ -1253,7 +1830,6 @@ def fuse_vo_and_anchors(
         obs = sz_by_seg.get(seg_id)
         if not obs:
             return None
-        # 仅在观测到安全区的合理时间窗内复用该安全区 超过 180 秒不再外推
         best_t, best_sz = min(obs, key=lambda r: abs(r[0] - t_val))
         return best_sz if abs(best_t - t_val) <= 180.0 else None
 
@@ -1264,7 +1840,6 @@ def fuse_vo_and_anchors(
 
     for seg_id, idxs in by_seg.items():
         seg_a = [a for a in anchors_by_seg.get(seg_id, []) if a.frame_idx is not None]
-        # 去重同一帧索引的多个锚点 优先保留 M 键全屏锚点和高置信度锚点
         dedup_a: dict[int, MapAnchor] = {}
         for a in seg_a:
             fi = int(a.frame_idx)
@@ -1288,7 +1863,6 @@ def fuse_vo_and_anchors(
                 )
             continue
 
-        # 估计本段平均 VO 像素到归一化底图的比例尺 兼容玩家不同小地图视野与决赛圈缩放
         sz_vals = [a.sz4k for a in ordered_a if a.sz4k is not None and a.sz4k > 200.0]
         seg_scale = (float(np.median(sz_vals)) / 96.0 / 4096.0) if sz_vals else prior_norm_per_px96
         pair_scales: list[float] = []
@@ -1305,13 +1879,13 @@ def fuse_vo_and_anchors(
         if pair_scales:
             seg_scale = float(np.median(pair_scales))
 
-        # 计算每步不确定度权重 用于将闭合残差优先分配给高不确定帧
         pos_in_seg = {fi: k for k, fi in enumerate(idxs)}
         m = len(idxs)
         step_unc = np.ones(m, dtype=np.float64)
         for k in range(1, m):
             st = vo_steps[idxs[k]]
-            if st.state == "locked" and st.method in ("lk_ransac", "rigid_lk"):
+            # 同时识别固定北 lk_ransac 与旋转刚体光流 lk_rigid 保证旋转帧享有高权重
+            if st.state == "locked" and st.method in ("lk_ransac", "lk_rigid"):
                 step_unc[k] = 1.0
             elif st.state == "locked":
                 step_unc[k] = 2.8
@@ -1324,7 +1898,6 @@ def fuse_vo_and_anchors(
         est_conf = np.zeros(m, dtype=np.float64)
         est_state: list[str] = ["lost"] * m
 
-        # 内部锚点区间双向闭合平滑
         a_k_list = [pos_in_seg[int(a.frame_idx)] for a in ordered_a if int(a.frame_idx) in pos_in_seg]
         a_objs = [a for a in ordered_a if int(a.frame_idx) in pos_in_seg]
 
@@ -1332,7 +1905,6 @@ def fuse_vo_and_anchors(
             k0, k1 = a_k_list[a_idx], a_k_list[a_idx + 1]
             a0, a1 = a_objs[a_idx], a_objs[a_idx + 1]
             i0, i1 = idxs[k0], idxs[k1]
-            # 对本区间自动估局部比例尺 吸收决赛圈自动放大带来的比例变化
             d_vo = math.hypot(vo_steps[i1].cum_x_px - vo_steps[i0].cum_x_px, vo_steps[i1].cum_y_px - vo_steps[i0].cum_y_px)
             d_map = math.hypot(a1.xy[0] - a0.xy[0], a1.xy[1] - a0.xy[1])
             loc_scale = seg_scale
@@ -1353,7 +1925,6 @@ def fuse_vo_and_anchors(
             err_x = a1.xy[0] - fwd_x1
             err_y = a1.xy[1] - fwd_y1
             closure_err = math.hypot(err_x, err_y)
-            span_t = max(float(vo_steps[i1].t - vo_steps[i0].t), 1.0)
 
             for dk in range(0, k1 - k0 + 1):
                 k = k0 + dk
@@ -1368,12 +1939,9 @@ def fuse_vo_and_anchors(
                 est_conf[k] = float(np.clip(base_c, 0.15, 0.99))
                 if vo_steps[gi].state in ("locked", "init") and dt_near <= 95.0 and closure_err <= 0.065:
                     est_state[k] = "locked"
-                elif span_t <= 240.0:
-                    est_state[k] = "estimated"
                 else:
                     est_state[k] = "estimated"
 
-        # 首锚点之前向后外推 末锚点之后向前外推
         first_k, first_a = a_k_list[0], a_objs[0]
         first_i = idxs[first_k]
         first_scale = (first_a.sz4k / 96.0 / 4096.0) if first_a.sz4k else seg_scale
