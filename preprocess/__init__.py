@@ -26,6 +26,7 @@ from .minimap_vo import (
     estimate_trajectory_odometry,
     estimate_vo_step_fft,
     estimate_vo_step_lk_ransac,
+    estimate_vo_step_rigid_lk,
 )
 from .pipeline import FieldCrop, HudPreprocessor, PreprocessResult
 from .screen_cropper import detect_bars_universal, detect_letterbox_bars
@@ -67,6 +68,7 @@ __all__ = [
     "estimate_trajectory_odometry",
     "estimate_vo_step_fft",
     "estimate_vo_step_lk_ransac",
+    "estimate_vo_step_rigid_lk",
     "has_foreground_signal",
     "has_minimap_frame",
     "load_layout_config",

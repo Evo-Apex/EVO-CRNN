@@ -230,24 +230,30 @@ class InMatchReplayTests(unittest.TestCase):
             self.assertLess(err, 1.2)
 
     def test_detect_minimap_rotation_mode_synthetic(self) -> None:
-        # 生成高纹理虚拟底图块 验证固定北向与旋转模式的区分能力
+        # 生成高纹理虚拟底图块 验证固定北向与旋转模式的区分能力 叠加静态中心视锥干扰
         sz = 128
+        rng = np.random.default_rng(7)
         base = np.full((sz, sz, 3), 50, dtype=np.uint8)
-        cv2.rectangle(base, (22, 24), (54, 48), (180, 180, 180), -1)
-        cv2.rectangle(base, (74, 30), (104, 88), (160, 160, 160), 2)
-        cv2.line(base, (16, 92), (112, 74), (210, 210, 210), 3)
-        cv2.line(base, (34, 14), (42, 114), (200, 200, 200), 2)
+        for _ in range(45):
+            x0, y0 = int(rng.integers(10, 108)), int(rng.integers(10, 108))
+            w0, h0 = int(rng.integers(6, 18)), int(rng.integers(6, 18))
+            col = int(rng.integers(110, 210))
+            cv2.rectangle(base, (x0, y0), (x0 + w0, y0 + h0), (col, col, col), -1)
+            cv2.rectangle(base, (x0, y0), (x0 + w0, y0 + h0), (30, 30, 30), 1)
 
-        headings = [0.0, 40.0, 85.0, 130.0, 180.0]
+        headings = [0.0, 22.0, 46.0, 72.0, 98.0]
         fixed_crops = [base.copy() for _ in headings]
         mode_fixed, _ = detect_minimap_rotation_mode(fixed_crops, headings)
         self.assertEqual(mode_fixed, "fixed_north")
 
         c = (sz - 1) / 2.0
-        rot_crops = [
-            cv2.warpAffine(base, cv2.getRotationMatrix2D((c, c), h, 1.0), (sz, sz))
-            for h in headings
-        ]
+        rot_crops = []
+        for h in headings:
+            patch = cv2.warpAffine(base, cv2.getRotationMatrix2D((c, c), h, 1.0), (sz, sz))
+            # 叠加旋转模式下固定朝上的中心玩家箭头与视锥边线 验证抗静态前景干扰
+            cv2.line(patch, (64, 64), (30, 22), (225, 225, 225), 2)
+            cv2.line(patch, (64, 64), (98, 22), (225, 225, 225), 2)
+            rot_crops.append(patch)
         mode_rot, _ = detect_minimap_rotation_mode(rot_crops, headings)
         self.assertEqual(mode_rot, "rotate")
 
@@ -299,12 +305,12 @@ class InMatchReplayTests(unittest.TestCase):
         # 生成高纹理大图并沿已知北向玩家轨迹裁出九十六乘九十六小地图块
         rng = np.random.default_rng(123)
         world = np.full((320, 320, 3), 55, dtype=np.uint8)
-        for _ in range(90):
-            x0, y0 = int(rng.integers(10, 290)), int(rng.integers(10, 290))
-            w0, h0 = int(rng.integers(8, 36)), int(rng.integers(8, 36))
-            col = int(rng.integers(95, 210))
+        for _ in range(220):
+            x0, y0 = int(rng.integers(10, 295)), int(rng.integers(10, 295))
+            w0, h0 = int(rng.integers(6, 20)), int(rng.integers(6, 20))
+            col = int(rng.integers(95, 215))
             cv2.rectangle(world, (x0, y0), (x0 + w0, y0 + h0), (col, col, col), -1)
-            cv2.rectangle(world, (x0, y0), (x0 + w0, y0 + h0), (35, 35, 35), 1)
+            cv2.rectangle(world, (x0, y0), (x0 + w0, y0 + h0), (30, 30, 30), 1)
 
         # 玩家向东加四像素向南加二像素移动 地形相对玩家反向移动
         positions = [(140.0 + i * 4.0, 140.0 + i * 2.0) for i in range(6)]
@@ -340,8 +346,8 @@ class InMatchReplayTests(unittest.TestCase):
         self.assertAlmostEqual(steps_bgr[-1].cum_x_px, 20.0, delta=0.4)
         self.assertAlmostEqual(steps_bgr[-1].cum_y_px, 10.0, delta=0.4)
 
-        # 旋转模式反旋测试 朝向持续旋转时仍能还原北向直线位移
-        headings = [0.0, 35.0, 75.0, 120.0, 165.0, 210.0]
+        # 旋转模式反旋测试 朝向持续旋转且中间夹杂朝向缺失帧时仍能依靠刚体光流无断点还原北向位移
+        headings = [0.0, 12.0, 24.0, 36.0, 52.0, 68.0]
         rot_frames = []
         for g, h in zip(gray_frames, headings):
             # 旋转小地图朝向 h 时地形相对正北逆时针旋转 h 度
@@ -352,6 +358,16 @@ class InMatchReplayTests(unittest.TestCase):
         )
         self.assertAlmostEqual(steps_rot[-1].cum_x_px, 20.0, delta=1.5)
         self.assertAlmostEqual(steps_rot[-1].cum_y_px, 10.0, delta=1.5)
+
+        # 中间帧指南针过曝丢失时刚体光流自动递推朝向 不断帧不丢步
+        headings_gap = [0.0, 12.0, None, None, 52.0, 68.0]
+        steps_rot_gap = estimate_trajectory_odometry(
+            rot_frames, t_secs, segs, headings_deg=headings_gap, minimap_rotate=True
+        )
+        for s in steps_rot_gap[1:]:
+            self.assertNotEqual(s.state, "lost")
+        self.assertAlmostEqual(steps_rot_gap[-1].cum_x_px, 20.0, delta=2.0)
+        self.assertAlmostEqual(steps_rot_gap[-1].cum_y_px, 10.0, delta=2.0)
 
         # 分段切换与超长断档校验 不跨段连线 断档返回空值失锁
         segs_split = [0, 0, 0, 1, 1, 1]

@@ -104,7 +104,7 @@ def read_compass_heading_frame(
     *,
     aspect: str | float | None = None,
     bars: tuple[float, float, float, float] | str | None = "auto",
-    unsqueeze: bool = False,
+    unsqueeze: bool = True,
     min_fg_span: float = 20.0,
     min_conf: float | None = None,
     min_valid_prob: float | None = None,
@@ -235,20 +235,63 @@ def detect_minimap_rotation_mode(
     *,
     t_secs: Sequence[float] | None = None,
     max_dt_sec: float = 3.0,
-    min_yaw_delta: float = 20.0,
-    max_pairs: int = 24,
+    min_yaw_delta: float = 15.0,
+    max_pairs: int = 32,
 ) -> tuple[str, float]:
     """Infer whether minimap is fixed-north or rotating from paired frames and headings.
 
-    Compares direct terrain correlation vs derotated-by-dtheta correlation on an
-    annular terrain mask excluding the center player cone and outer border.
-    Returns (mode, mean_ratio) where mode in {'fixed_north', 'rotate', 'unknown'}.
+    Uses rigid 2D optical flow (estimateAffinePartial2D with RANSAC) on an annular
+    terrain mask to compare direct vs compass-derotated alignment, remaining immune
+    to static view-cone overlays and player translation.
+    Returns (mode, score_ratio) where mode in {'fixed_north', 'rotate', 'unknown'}.
     """
     n = min(len(minimap_crops), len(headings_deg))
-    ratios: list[float] = []
+    sz = 96
+    c = (sz - 1) / 2.0
+    yy, xx = np.ogrid[:sz, :sz]
+    dist2 = (xx - c) ** 2 + (yy - c) ** 2
+    annulus = ((dist2 >= 13.0 ** 2) & (dist2 <= 41.0 ** 2)).astype(np.uint8) * 255
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03)
+
+    def _rigid_match(g0: np.ndarray, g1: np.ndarray) -> tuple[int, float]:
+        mask = ((annulus > 0) & (g0 <= 235)).astype(np.uint8) * 255
+        p0 = cv2.goodFeaturesToTrack(g0, maxCorners=80, qualityLevel=0.03, minDistance=4, mask=mask, blockSize=5)
+        if p0 is None or len(p0) < 6:
+            return 0, 999.0
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(g0, g1, p0, None, winSize=(15, 15), maxLevel=3, criteria=criteria)
+        if p1 is None or st is None:
+            return 0, 999.0
+        g0p = p0[st.ravel() == 1].reshape(-1, 2)
+        g1p = p1[st.ravel() == 1].reshape(-1, 2)
+        if len(g0p) < 6:
+            return 0, 999.0
+        pb, stb, _ = cv2.calcOpticalFlowPyrLK(
+            g1, g0, g1p.reshape(-1, 1, 2), None, winSize=(15, 15), maxLevel=3, criteria=criteria
+        )
+        if pb is None or stb is None:
+            return 0, 999.0
+        keep = (stb.ravel() == 1) & (np.linalg.norm(g0p - pb.reshape(-1, 2), axis=1) < 1.2)
+        g0p, g1p = g0p[keep], g1p[keep]
+        if len(g0p) < 6:
+            return 0, 999.0
+        mat, inl = cv2.estimateAffinePartial2D(
+            g0p - c, g1p - c, method=cv2.RANSAC, ransacReprojThreshold=1.0, maxIters=400, confidence=0.99
+        )
+        if mat is None or inl is None:
+            return 0, 999.0
+        sc = float(np.hypot(mat[0, 0], mat[1, 0]))
+        if not (0.90 <= sc <= 1.10):
+            return 0, 999.0
+        rot_cw = float(np.degrees(np.arctan2(mat[1, 0], mat[0, 0])))
+        return int(inl.sum()), rot_cw
+
+    votes_rot = 0
+    votes_fix = 0
+    rot_ratios: list[float] = []
+    checked = 0
 
     for i in range(1, n):
-        if len(ratios) >= max_pairs:
+        if checked >= max_pairs:
             break
         if t_secs is not None and (t_secs[i] - t_secs[i - 1]) > max_dt_sec:
             continue
@@ -262,37 +305,41 @@ def detect_minimap_rotation_mode(
         if m0 is None or m1 is None or m0.size == 0 or m1.size == 0:
             continue
 
-        sz = 96
         r0 = cv2.resize(m0, (sz, sz), interpolation=cv2.INTER_AREA) if m0.shape[:2] != (sz, sz) else m0
         r1 = cv2.resize(m1, (sz, sz), interpolation=cv2.INTER_AREA) if m1.shape[:2] != (sz, sz) else m1
-        g0 = (cv2.cvtColor(r0, cv2.COLOR_BGR2GRAY) if r0.ndim == 3 else r0).astype(np.float32)
-        g1 = (cv2.cvtColor(r1, cv2.COLOR_BGR2GRAY) if r1.ndim == 3 else r1).astype(np.float32)
+        g0 = cv2.cvtColor(r0, cv2.COLOR_BGR2GRAY) if r0.ndim == 3 else r0
+        g1 = cv2.cvtColor(r1, cv2.COLOR_BGR2GRAY) if r1.ndim == 3 else r1
+        if g0.dtype != np.uint8:
+            g0 = np.clip(g0, 0, 255).astype(np.uint8)
+        if g1.dtype != np.uint8:
+            g1 = np.clip(g1, 0, 255).astype(np.uint8)
 
-        # 构造环形掩码 挖掉中心玩家箭头圆与外框四角
-        yy, xx = np.ogrid[:sz, :sz]
-        c = (sz - 1) / 2.0
-        dist2 = (xx - c) ** 2 + (yy - c) ** 2
-        annulus = (dist2 >= 14.0 ** 2) & (dist2 <= 40.0 ** 2)
-
-        # 使用梯度幅值弱化视锥半透明提亮影响
-        e0 = cv2.magnitude(cv2.Sobel(g0, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g0, cv2.CV_32F, 0, 1, ksize=3))
-        e1 = cv2.magnitude(cv2.Sobel(g1, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g1, cv2.CV_32F, 0, 1, ksize=3))
-
-        # 旋转模式下视口顺时针转 dtheta 时地图逆时针转 dtheta 故将 e1 顺时针旋回 +dtheta 对齐 e0
-        # OpenCV 正角度为逆时针 因此取 -dtheta
+        # 分别测试直接匹配与顺时针预旋抵消视角转角后的刚体匹配
+        in_dir, rot_dir = _rigid_match(g0, g1)
         rot_mat = cv2.getRotationMatrix2D((c, c), -dtheta, 1.0)
-        e1_derot = cv2.warpAffine(e1, rot_mat, (sz, sz), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        g1_derot = cv2.warpAffine(g1, rot_mat, (sz, sz), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        in_rot, rot_res = _rigid_match(g0, g1_derot)
 
-        diff_direct = float(np.mean(np.abs(e0[annulus] - e1[annulus])))
-        diff_derot = float(np.mean(np.abs(e0[annulus] - e1_derot[annulus])))
-        if max(diff_direct, diff_derot) > 1e-3:
-            ratios.append((diff_derot + 1e-3) / (diff_direct + 1e-3))
+        # 固定北向时直接匹配内点多且旋转角近零 旋转模式时预旋后内点多且残余角近零
+        tol = max(6.0, 0.35 * abs(dtheta))
+        dir_is_zero = in_dir >= 6 and abs(rot_dir) <= min(5.0, 0.25 * abs(dtheta))
+        dir_tracks_rot = in_dir >= 6 and abs(circular_diff_deg(rot_dir, -dtheta)) <= tol
+        derot_is_zero = in_rot >= 6 and abs(rot_res) <= tol
 
-    if len(ratios) < 2:
+        if dir_tracks_rot or (derot_is_zero and not dir_is_zero) or (derot_is_zero and in_rot >= in_dir + 4):
+            votes_rot += 1
+            rot_ratios.append((in_dir + 1.0) / (in_rot + 1.0))
+            checked += 1
+        elif dir_is_zero and (not derot_is_zero or in_dir >= in_rot + 4):
+            votes_fix += 1
+            rot_ratios.append((in_dir + 1.0) / (in_rot + 1.0))
+            checked += 1
+
+    if votes_rot + votes_fix < 2:
         return "unknown", 1.0
-    med = float(np.median(ratios))
-    if med < 0.85:
-        return "rotate", round(med, 4)
-    if med > 1.08:
-        return "fixed_north", round(med, 4)
-    return "fixed_north" if med >= 0.96 else "unknown", round(med, 4)
+    med_ratio = round(float(np.median(rot_ratios)), 4) if rot_ratios else 1.0
+    if votes_rot >= max(2, int(round((votes_rot + votes_fix) * 0.65))):
+        return "rotate", med_ratio
+    if votes_fix >= max(2, int(round((votes_rot + votes_fix) * 0.65))):
+        return "fixed_north", med_ratio
+    return "unknown", med_ratio
