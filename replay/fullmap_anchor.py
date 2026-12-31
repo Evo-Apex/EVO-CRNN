@@ -81,11 +81,17 @@ def is_fullmap_open(
     if not (0.015 <= bot_white <= 0.28):
         return False
 
-    # 第三步仅对中央地图方框稀疏抽样切片转灰度 排除纯黑过场与含大面积高亮卡片的背包页
+    # 第三步仅对中央地图方框稀疏抽样切片转灰度 排除纯黑过场 顶部黑条展示页与含高亮卡片的背包页
     sq = int(round(gh * FULLMAP_FOOTER_Y))
     cx = x0 + gw // 2
     mx0 = max(x0, cx - sq // 2)
     mx1 = min(x0 + gw, cx + sq // 2)
+    # 校验中央地图区顶部无纯黑横幅 拦截开局捍卫者小队与你的小队展示页误触
+    ty0 = y0 + int(round(gh * 0.010))
+    ty1 = y0 + max(int(round(gh * 0.010)) + 2, int(round(gh * 0.062)))
+    top = _to_gray_slice(frame_bgr[ty0:ty1:2, mx0:mx1:4])
+    if top.size == 0 or (float(np.median(top)) <= 8.0 and float(np.percentile(top, 75)) <= 14.0):
+        return False
     my0 = y0 + int(round(sq * 0.08))
     my1 = y0 + int(round(sq * 0.92))
     mid = _to_gray_slice(frame_bgr[my0:my1:6, mx0:mx1:6])

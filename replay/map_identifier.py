@@ -104,8 +104,8 @@ def identify_map_from_minimap(
         pyr = MapAtlasPyramid.from_image(atlas_in)
         entry = resolve_map_calib(map_calib, slug)
         tiers = list(entry.get("minimap_sz4k_tiers") or [664, 830])
-        # 分档独立跑里程计一致链 兼顾各图双视野档且避免小模板假峰挤占主档候选
-        sz_tiers = sorted({max(20, int(round(s / 16.0))) for s in tiers[:2]}, reverse=True)
+        # 分档独立跑里程计一致链 完整覆盖三档常规视野避免 4 比 3 与宽屏第 3 档漏搜
+        sz_tiers = sorted({max(20, int(round(s / 16.0))) for s in tiers[:3]}, reverse=True)
         best_tier_sc = 0.0
         best_tier_len = 0
         best_tier_med = 0.0

@@ -111,6 +111,17 @@ class TestReplayFullmap(unittest.TestCase):
         cv2.rectangle(tab_frame, (260, 180), (1020, 560), (242, 242, 242), -1)
         self.assertFalse(is_fullmap_open(tab_frame, aspect="16:9", bars="auto"))
 
+        # 捍卫者小队与你的小队展示页具备上下纯黑横幅及底部文字 应被顶部黑条门控拦截
+        champ_frame = np.full((h, w, 3), 56, dtype=np.uint8)
+        champ_frame[160:540, 220:480] = (90, 96, 108)
+        champ_frame[160:540, 560:840] = (72, 118, 132)
+        champ_frame[: int(round(h * 0.075)), :] = 0
+        cv2.rectangle(champ_frame, (560, 18), (720, 42), (80, 190, 220), -1)
+        champ_frame[sq:, :] = 0
+        for xk in range(520, 760, 60):
+            cv2.rectangle(champ_frame, (xk, sq + 12), (xk + 36, sq + 30), (190, 210, 220), -1)
+        self.assertFalse(is_fullmap_open(champ_frame, aspect="16:9", bars="auto"))
+
         # 纯黑加载画面 应拒判
         black_frame = np.zeros((h, w, 3), dtype=np.uint8)
         self.assertFalse(is_fullmap_open(black_frame, aspect="16:9", bars="auto"))
