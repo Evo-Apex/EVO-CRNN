@@ -411,12 +411,13 @@
     }
   }
 
-  function showProgress(pct, label, elapsed) {
+  function showProgress(pct, label, elapsed, powerLabel) {
     if (!progWrap) return;
     progWrap.hidden = false;
     if (progBar) progBar.value = Math.max(0, Math.min(100, Number(pct) || 0));
     if (progText) {
-      progText.textContent = (label || "正在分析…") + (elapsed != null ? "（已用 " + Math.round(elapsed) + " 秒）" : "");
+      var pTag = powerLabel ? ("[" + powerLabel + "] ") : "";
+      progText.textContent = pTag + (label || "正在分析…") + (elapsed != null ? "（已用 " + Math.round(elapsed) + " 秒）" : "");
     }
   }
 
@@ -431,10 +432,17 @@
         if (res.state === "running") {
           runBtn.disabled = true;
           runBtn.textContent = "分析中…";
-          showProgress(res.pct, res.label, res.elapsed_s);
-          pollTimer = setTimeout(pollStatus, 1500);
-        } else if (res.state === "done" && res.replay) {
-          renderReplay(res.replay);
+          showProgress(res.pct, res.label, res.elapsed_s, res.power_label);
+          pollTimer = setTimeout(pollStatus, 1200);
+        } else if (res.state === "done") {
+          if (res.replay) {
+            renderReplay(res.replay);
+          } else {
+            fetch(root.dataset.replayUrl, { credentials: "same-origin" })
+              .then(function (r) { return r.json(); })
+              .then(function (d) { if (d && d.ok && d.replay) renderReplay(d.replay); })
+              .catch(function () {});
+          }
         } else if (res.state === "error") {
           if (progWrap) progWrap.hidden = true;
           runBtn.disabled = false;
@@ -487,37 +495,43 @@
   });
 
   runBtn.addEventListener("click", function () {
-    var startUrl = root.dataset.analyzeStartUrl || root.dataset.analyzeUrl;
-    runBtn.disabled = true;
-    runBtn.textContent = "分析中…";
-    emptyEl.hidden = true;
-    showProgress(5, "正在准备离线全景分析…", 0);
-    var form = new FormData();
-    form.append("token", root.dataset.token || "");
-    form.append("v", root.dataset.v || "");
-    fetch(startUrl, { method: "POST", body: form, credentials: "same-origin" })
-      .then(function (r) { return r.json(); })
-      .then(function (res) {
-        if (res && res.ok && res.replay) {
-          renderReplay(res.replay);
-        } else if (res && res.ok && res.state === "running") {
-          showProgress(res.pct, res.label, 0);
-          pollTimer = setTimeout(pollStatus, 1200);
-        } else {
+    var guard = window.EvoReplayLayout && window.EvoReplayLayout.confirmIfApexRunning
+      ? window.EvoReplayLayout.confirmIfApexRunning({ statusUrl: root.dataset.analyzeStatusUrl })
+      : Promise.resolve(true);
+    guard.then(function (ok) {
+      if (!ok) return;
+      var startUrl = root.dataset.analyzeStartUrl || root.dataset.analyzeUrl;
+      runBtn.disabled = true;
+      runBtn.textContent = "分析中…";
+      emptyEl.hidden = true;
+      showProgress(5, "正在准备离线全景分析…", 0);
+      var form = new FormData();
+      form.append("token", root.dataset.token || "");
+      form.append("v", root.dataset.v || "");
+      fetch(startUrl, { method: "POST", body: form, credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res && res.ok && res.replay) {
+            renderReplay(res.replay);
+          } else if (res && res.ok && res.state === "running") {
+            showProgress(res.pct, res.label, 0, res.power_label);
+            pollTimer = setTimeout(pollStatus, 1200);
+          } else {
+            if (progWrap) progWrap.hidden = true;
+            runBtn.disabled = false;
+            runBtn.textContent = replay ? "重新分析" : "生成复盘";
+            emptyEl.hidden = false;
+            emptyEl.textContent = (res && res.error) || "离线分析未能启动。";
+          }
+        })
+        .catch(function () {
           if (progWrap) progWrap.hidden = true;
           runBtn.disabled = false;
           runBtn.textContent = replay ? "重新分析" : "生成复盘";
           emptyEl.hidden = false;
-          emptyEl.textContent = (res && res.error) || "离线分析未能启动。";
-        }
-      })
-      .catch(function () {
-        if (progWrap) progWrap.hidden = true;
-        runBtn.disabled = false;
-        runBtn.textContent = replay ? "重新分析" : "生成复盘";
-        emptyEl.hidden = false;
-        emptyEl.textContent = "离线分析请求失败，请稍后重试。";
-      });
+          emptyEl.textContent = "离线分析请求失败，请稍后重试。";
+        });
+    });
   });
 
   window.addEventListener("pagehide", function () {

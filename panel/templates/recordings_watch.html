@@ -647,6 +647,8 @@
   })();
 </script>
 {% if not item.clip %}
+<script src="{{ url_for('static', filename='replay_spatial_model.js', v=asset_tag) }}" defer></script>
+<script src="{{ url_for('static', filename='replay_map_renderer.js', v=asset_tag) }}" defer></script>
 <script src="{{ url_for('static', filename='replay_tactical_map.js', v=asset_tag) }}" defer></script>
 <script src="{{ url_for('static', filename='replay_combat_chart.js', v=asset_tag) }}" defer></script>
 <script src="{{ url_for('static', filename='replay_layout_customizer.js', v=asset_tag) }}" defer></script>

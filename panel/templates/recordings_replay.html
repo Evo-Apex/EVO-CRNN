@@ -70,6 +70,7 @@
   <section class="rpage-batch-bar" id="rpage-batch-bar" hidden aria-label="批量分析进度">
     <div class="rpage-batch-bar-main">
       <strong id="rpage-batch-bar-title">批量分析中</strong>
+      <span class="rpage-power-pill" id="rpage-batch-power" hidden>高速解析</span>
       <progress id="rpage-batch-bar-prog" max="100" value="0"></progress>
       <span class="note num" id="rpage-batch-bar-text" role="status" aria-live="polite"></span>
     </div>
@@ -96,7 +97,7 @@
         <button type="button" class="btn btn-primary" id="rpage-analyze-btn">开始分析这局</button>
       </div>
     </div>
-    <p class="note" id="rpage-pending-hint">完整离线分析会提取本局伤害、交火波次、移动轨迹、安全区与破甲音效，15 分钟录像大约需要 1–2 分钟；分析完成后会保存在本地，下次打开无需等待。</p>
+    <p class="note" id="rpage-pending-hint">完整离线分析会提取本局伤害、交火波次、移动轨迹、安全区与破甲音效。未运行游戏时自动以高速解析处理，约 15–25 秒完成；游戏运行时自动切为低占用模式，完成后保存在本地，下次打开无需等待。</p>
     <div class="rpage-pending-prog" id="rpage-pending-prog" hidden>
       <progress id="rpage-pending-bar" max="100" value="0"></progress>
       <span class="note" id="rpage-pending-status" role="status" aria-live="polite">正在准备分析…</span>
@@ -225,7 +226,7 @@
       <form method="dialog"><button type="submit" class="btn-text" aria-label="关闭窗口">关闭</button></form>
     </div>
     <div class="rpage-bd-body">
-      <p class="note" id="rpage-bd-desc">单线程顺序分析所选录像，不卡界面也不争抢 CPU；关闭窗口后队列仍会在后台继续运行。</p>
+      <p class="note" id="rpage-bd-desc">按顺序逐局分析所选录像。未运行游戏时自动启用高速解析；若检测到 Apex 正在运行，将自动切换为低占用模式，避免影响游戏帧率。关闭窗口后队列仍会在后台继续运行。</p>
       <div class="rpage-bd-presets" role="group" aria-label="快捷筛选">
         <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-pick-new">仅未分析</button>
         <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-pick-up">未分析 + 可升级</button>
@@ -253,6 +254,8 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='replay_spatial_model.js', v=asset_tag) }}"></script>
+<script src="{{ url_for('static', filename='replay_map_renderer.js', v=asset_tag) }}"></script>
 <script src="{{ url_for('static', filename='replay_tactical_map.js', v=asset_tag) }}"></script>
 <script src="{{ url_for('static', filename='replay_combat_chart.js', v=asset_tag) }}"></script>
 <script src="{{ url_for('static', filename='replay_layout_customizer.js', v=asset_tag) }}"></script>
@@ -629,6 +632,16 @@
 
   function startAnalysisFor(vid) {
     if (!vid || !hasModel) return;
+    var guard = window.EvoReplayLayout && window.EvoReplayLayout.confirmIfApexRunning
+      ? window.EvoReplayLayout.confirmIfApexRunning({ statusUrl: root.dataset.analyzeStatusUrl })
+      : Promise.resolve(true);
+    guard.then(function (ok) {
+      if (!ok) return;
+      _doStartAnalysisFor(vid);
+    });
+  }
+
+  function _doStartAnalysisFor(vid) {
     stopPoll();
     pendingErrEl.hidden = true;
     pendingEl.hidden = false;
@@ -680,11 +693,16 @@
           analyzeBtn.disabled = true;
           analyzeBtn.textContent = "分析中…";
           pendingBarEl.value = Number(res.pct) || 5;
-          pendingStatusEl.textContent = (res.label || "正在分析…") + (res.elapsed_s != null ? "（已用 " + Math.round(res.elapsed_s) + " 秒）" : "");
-          pollTimer = setTimeout(function () { pollAnalyzeStatus(vid, false); }, 1500);
-        } else if (res.state === "done" && res.replay) {
+          var pTag = res.power_label ? ("[" + res.power_label + "] ") : "";
+          pendingStatusEl.textContent = pTag + (res.label || "正在分析…") + (res.elapsed_s != null ? "（已用 " + Math.round(res.elapsed_s) + " 秒）" : "");
+          pollTimer = setTimeout(function () { pollAnalyzeStatus(vid, false); }, 1200);
+        } else if (res.state === "done") {
           refreshPickerOption(vid, true);
-          renderReplay(res.replay, vid);
+          if (res.replay) {
+            renderReplay(res.replay, vid);
+          } else {
+            loadSelection("video:" + vid);
+          }
         } else if (res.state === "error" && !silentIdle) {
           pendingProgEl.hidden = true;
           analyzeBtn.disabled = false;
@@ -1105,6 +1123,7 @@
   var batchBadgeEl = document.getElementById("rpage-batch-badge");
   var batchBarEl = document.getElementById("rpage-batch-bar");
   var batchBarTitle = document.getElementById("rpage-batch-bar-title");
+  var batchPowerEl = document.getElementById("rpage-batch-power");
   var batchBarProg = document.getElementById("rpage-batch-bar-prog");
   var batchBarText = document.getElementById("rpage-batch-bar-text");
   var batchBarDetail = document.getElementById("rpage-batch-bar-detail");
@@ -1237,6 +1256,14 @@
     refreshBatchBadge();
 
     var isRunning = st === "running";
+    if (batchPowerEl) {
+      var pLbl = snap.power_label || "";
+      batchPowerEl.hidden = !(isRunning && pLbl);
+      if (pLbl) {
+        batchPowerEl.textContent = pLbl;
+        batchPowerEl.classList.toggle("is-eco", snap.power_mode === "eco_game_running");
+      }
+    }
     if (batchBarEl) {
       batchBarEl.hidden = (st === "idle" && !results.length);
       if (!batchBarEl.hidden) {
@@ -1347,32 +1374,40 @@
       if (!bdListEl) return;
       var checked = bdListEl.querySelectorAll('input[type="checkbox"]:checked');
       if (!checked.length) return;
-      if (bdErrEl) bdErrEl.hidden = true;
-      var form = new FormData();
-      form.append("token", root.dataset.token || "");
-      form.append("mode", "selected");
-      for (var i = 0; i < checked.length; i++) {
-        form.append("v", checked[i].value);
-      }
-      bdStartBtn.disabled = true;
-      fetch(root.dataset.batchStartUrl, { method: "POST", body: form, credentials: "same-origin" })
-        .then(function (r) { return r.json(); })
-        .then(function (res) {
-          bdStartBtn.disabled = false;
-          if (res && res.ok) {
-            applyBatchSnapshot(res);
-          } else if (bdErrEl) {
-            bdErrEl.textContent = (res && res.error) || "无法启动批量队列。";
-            bdErrEl.hidden = false;
-          }
-        })
-        .catch(function () {
-          bdStartBtn.disabled = false;
-          if (bdErrEl) {
-            bdErrEl.textContent = "启动批量队列失败，请稍后重试。";
-            bdErrEl.hidden = false;
-          }
-        });
+      var pickedVals = [];
+      for (var i = 0; i < checked.length; i++) pickedVals.push(checked[i].value);
+      var guard = window.EvoReplayLayout && window.EvoReplayLayout.confirmIfApexRunning
+        ? window.EvoReplayLayout.confirmIfApexRunning({ statusUrl: root.dataset.batchStatusUrl })
+        : Promise.resolve(true);
+      guard.then(function (ok) {
+        if (!ok) return;
+        if (bdErrEl) bdErrEl.hidden = true;
+        var form = new FormData();
+        form.append("token", root.dataset.token || "");
+        form.append("mode", "selected");
+        for (var j = 0; j < pickedVals.length; j++) {
+          form.append("v", pickedVals[j]);
+        }
+        bdStartBtn.disabled = true;
+        fetch(root.dataset.batchStartUrl, { method: "POST", body: form, credentials: "same-origin" })
+          .then(function (r) { return r.json(); })
+          .then(function (res) {
+            bdStartBtn.disabled = false;
+            if (res && res.ok) {
+              applyBatchSnapshot(res);
+            } else if (bdErrEl) {
+              bdErrEl.textContent = (res && res.error) || "无法启动批量队列。";
+              bdErrEl.hidden = false;
+            }
+          })
+          .catch(function () {
+            bdStartBtn.disabled = false;
+            if (bdErrEl) {
+              bdErrEl.textContent = "启动批量队列失败，请稍后重试。";
+              bdErrEl.hidden = false;
+            }
+          });
+      });
     });
   }
   refreshBatchBadge();

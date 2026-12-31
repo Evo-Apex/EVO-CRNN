@@ -74,7 +74,6 @@ import time
 from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
 from urllib.parse import quote
 
 from flask import (Blueprint, Response, abort, current_app, flash, g, jsonify, redirect,
@@ -83,7 +82,6 @@ from werkzeug.http import http_date, parse_date, parse_etags
 
 import account_store
 import app_settings
-import crnn_runtime
 import data_move
 import game_accounts
 import highlights
@@ -98,8 +96,7 @@ import recorder
 import recording_accounts
 import recording_move
 import recording_waveform
-import replay_analysis
-import replay_report
+import replay_io
 import storage
 from panel_common import LEGEND_ICONS, account_view, db_path, match_visible, screen_size, selected_account_id
 from paths import DATA_DIR, EXE_DIR, local_absolute
@@ -605,7 +602,7 @@ def match_links(rows):
 
 def match_replay_links(rows):
     """战绩页：{战绩编号: True}，零 evo.db 改动让无录像对局也能直达赛后全景复盘。"""
-    return replay_analysis.match_replay_links(rows, base_dir=DATA_DIR)
+    return replay_io.match_replay_links(rows, base_dir=DATA_DIR)
 
 
 def _inside(rid):
@@ -926,7 +923,7 @@ def page():
     total = sum(r["size"] for r in items)
     limit = limit_gb()
     default_claim = view["current"] or (view["accounts"][0] if view["accounts"] else None)
-    latest_replay = replay_analysis.load_latest_replay()
+    latest_replay = replay_io.load_latest_replay()
     return render_template("recordings.html", items=shown, all_count=len(cards), any_cards=bool(cards), filters=cond,
                            shortcut=shortcut,
                            # 导出 JSON（PR #120）：导出的就是这一页筛出来的，网址参数原样带过去
@@ -950,7 +947,7 @@ def page():
                            enabled=bool(app_settings.get("recording_enabled")),
                            favorites_only=favorites_only, has_recordings=bool(items), list_args=list_args(),
                            latest_replay=latest_replay,
-                           has_panoramic_replay=bool(latest_replay is not None or cards or replay_analysis.list_dev_fixtures()),
+                           has_panoramic_replay=bool(latest_replay is not None or cards or replay_io.dev_fixtures_dir()),
                            **_protected_space_from_items(items, fav_paths, limit, one_match_bytes()))
 
 
@@ -1665,747 +1662,40 @@ def waveform_cancel():
     return "", 204
 
 
-def _match_context_for_video(video):
-    """从已关联战绩中读取武器持握记录与官方地图名，避免有战绩的局依赖盲图猜测。"""
-    try:
-        items = attach_matches([load(video, thumb_mtime=_jpg_mtime(video))])
-        match = items[0].get("match") if items else None
-        if not isinstance(match, dict):
-            return [], None
-        map_name = match.get("map") or None
-        match_id = match.get("id")
-        if not match_id:
-            return [], map_name
-        with storage.connect(db_path()) as conn:
-            rows = conn.execute(
-                "SELECT weapon, start_s, end_s FROM weapon_holds WHERE match_id = ? ORDER BY start_s",
-                (match_id,),
-            ).fetchall()
-            return [{"weapon": r[0], "start_s": r[1], "end_s": r[2]} for r in rows], map_name
-    except Exception:
-        return [], None
-
-
-def _weapon_holds_for_video(video):
-    holds, _ = _match_context_for_video(video)
-    return holds
-
-
-class _ReplayAnalyzeManager:
-    """单工作线程串行离线复盘与批量队列管理器 锁内只改状态 锁外执行解码与推理"""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._job: dict[str, Any] | None = None
-        self._queue: list[dict[str, Any]] = []
-        self._worker_alive: bool = False
-        self._batch_id: str | None = None
-        self._batch_state: str = "idle"
-        self._batch_total: int = 0
-        self._batch_results: list[dict[str, Any]] = []
-        self._cancel_remaining: bool = False
-
-    def snapshot(self, rid: str | None = None) -> dict[str, Any]:
-        with self._lock:
-            job = self._job
-            if job is None:
-                return {"state": "idle"}
-            if rid and job["v"] != rid:
-                return {
-                    "state": "busy_other",
-                    "busy_v": job["v"],
-                    "busy_title": job["title"],
-                    "pct": job["pct"],
-                    "label": job["label"],
-                } if job["state"] == "running" else {"state": "idle"}
-            out = {
-                "state": job["state"],
-                "v": job["v"],
-                "title": job["title"],
-                "stage": job["stage"],
-                "label": job["label"],
-                "pct": job["pct"],
-                "elapsed_s": round(max(0.0, time.monotonic() - job["started_mono"]), 1),
-                "error": job["error"],
-            }
-            if job["state"] == "done" and job.get("replay") is not None:
-                out["replay"] = job["replay"]
-            return out
-
-    def batch_snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            job = self._job
-            cur = None
-            if job is not None and job["state"] == "running":
-                cur = {
-                    "v": job["v"],
-                    "title": job["title"],
-                    "stage": job["stage"],
-                    "label": job["label"],
-                    "pct": job["pct"],
-                    "elapsed_s": round(max(0.0, time.monotonic() - job["started_mono"]), 1),
-                }
-            done_cnt = sum(1 for r in self._batch_results if r.get("status") == "done")
-            fail_cnt = sum(1 for r in self._batch_results if r.get("status") == "error")
-            pending = [{"v": item["v"], "title": item["title"]} for item in self._queue]
-            return {
-                "state": self._batch_state,
-                "batch_id": self._batch_id,
-                "total": self._batch_total,
-                "done_count": done_cnt,
-                "failed_count": fail_cnt,
-                "finished_count": len(self._batch_results),
-                "pending_count": len(pending),
-                "cancel_requested": self._cancel_remaining,
-                "current": cur,
-                "pending": pending,
-                "results": list(self._batch_results),
-            }
-
-    def _run_one_job(self, item: dict[str, Any], job: dict[str, Any]) -> None:
-        def _on_progress(stage: str, label: str, pct: int) -> None:
-            with self._lock:
-                if self._job is job and job["state"] == "running":
-                    job["stage"] = stage
-                    job["label"] = label
-                    job["pct"] = max(job["pct"], min(99, int(pct)))
-
-        try:
-            data = replay_analysis.analyze_video_to_replay(
-                item["path"],
-                weapon_holds=item["weapon_holds"],
-                with_map_track=True,
-                with_audio_events=True,
-                map_slug=item["map_slug"],
-                base_dir=item["base_dir"],
-                progress_cb=_on_progress,
-            )
-        except Exception as err:
-            EVO_LOGW("panel_recordings", "对局复盘：后台离线分析失败 %s (%s)", item["path"].name, err)
-            elapsed = round(max(0.0, time.monotonic() - job["started_mono"]), 1)
-            with self._lock:
-                if self._job is job:
-                    job["state"] = "error"
-                    job["error"] = str(err)
-                    job["label"] = "分析失败"
-                if item.get("in_batch"):
-                    self._batch_results.append({
-                        "v": item["v"],
-                        "title": item["title"],
-                        "status": "error",
-                        "elapsed_s": elapsed,
-                        "error": str(err),
-                    })
-            return
-
-        elapsed = round(max(0.0, time.monotonic() - job["started_mono"]), 1)
-        summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-        pressure = data.get("pressure") if isinstance(data.get("pressure"), dict) else {}
-        with self._lock:
-            if self._job is job:
-                job["state"] = "done"
-                job["stage"] = "done"
-                job["label"] = "分析完成"
-                job["pct"] = 100
-                job["replay"] = data
-            if item.get("in_batch"):
-                self._batch_results.append({
-                    "v": item["v"],
-                    "title": item["title"],
-                    "status": "done",
-                    "elapsed_s": elapsed,
-                    "map": data.get("map_label") or "",
-                    "damage": summary.get("final_damage"),
-                    "fights": summary.get("fights_count") or 0,
-                    "full_3p": pressure.get("squad_vitals_scope") == "full_3p_shields",
-                })
-
-    def _make_running_job_locked(self, item: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "state": "running",
-            "v": item["v"],
-            "title": item["title"],
-            "stage": "hud",
-            "label": "正在准备分析…",
-            "pct": 5,
-            "started_mono": time.monotonic(),
-            "error": None,
-            "replay": None,
-        }
-
-    def _worker_loop(self, first_item: dict[str, Any], first_job: dict[str, Any]) -> None:
-        item: dict[str, Any] | None = first_item
-        job: dict[str, Any] | None = first_job
-        while item is not None and job is not None:
-            self._run_one_job(item, job)
-            with self._lock:
-                if not self._queue:
-                    self._worker_alive = False
-                    if self._batch_state == "running":
-                        self._batch_state = "cancelled" if self._cancel_remaining else "done"
-                    return
-                item = self._queue.pop(0)
-                job = self._make_running_job_locked(item)
-                self._job = job
-
-    def _start_worker_locked(self) -> None:
-        if self._worker_alive or not self._queue:
-            return
-        first_item = self._queue.pop(0)
-        first_job = self._make_running_job_locked(first_item)
-        self._job = first_job
-        self._worker_alive = True
-        threading.Thread(
-            target=self._worker_loop,
-            args=(first_item, first_job),
-            name="evo-replay-analyze",
-            daemon=True,
-        ).start()
-
-    def start(
-        self,
-        rid: str,
-        path: Path,
-        *,
-        title: str,
-        weapon_holds: list[dict[str, Any]],
-        base_dir: Path,
-        map_slug: str | None = None,
-    ) -> tuple[bool, int, dict[str, Any]]:
-        with self._lock:
-            cur = self._job
-            if cur is not None and cur["state"] == "running":
-                if cur["v"] == rid:
-                    return True, 200, {
-                        "ok": True,
-                        "state": "running",
-                        "v": rid,
-                        "stage": cur["stage"],
-                        "label": cur["label"],
-                        "pct": cur["pct"],
-                    }
-                return False, 409, {
-                    "ok": False,
-                    "state": "busy_other",
-                    "error": f"正在分析另一局录像（{cur['title']}），请稍候完成后再开始。",
-                    "busy_v": cur["v"],
-                }
-            if self._worker_alive:
-                return False, 409, {
-                    "ok": False,
-                    "state": "busy_other",
-                    "error": "后台批量队列正在执行，请等待或先停止队列。",
-                }
-            self._queue.append({
-                "v": rid,
-                "path": path,
-                "title": title,
-                "weapon_holds": weapon_holds,
-                "base_dir": base_dir,
-                "map_slug": map_slug,
-                "in_batch": False,
-            })
-            self._start_worker_locked()
-        return True, 202, {
-            "ok": True,
-            "state": "running",
-            "v": rid,
-            "stage": "hud",
-            "label": "正在准备分析…",
-            "pct": 5,
-        }
-
-    def enqueue_batch(self, items: list[dict[str, Any]]) -> tuple[bool, int, dict[str, Any]]:
-        with self._lock:
-            active_ids: set[str] = {q["v"] for q in self._queue}
-            if self._job is not None and self._job["state"] == "running":
-                active_ids.add(self._job["v"])
-            fresh = [dict(it, in_batch=True) for it in items if it["v"] not in active_ids]
-            if not fresh:
-                snap = self._batch_snapshot_locked()
-                return True, 200, {"ok": True, "added": 0, **snap}
-            if self._batch_state != "running":
-                self._batch_id = secrets.token_hex(6)
-                self._batch_state = "running"
-                self._batch_total = len(fresh)
-                self._batch_results = []
-                self._cancel_remaining = False
-            else:
-                self._batch_total += len(fresh)
-                self._cancel_remaining = False
-            self._queue.extend(fresh)
-            self._start_worker_locked()
-            snap = self._batch_snapshot_locked()
-            return True, 202, {"ok": True, "added": len(fresh), **snap}
-
-    def _batch_snapshot_locked(self) -> dict[str, Any]:
-        job = self._job
-        cur = None
-        if job is not None and job["state"] == "running":
-            cur = {
-                "v": job["v"],
-                "title": job["title"],
-                "stage": job["stage"],
-                "label": job["label"],
-                "pct": job["pct"],
-                "elapsed_s": round(max(0.0, time.monotonic() - job["started_mono"]), 1),
-            }
-        done_cnt = sum(1 for r in self._batch_results if r.get("status") == "done")
-        fail_cnt = sum(1 for r in self._batch_results if r.get("status") == "error")
-        pending = [{"v": item["v"], "title": item["title"]} for item in self._queue]
-        return {
-            "state": self._batch_state,
-            "batch_id": self._batch_id,
-            "total": self._batch_total,
-            "done_count": done_cnt,
-            "failed_count": fail_cnt,
-            "finished_count": len(self._batch_results),
-            "pending_count": len(pending),
-            "cancel_requested": self._cancel_remaining,
-            "current": cur,
-            "pending": pending,
-            "results": list(self._batch_results),
-        }
-
-    def cancel_batch(self) -> dict[str, Any]:
-        with self._lock:
-            dropped = len(self._queue)
-            self._queue.clear()
-            self._cancel_remaining = True
-            self._batch_total = max(0, self._batch_total - dropped)
-            if not self._worker_alive and self._batch_state == "running":
-                self._batch_state = "cancelled"
-            snap = self._batch_snapshot_locked()
-            return {"ok": True, "dropped": dropped, **snap}
-
-
-_replay_analyze_mgr = _ReplayAnalyzeManager()
-
-
-def _probe_replay_sidecar_info(video: Path) -> dict[str, Any]:
-    """轻量检查录像旁车状态 判断未分析 旧版可升级或已是最新"""
-    sidecar = replay_analysis.replay_path_for_video(video)
-    if not sidecar.is_file():
-        return {
-            "analyzed": False,
-            "has_trajectory": False,
-            "analysis_revision": 0,
-            "vitals_scope": "no_vitals",
-            "needs_upgrade": False,
-            "upgrade_reason": "",
-        }
-    data = replay_analysis.load_replay_file(sidecar)
-    if data is None:
-        return {
-            "analyzed": False,
-            "has_trajectory": False,
-            "analysis_revision": 0,
-            "vitals_scope": "no_vitals",
-            "needs_upgrade": False,
-            "upgrade_reason": "",
-        }
-    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-    pressure = data.get("pressure") if isinstance(data.get("pressure"), dict) else {}
-    has_traj = bool(summary.get("has_trajectory"))
-    rev = int(data.get("analysis_revision") or 1)
-    scope = str(pressure.get("squad_vitals_scope") or "no_vitals")
-    reasons: list[str] = []
-    if not has_traj:
-        reasons.append("缺地图轨迹")
-    if scope != "full_3p_shields":
-        reasons.append("待升 3 人护甲")
-    if rev < replay_analysis.ANALYSIS_REVISION:
-        reasons.append("新版模型与 R1 标定")
-    return {
-        "analyzed": True,
-        "has_trajectory": has_traj,
-        "analysis_revision": rev,
-        "vitals_scope": scope,
-        "needs_upgrade": bool(reasons),
-        "upgrade_reason": " / ".join(reasons[:2]),
-    }
-
-
-def _probe_replay_sidecar_brief(video: Path) -> tuple[bool, bool]:
-    info = _probe_replay_sidecar_info(video)
-    return bool(info["analyzed"]), bool(info["has_trajectory"])
-
-
-def _replay_recording_sources(limit: int = 80, *, include_path: bool = False) -> list[dict[str, Any]]:
-    """列出当前账号可见的完整对局录像 供复盘页自由选择 批量分析与多局报告聚合"""
-    cards = groups(attach_matches(entries()))
-    scoped, _, _ = _account_scope_cards(cards, only_unowned=False)
-    out: list[dict[str, Any]] = []
-    for card in scoped:
-        if card.get("only_clips") or card.get("clip"):
-            continue
-        path = card.get("path")
-        if not isinstance(path, Path) or not path.is_file():
-            continue
-        info = _probe_replay_sidecar_info(path)
-        m = card.get("match") if isinstance(card.get("match"), dict) else None
-        mode_lbl = mode_of(card) or ""
-        map_lbl = (m.get("map") if m else None) or ""
-        row: dict[str, Any] = {
-            "id": card["id"],
-            "title": card["title"],
-            "legend": card.get("legend") or "",
-            "mode": mode_lbl,
-            "map": map_lbl,
-            "when": card["when"],
-            "clock": card["clock"],
-            "duration": float(card.get("duration") or 0),
-            "size_text": card["size_text"],
-            "placement": m.get("placement") if m else None,
-            "kills": m.get("kills") if m else None,
-            "damage": m.get("damage") if m else None,
-            "match_id": m.get("id") if m else None,
-            "analyzed": info["analyzed"],
-            "has_trajectory": info["has_trajectory"],
-            "needs_upgrade": info["needs_upgrade"],
-            "upgrade_reason": info["upgrade_reason"],
-            "vitals_scope": info["vitals_scope"],
-            "analysis_revision": info["analysis_revision"],
-            "watch_url": url_for("recordings.watch", v=card["id"]),
-        }
-        if include_path:
-            row["path"] = path
-            row["sort_ts"] = card.get("started").isoformat(timespec="seconds") if isinstance(card.get("started"), datetime) else ""
-        out.append(row)
-        if len(out) >= limit:
-            break
-    return out
-
-
-@bp.route("/recordings/replay")
-def replay_data():
-    """读取指定录像对应的已封存赛后复盘 .replay.json 严禁读取未封存临时文件。"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    path = resolve(request.args.get("v"))
-    if path is None or not _video_visible_fast(path):
-        abort(404)
-    sidecar = replay_analysis.replay_path_for_video(path)
-    data = replay_analysis.load_replay_file(sidecar)
-    if data is None:
-        resp = jsonify({
-            "ok": False,
-            "ready": False,
-            "has_model": crnn_runtime.resolve_model_path() is not None,
-        })
-    else:
-        resp = jsonify({"ok": True, "ready": True, "replay": data, "v": request.args.get("v")})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.route("/recordings/replay/sources")
-def replay_sources():
-    """返回复盘页可选数据源：上一局 + 本机完整对局录像列表 + 当前后台分析任务状态。"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    resp = jsonify({
-        "ok": True,
-        "has_latest": replay_analysis.load_latest_replay() is not None,
-        "has_model": crnn_runtime.resolve_model_path() is not None,
-        "recordings": _replay_recording_sources(),
-        "active_job": _replay_analyze_mgr.snapshot(),
-    })
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.post("/recordings/replay/analyze")
-def replay_analyze():
-    """对历史整局录像按需运行赛后离线战斗分析 生成并原子写入 .replay.json。"""
-    if not secrets.compare_digest(request.form.get("token", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    path = resolve(request.form.get("v"))
-    if path is None or not _video_visible_fast(path):
-        abort(404)
-    try:
-        holds, map_hint = _match_context_for_video(path)
-        data = replay_analysis.analyze_video_to_replay(path, weapon_holds=holds, map_slug=map_hint)
-        resp = jsonify({"ok": True, "ready": True, "replay": data})
-    except Exception as err:
-        EVO_LOGW("panel_recordings", "赛后复盘：离线分析失败 %s (%s)", path.name, err)
-        resp = jsonify({"ok": False, "error": str(err)})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.post("/recordings/replay/analyze/start")
-def replay_analyze_start():
-    """后台异步启动单局完整离线复盘（伤害 + 地图轨迹 + 安全区 + 血甲 + 音效）。"""
-    if not secrets.compare_digest(request.form.get("token", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    rid = (request.form.get("v") or "").strip()
-    path = resolve(rid)
-    if path is None or not _video_visible_fast(path):
-        abort(404)
-    if crnn_runtime.resolve_model_path() is None:
-        resp = jsonify({"ok": False, "error": "未检测到可用识别模型，暂时无法离线分析。"})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 400
-    holds, map_hint = _match_context_for_video(path)
-    item = load(path, thumb_mtime=_jpg_mtime(path))
-    title = f"{item['title']} · {item['when']}"
-    _, status_code, body = _replay_analyze_mgr.start(
-        rid, path, title=title, weapon_holds=holds, base_dir=DATA_DIR, map_slug=map_hint
-    )
-    resp = jsonify(body)
-    resp.headers["Cache-Control"] = "no-store"
-    return resp, status_code
-
-
-@bp.get("/recordings/replay/analyze/status")
-def replay_analyze_status():
-    """轮询后台离线复盘进度；完成时一并返回最新复盘数据。"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    rid = (request.args.get("v") or "").strip() or None
-    snap = _replay_analyze_mgr.snapshot(rid)
-    resp = jsonify({"ok": True, **snap})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.post("/recordings/replay/batch/start")
-def replay_batch_start():
-    """按模式或勾选列表批量入队离线复盘任务 单线程串行执行"""
-    if not secrets.compare_digest(request.form.get("token", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    if crnn_runtime.resolve_model_path() is None:
-        resp = jsonify({"ok": False, "error": "未检测到可用识别模型，暂时无法离线分析。"})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 400
-    mode = (request.form.get("mode") or "selected").strip().lower()
-    picked_ids = [v.strip() for v in request.form.getlist("v") if v and v.strip()]
-    sources = _replay_recording_sources(limit=120, include_path=True)
-
-    chosen: list[dict[str, Any]] = []
-    if mode == "unanalyzed":
-        chosen = [s for s in sources if not s["analyzed"]]
-    elif mode == "upgrade":
-        chosen = [s for s in sources if (not s["analyzed"]) or s["needs_upgrade"]]
-    elif mode == "all":
-        chosen = list(sources)
-    else:
-        by_id = {s["id"]: s for s in sources}
-        for rid in picked_ids:
-            if rid in by_id:
-                chosen.append(by_id[rid])
-
-    if not chosen:
-        resp = jsonify({"ok": False, "error": "没有符合条件的录像需要分析。"})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 400
-
-    items: list[dict[str, Any]] = []
-    for s in chosen:
-        path = s.get("path")
-        if not isinstance(path, Path) or not _video_visible_fast(path):
-            continue
-        holds, map_hint = _match_context_for_video(path)
-        items.append({
-            "v": s["id"],
-            "path": path,
-            "title": f"{s['title']} · {s['when']}",
-            "weapon_holds": holds,
-            "base_dir": DATA_DIR,
-            "map_slug": map_hint,
-        })
-    if not items:
-        resp = jsonify({"ok": False, "error": "所选录像不可用或已被移除。"})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 404
-    _, status_code, body = _replay_analyze_mgr.enqueue_batch(items)
-    resp = jsonify(body)
-    resp.headers["Cache-Control"] = "no-store"
-    return resp, status_code
-
-
-@bp.get("/recordings/replay/batch/status")
-def replay_batch_status():
-    """轮询串行批量离线分析队列的实时总进度与明细结果"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    resp = jsonify({"ok": True, **_replay_analyze_mgr.batch_snapshot()})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.post("/recordings/replay/batch/cancel")
-def replay_batch_cancel():
-    """停止批量队列中尚未开始的任务 保留正在分析的当前局与已完成结果"""
-    if not secrets.compare_digest(request.form.get("token", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    resp = jsonify(_replay_analyze_mgr.cancel_batch())
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-def _build_current_replay_report() -> dict[str, Any]:
-    raw_limit = (request.args.get("limit") or "20").strip()
-    try:
-        limit_val = max(0, min(200, int(raw_limit)))
-    except ValueError:
-        limit_val = 20
-    map_f = (request.args.get("map") or "").strip()
-    legend_f = (request.args.get("legend") or "").strip()
-    source_f = (request.args.get("source") or "").strip()
-    recs = _replay_recording_sources(limit=200, include_path=True)
-    entries_all = replay_report.collect_sealed_replays(recs, base_dir=DATA_DIR, include_by_match=True)
-    return replay_report.build_multi_match_report(
-        entries_all,
-        limit=limit_val,
-        map_filter=map_f,
-        legend_filter=legend_f,
-        source_filter=source_f,
-    )
-
-
-@bp.route("/recordings/replay/report")
-def replay_report_page():
-    """多局复盘总览报告页 聚合已封存复盘并支持导出"""
-    report = _build_current_replay_report()
-    return render_template("recordings_replay_report.html", report=report)
-
-
-@bp.get("/recordings/replay/report/data")
-def replay_report_data():
-    """返回多局复盘聚合报告 JSON 数据"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    resp = jsonify({"ok": True, "report": _build_current_replay_report()})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.get("/recordings/replay/report/export")
-def replay_report_export():
-    """导出多局复盘总览报告为 Markdown 或独立 HTML 文件"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    fmt = (request.args.get("format") or "html").strip().lower()
-    report = _build_current_replay_report()
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
-    if fmt == "md":
-        body = replay_report.render_report_markdown(report)
-        filename = f"evo-replay-report-{stamp}.md"
-        mime = "text/markdown; charset=utf-8"
-    else:
-        body = replay_report.render_report_html(report)
-        filename = f"evo-replay-report-{stamp}.html"
-        mime = "text/html; charset=utf-8"
-    resp = Response(body, mimetype=mime)
-    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.route("/recordings/replay/latest")
-def replay_latest():
-    """仅返回明确已封存的上一局赛后复盘 绝不暴露进行中的对局。"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    data = replay_analysis.load_latest_replay()
-    resp = jsonify({"ok": data is not None, "replay": data})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.route("/recordings/replay/by-match")
-def replay_by_match():
-    """按战绩 match_id 读取对应的已封存赛后全景复盘（零 evo.db 改动，无录像对局也能直达）。"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    mid = request.args.get("match_id", type=int)
-    if not mid or mid <= 0:
-        abort(400)
-    data = replay_analysis.load_replay_by_match_id(mid, base_dir=DATA_DIR)
-    if data is None:
-        abort(404)
-    resp = jsonify({"ok": True, "replay": data, "match_id": mid})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.route("/recordings/replay/fixture")
-def replay_fixture():
-    """开发联调接口：从 EVO_REPLAY_FIXTURES_DIR 读取单个已封存 .replay.json 样板。"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    name = (request.args.get("name") or "").strip()
-    data = replay_analysis.load_dev_fixture(name)
-    if data is None:
-        abort(404)
-    resp = jsonify({"ok": True, "replay": data, "fixture": name})
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@bp.route("/recordings/replay/map-image")
-def replay_map_image():
-    """可选本地底图接口：仅从 DATA_DIR/maps/<slug>.{webp,png,jpg} 读取，缺失返回 404 由前端网格降级。"""
-    if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
-        abort(403)
-    slug = (request.args.get("slug") or "").strip()
-    img = replay_analysis.find_map_backdrop(slug, DATA_DIR)
-    if img is None:
-        abort(404)
-    mime = {".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg"}.get(img.suffix.lower(), "image/png")
-    return send_file(img, mimetype=mime, max_age=3600, conditional=True)
-
-
-def _legend_catalog():
-    """返回面板传奇头像映射（支持中文名与英文 slug 双向查找）供赛后地图悬停卡片使用。"""
-    catalog = {}
-    for zh_name, rel_path in LEGEND_ICONS.items():
-        url = url_for("static", filename=rel_path)
-        entry = {"name": zh_name, "url": url}
-        catalog[zh_name] = entry
-        slug = Path(rel_path).stem.lower()
-        catalog[slug] = entry
-        catalog[slug.replace("_", " ")] = entry
-        catalog[slug.replace("_", "")] = entry
-    return catalog
-
-
-@bp.route("/recordings/replay/view")
-def replay_view():
-    """独立对局复盘页：支持上一局、按 match_id 关联的对局、自由选择本机整局录像，以及可选开发测试样例。"""
-    fixtures = replay_analysis.list_dev_fixtures()
-    has_latest = replay_analysis.load_latest_replay() is not None
-    local_recordings = _replay_recording_sources()
-    has_model = crnn_runtime.resolve_model_path() is not None
-    picked = (request.args.get("fixture") or "").strip()
-    if picked and not any(f["name"] == picked for f in fixtures):
-        picked = ""
-    picked_match_id = request.args.get("match_id", type=int)
-    if picked_match_id and replay_analysis.load_replay_by_match_id(picked_match_id, base_dir=DATA_DIR) is None:
-        picked_match_id = None
-    picked_video = (request.args.get("v") or "").strip()
-    if picked_video and not any(r["id"] == picked_video for r in local_recordings):
-        picked_video = ""
-    return render_template(
-        "recordings_replay.html",
-        fixtures=fixtures,
-        has_latest=has_latest,
-        has_model=has_model,
-        local_recordings=local_recordings,
-        picked_fixture=picked,
-        picked_match_id=picked_match_id or "",
-        picked_video=picked_video,
-        legend_catalog=_legend_catalog(),
-    )
+import panel_replay_routes
+panel_replay_routes.register(bp)
+_match_context_for_video = panel_replay_routes._match_context_for_video
+_weapon_holds_for_video = panel_replay_routes._weapon_holds_for_video
+_ReplayAnalyzeManager = panel_replay_routes._ReplayAnalyzeManager
+_replay_analyze_mgr = panel_replay_routes._replay_analyze_mgr
+_probe_replay_sidecar_info = panel_replay_routes._probe_replay_sidecar_info
+_probe_replay_sidecar_brief = panel_replay_routes._probe_replay_sidecar_brief
+_replay_recording_sources = panel_replay_routes._replay_recording_sources
+_build_current_replay_report = panel_replay_routes._build_current_replay_report
+_legend_catalog = panel_replay_routes._legend_catalog
+replay_data = panel_replay_routes.replay_data
+replay_sources = panel_replay_routes.replay_sources
+replay_analyze = panel_replay_routes.replay_analyze
+replay_analyze_start = panel_replay_routes.replay_analyze_start
+replay_analyze_status = panel_replay_routes.replay_analyze_status
+replay_batch_start = panel_replay_routes.replay_batch_start
+replay_batch_status = panel_replay_routes.replay_batch_status
+replay_batch_cancel = panel_replay_routes.replay_batch_cancel
+replay_report_page = panel_replay_routes.replay_report_page
+replay_report_data = panel_replay_routes.replay_report_data
+replay_report_export = panel_replay_routes.replay_report_export
+replay_latest = panel_replay_routes.replay_latest
+replay_by_match = panel_replay_routes.replay_by_match
+replay_fixture = panel_replay_routes.replay_fixture
+replay_map_image = panel_replay_routes.replay_map_image
+replay_view = panel_replay_routes.replay_view
 
 
 def _delete_video(video):
     _clear_thumb_failed(video)
     recording_waveform.delete_cache(video, DATA_DIR)
     video.unlink()
-    for extra in (video.with_suffix(".json"), video.with_suffix(".jpg"), replay_analysis.replay_path_for_video(video)):
+    for extra in (video.with_suffix(".json"), video.with_suffix(".jpg"), video.with_name(video.stem + replay_io.REPLAY_SUFFIX), video.with_name(video.stem + replay_io.REPLAY_GZ_SUFFIX)):
         try:
             extra.unlink(missing_ok=True)
         except OSError:

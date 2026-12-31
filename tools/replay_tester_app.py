@@ -13,7 +13,6 @@ import secrets
 import shutil
 import socket
 import stat
-import subprocess
 import sys
 import threading
 import time
@@ -58,10 +57,11 @@ sys.path.insert(0, str(RUNTIME_DIR / "code"))
 
 import cv2
 from flask import Flask, Response, abort, jsonify, request, send_file
-from werkzeug.http import http_date, parse_date, parse_etags
+from werkzeug.http import http_date
 
 import crnn_runtime
 import replay_analysis
+import replay_io
 import replay_report
 
 cv2.setNumThreads(1)
@@ -115,6 +115,26 @@ def _save_index(items: list[dict[str, Any]]) -> None:
     tmp.replace(INDEX_FILE)
 
 
+MAX_EXPORTED_REPORTS = 50
+
+
+def _prune_old_reports(keep: int = MAX_EXPORTED_REPORTS) -> None:
+    """按修改时间清理过期导出报告 仅保留最近若干份避免目录膨胀"""
+    if not REPORTS_DIR.is_dir():
+        return
+    for suffix in ("_report.html", "_report.md", ".replay.json.gz", ".replay.json"):
+        files = sorted(
+            (p for p in REPORTS_DIR.iterdir() if p.is_file() and p.name.endswith(suffix)),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in files[keep:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+
 def _export_single_reports(entry: dict[str, Any], payload: dict[str, Any]) -> tuple[str, str]:
     """将单局分析结果同步导出独立 HTML 与 Markdown 到 reports 目录"""
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -142,10 +162,11 @@ def _export_single_reports(entry: dict[str, Any], payload: dict[str, Any]) -> tu
     report = replay_report.build_multi_match_report([rep_entry], limit=1)
     html_name = f"{stem}_{stamp}_report.html"
     md_name = f"{stem}_{stamp}_report.md"
-    json_name = f"{stem}_{stamp}.replay.json"
+    gz_name = f"{stem}_{stamp}.replay.json.gz"
     (REPORTS_DIR / html_name).write_text(replay_report.render_report_html(report), encoding="utf-8")
     (REPORTS_DIR / md_name).write_text(replay_report.render_report_markdown(report), encoding="utf-8")
-    replay_analysis.atomic_write_json(REPORTS_DIR / json_name, payload)
+    replay_io.atomic_write_replay(REPORTS_DIR / gz_name, payload, compress=True, base_dir=ISOLATED_DATA)
+    _prune_old_reports()
     return html_name, md_name
 
 
@@ -253,8 +274,8 @@ class _TesterQueue:
                     base_dir=ISOLATED_DATA,
                     progress_cb=_prog,
                 )
-                replay_file = REPLAY_STORE / f"{task['id']}.replay.json"
-                replay_analysis.atomic_write_json(replay_file, payload)
+                replay_file = REPLAY_STORE / f"{task['id']}.replay.json.gz"
+                replay_io.atomic_write_replay(replay_file, payload, compress=True, base_dir=ISOLATED_DATA)
                 summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
                 pressure = payload.get("pressure") if isinstance(payload.get("pressure"), dict) else {}
                 entry = {
@@ -756,6 +777,8 @@ thead th{{color:var(--muted);font-size:12px;}}
     </div>
   </div>
 </div>
+<script src="/static/replay_spatial_model.js"></script>
+<script src="/static/replay_map_renderer.js"></script>
 <script src="/static/replay_tactical_map.js"></script>
 <script src="/static/replay_combat_chart.js"></script>
 <script>
@@ -892,6 +915,8 @@ video{{width:100%;border-radius:10px;background:#000;display:block;}}
     <section class="card rpage-map-card"><div id="tw-map"></div></section>
   </div>
 </div>
+<script src="/static/replay_spatial_model.js"></script>
+<script src="/static/replay_map_renderer.js"></script>
 <script src="/static/replay_tactical_map.js"></script>
 <script src="/static/replay_combat_chart.js"></script>
 <script>

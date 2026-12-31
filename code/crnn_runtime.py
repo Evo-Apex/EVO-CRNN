@@ -60,6 +60,7 @@ FIELD_ALLOWED_CHARS: dict[str, str] = {
     "integer": "0123456789",
     "players": "0123456789?",
     "rp_delta": "0123456789+-",
+    "xp_signed": "0123456789+-",
     "kda": "0123456789/",
     "duration": "0123456789:",
     "ring_clock": "0123456789:",
@@ -70,7 +71,8 @@ FIELD_ALLOWED_CHARS: dict[str, str] = {
 FIELD_GRAMMAR_RE: dict[str, re.Pattern[str]] = {
     "integer": re.compile(r"^(?:0|[1-9]\d{0,4})$"),
     "players": re.compile(r"^(?:0|[1-9]\d?|\?)$"),
-    "rp_delta": re.compile(r"^(?:0|[+-]?[1-9]\d{0,3})$"),
+    "rp_delta": re.compile(r"^(?:0|[+-][1-9]\d{0,3})$"),
+    "xp_signed": re.compile(r"^(?:0|[+-]?[1-9]\d{0,3})$"),
     "kda": re.compile(r"^(?:0|[1-9]\d?)/(?:0|[1-9]\d?)/(?:0|[1-9]\d?)$"),
     "duration": re.compile(r"^(?:0|[1-9]\d?):[0-5]\d$"),
     "ring_clock": re.compile(r"^(?:[0-5]\d|\d):[0-5]\d$"),
@@ -89,15 +91,15 @@ def field_kind_for_name(field: str | None) -> str:
     f = str(field)
     if f in ("players", "players_left"):
         return "players"
+    if f in ("rp_delta", "xp_rp_shown"):
+        return "rp_delta"
     if f in (
-        "rp_delta",
-        "xp_rp_shown",
         "xp_combat_total",
         "xp_bonus_total",
         "xp_placement_total",
         "xp_entry_fee",
     ):
-        return "rp_delta"
+        return "xp_signed"
     if f.endswith("_kda") or f == "kda":
         return "kda"
     if f.endswith("_survival_time") or f == "survival_time":
@@ -1003,10 +1005,50 @@ _CANONICAL_FIELD_MAP = {
     "damage": "damage",
     "rp_delta": "rp_delta",
 }
+_MIN_PATCH_STD = 0.5
+_KP_MIN_SPACING = 24
+_KP_ORDER = ("skull", "handshake", "participation")
+_RP_COLOR_FALLBACK_THRESHOLD = 0.70
+
+
+def _match_template_guarded(
+    search: np.ndarray,
+    template: np.ndarray,
+    min_std: float = _MIN_PATCH_STD,
+) -> tuple[float, tuple[int, int]]:
+    """带积分图局部方差门控的模板匹配 拦截纯黑或纯色区域虚假高分"""
+    th, tw = template.shape[:2]
+    if th > search.shape[0] or tw > search.shape[1]:
+        return -1.0, (0, 0)
+    result = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
+    s64 = search.astype(np.float64)
+    ii = cv2.integral(s64)
+    ii2 = cv2.integral(s64 * s64)
+    h_out, w_out = result.shape
+    area = float(th * tw)
+    win_sum = (
+        ii[th : th + h_out, tw : tw + w_out]
+        - ii[:h_out, tw : tw + w_out]
+        - ii[th : th + h_out, :w_out]
+        + ii[:h_out, :w_out]
+    )
+    win_sq = (
+        ii2[th : th + h_out, tw : tw + w_out]
+        - ii2[:h_out, tw : tw + w_out]
+        - ii2[th : th + h_out, :w_out]
+        + ii2[:h_out, :w_out]
+    )
+    var = np.maximum(0.0, win_sq / area - (win_sum / area) ** 2)
+    valid = var >= (min_std * min_std)
+    if not np.any(valid):
+        return -1.0, (0, 0)
+    masked = np.where(valid, result, -1.0)
+    _, max_score, _, max_loc = cv2.minMaxLoc(masked)
+    return float(max_score), (int(max_loc[0]), int(max_loc[1]))
 
 
 class CanonicalHudCropper:
-    """585x120 规范画布 + 6 图标梯度锚点裁剪器 与 EVO-CRNN 训练分布严格对齐。"""
+    """585x120 规范画布与六图标梯度锚点裁剪器 兼容排位 匹配 外卡与自定义模式"""
 
     def __init__(self, assets_dir: Path | None = None, *, dynamic_remaining_squads: bool = True) -> None:
         root = Path(assets_dir) if assets_dir is not None else (CONFIG_DIR / "crnn_hud")
@@ -1024,7 +1066,9 @@ class CanonicalHudCropper:
         self.blur_ksize = int(matcher.get("blur_ksize", 7))
         self.sobel_ksize = int(matcher.get("sobel_ksize", 3))
         self._templates: dict[str, list[np.ndarray]] = {}
+        self._anchor_map: dict[str, dict[str, Any]] = {}
         for anchor in self.cfg["anchors"]:
+            self._anchor_map[anchor["name"]] = anchor
             imgs: list[np.ndarray] = []
             for rel in anchor["templates"]:
                 tp = root / rel
@@ -1033,6 +1077,125 @@ class CanonicalHudCropper:
                 if tpl is not None:
                     imgs.append(tpl.astype(np.float32))
             self._templates[anchor["name"]] = imgs
+
+    def _color_feature_roi(self, bgr_roi: np.ndarray) -> np.ndarray:
+        """计算小区域三通道最大梯度幅值 捕获等亮度红蓝色彩边界"""
+        mags = []
+        for ch in range(3):
+            plane = cv2.GaussianBlur(bgr_roi[:, :, ch], (self.blur_ksize, self.blur_ksize), 0)
+            dx = cv2.Sobel(plane, cv2.CV_32F, 1, 0, ksize=self.sobel_ksize)
+            dy = cv2.Sobel(plane, cv2.CV_32F, 0, 1, ksize=self.sobel_ksize)
+            mags.append(cv2.magnitude(dx, dy))
+        return np.maximum(np.maximum(mags[0], mags[1]), mags[2])
+
+    def _match_roi_templates(self, name: str, roi: np.ndarray, sx1: int, sy1: int) -> tuple[float, tuple[int, int]]:
+        best_score = -1.0
+        best_xy = (sx1, sy1)
+        for tpl in self._templates.get(name, ()):
+            th, tw = tpl.shape[:2]
+            if roi.shape[0] < th or roi.shape[1] < tw:
+                continue
+            if float(tpl.std()) < 1e-6:
+                continue
+            max_val, max_loc = _match_template_guarded(roi, tpl)
+            if max_val > best_score:
+                best_score = float(max_val)
+                best_xy = (sx1 + int(max_loc[0]), sy1 + int(max_loc[1]))
+        return best_score, best_xy
+
+    def _detect_anchors(
+        self,
+        feat: np.ndarray,
+        canonical_bgr: np.ndarray | None = None,
+    ) -> dict[str, tuple[int, int, float]]:
+        canvas_h, canvas_w = feat.shape[:2]
+        standard_hud = canvas_w >= 400 and "player" in self._anchor_map
+        priority_names = ("player", "rp", "damage")
+        ordered: list[dict[str, Any]] = [
+            self._anchor_map[name] for name in priority_names if name in self._anchor_map
+        ]
+        ordered.extend(a for a in self.cfg["anchors"] if a["name"] not in priority_names)
+
+        # 保存全部候选最优位姿与接受标记 供后续辅助阈值与击杀行左到右排布校验
+        raw_det: dict[str, list[Any]] = {}
+        for anchor in ordered:
+            name = anchor["name"]
+            sx1, sy1, sx2, sy2 = (int(v) for v in anchor["search_box"])
+            if standard_hud:
+                p_info = raw_det.get("player")
+                px = int(p_info[0]) if (p_info is not None and p_info[3]) else None
+                d_info = raw_det.get("damage")
+                dx = int(d_info[0]) if (d_info is not None and d_info[3]) else None
+                if name == "damage" and px is not None:
+                    sx1 = max(sx1, px - 135)
+                    sx2 = min(sx2, px + 45)
+                elif name in _KP_ORDER:
+                    if dx is not None:
+                        sx2 = min(sx2, dx - 6)
+                    elif px is not None:
+                        sx2 = min(sx2, px - 45)
+
+            sx1 = max(0, min(sx1, canvas_w - 1))
+            sy1 = max(0, min(sy1, canvas_h - 1))
+            sx2 = max(sx1 + 1, min(sx2, canvas_w))
+            sy2 = max(sy1 + 1, min(sy2, canvas_h))
+            roi = feat[sy1:sy2, sx1:sx2]
+            best_score, best_xy = self._match_roi_templates(name, roi, sx1, sy1)
+            # 排位分灰度匹配偏弱时对小框启用三通道色差梯度兜底 防止红粉字压蓝底消隐
+            if (
+                name == "rp"
+                and canonical_bgr is not None
+                and canonical_bgr.ndim == 3
+                and canonical_bgr.shape[2] >= 3
+                and best_score < _RP_COLOR_FALLBACK_THRESHOLD
+            ):
+                color_roi = self._color_feature_roi(canonical_bgr[sy1:sy2, sx1:sx2])
+                c_score, c_xy = self._match_roi_templates(name, color_roi, sx1, sy1)
+                if c_score > best_score:
+                    best_score, best_xy = c_score, c_xy
+            accepted = best_score >= float(anchor["min_score"])
+            raw_det[name] = [best_xy[0], best_xy[1], best_score, accepted]
+
+        # 仅当全部辅助锚点命中且满足左到右最小间距时放宽参与分图标阈值
+        for anchor in self.cfg["anchors"]:
+            name = anchor["name"]
+            det = raw_det.get(name)
+            if det is None or det[3]:
+                continue
+            assist_min = anchor.get("assisted_min_score")
+            assist_by = anchor.get("assisted_by") or ()
+            if assist_min is None or not assist_by:
+                continue
+            if float(det[2]) < float(assist_min):
+                continue
+            if all(raw_det.get(a) is not None and raw_det[a][3] for a in assist_by):
+                if name == "participation" and standard_hud:
+                    if any(int(raw_det[a][0]) + _KP_MIN_SPACING > int(det[0]) for a in assist_by):
+                        continue
+                det[3] = True
+
+        # 击杀行三图标严格自左向右排列 重叠或逆序时保留高置信度锚点
+        if standard_hud:
+            for i in range(len(_KP_ORDER)):
+                da = raw_det.get(_KP_ORDER[i])
+                if da is None or not da[3]:
+                    continue
+                for j in range(i + 1, len(_KP_ORDER)):
+                    db = raw_det.get(_KP_ORDER[j])
+                    if db is None or not db[3]:
+                        continue
+                    if int(da[0]) + _KP_MIN_SPACING > int(db[0]):
+                        if float(da[2]) >= float(db[2]):
+                            db[3] = False
+                        else:
+                            da[3] = False
+                            break
+
+        return {
+            anchor["name"]: (int(raw_det[anchor["name"]][0]), int(raw_det[anchor["name"]][1]), float(raw_det[anchor["name"]][2]))
+            for anchor in self.cfg["anchors"]
+            if anchor["name"] in raw_det and raw_det[anchor["name"]][3]
+        }
 
     def crop_strip(self, strip_bgr: np.ndarray) -> dict[str, np.ndarray]:
         if strip_bgr is None or strip_bgr.size == 0:
@@ -1051,29 +1214,7 @@ class CanonicalHudCropper:
         dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=self.sobel_ksize)
         feat = cv2.magnitude(dx, dy)
 
-        anchors_hit: dict[str, tuple[int, int, float]] = {}
-        for anchor in self.cfg["anchors"]:
-            name = anchor["name"]
-            sx1, sy1, sx2, sy2 = anchor["search_box"]
-            sx1, sy1 = max(0, sx1), max(0, sy1)
-            sx2, sy2 = min(self.width, sx2), min(self.height, sy2)
-            roi = feat[sy1:sy2, sx1:sx2]
-            best_score = -1.0
-            best_xy = (0, 0)
-            for tpl in self._templates.get(name, ()):
-                th, tw = tpl.shape[:2]
-                if roi.shape[0] < th or roi.shape[1] < tw:
-                    continue
-                res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
-                _, max_val, _, max_loc = cv2.minMaxLoc(res)
-                if max_val > best_score:
-                    best_score = float(max_val)
-                    best_xy = (sx1 + int(max_loc[0]), sy1 + int(max_loc[1]))
-            thresh = float(anchor["min_score"])
-            if "assisted_by" in anchor and any(a in anchors_hit for a in anchor["assisted_by"]):
-                thresh = float(anchor.get("assisted_min_score", thresh))
-            if best_score >= thresh:
-                anchors_hit[name] = (best_xy[0], best_xy[1], best_score)
+        anchors_hit = self._detect_anchors(feat, canonical_bgr=canonical)
 
         crops: dict[str, np.ndarray] = {}
         locate_squads = None

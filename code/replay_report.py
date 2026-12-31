@@ -6,11 +6,10 @@ from datetime import datetime
 import html as html_lib
 import json
 from pathlib import Path
+import statistics
 from typing import Any, Sequence
 
-import numpy as np
-
-import replay_analysis
+import replay_io
 import replay_pressure
 
 _RING_STRATEGY_ORDER: tuple[tuple[str, str], ...] = (
@@ -37,13 +36,13 @@ _SOURCE_LABELS: dict[str, str] = {
 def _median_or_none(vals: Sequence[float]) -> float | None:
     if not vals:
         return None
-    return round(float(np.median(np.asarray(vals, dtype=np.float64))), 2)
+    return round(float(statistics.median(vals)), 2)
 
 
 def _mean_or_none(vals: Sequence[float], digits: int = 1) -> float | None:
     if not vals:
         return None
-    return round(float(np.mean(np.asarray(vals, dtype=np.float64))), digits)
+    return round(float(sum(vals) / len(vals)), digits)
 
 
 def _rate_or_none(num: int, den: int) -> float | None:
@@ -117,7 +116,7 @@ def collect_sealed_replays(
         vpath = rec.get("path")
         if not isinstance(vpath, Path):
             continue
-        sidecar = replay_analysis.replay_path_for_video(vpath)
+        sidecar = replay_io.replay_path_for_video(vpath)
         if not sidecar.is_file():
             continue
         try:
@@ -126,7 +125,10 @@ def collect_sealed_replays(
             continue
         if r_sidecar in seen_paths:
             continue
-        data = replay_analysis.load_replay_file(sidecar)
+        data = replay_io.load_replay_summary(
+            sidecar,
+            base_dir=base_dir,
+        )
         if not isinstance(data, dict):
             continue
         seen_paths.add(r_sidecar)
@@ -153,8 +155,8 @@ def collect_sealed_replays(
         })
 
     if include_by_match:
-        idx_dir = replay_analysis.by_match_dir(base_dir)
-        root_dir = replay_analysis.replays_root(base_dir)
+        idx_dir = replay_io.by_match_dir(base_dir)
+        root_dir = replay_io.replays_root(base_dir)
         if idx_dir.is_dir():
             for idx_file in sorted(idx_dir.glob("*.json"), reverse=True):
                 try:
@@ -169,7 +171,10 @@ def collect_sealed_replays(
                 target = (root_dir / rel).resolve()
                 if target.parent != root_dir.resolve() or target in seen_paths or not target.is_file():
                     continue
-                data = replay_analysis.load_replay_file(target)
+                data = replay_io.load_replay_summary(
+                    target,
+                    base_dir=base_dir,
+                )
                 if not isinstance(data, dict):
                     continue
                 seen_paths.add(target)
@@ -584,13 +589,13 @@ def build_multi_match_report(
     }
 
     overview_block = {
-        "avg_damage": int(round(float(np.mean(dmgs)))) if dmgs else None,
+        "avg_damage": int(round(sum(dmgs) / len(dmgs))) if dmgs else None,
         "total_damage": int(round(sum(dmgs))) if dmgs else 0,
         "total_damage_taken": tot_taken_for_trade if tot_taken_for_trade > 0 else None,
         "overall_trade_ratio": round(tot_dealt_for_trade / tot_taken_for_trade, 2) if tot_taken_for_trade > 0 else None,
         "avg_fights": _mean_or_none(fight_counts, digits=1),
         "total_fights": tot_fights,
-        "avg_fight_damage": int(round(float(np.mean(fight_dmgs)))) if fight_dmgs else None,
+        "avg_fight_damage": int(round(sum(fight_dmgs) / len(fight_dmgs))) if fight_dmgs else None,
         "productive_fight_rate": _rate_or_none(tot_prod_fights, tot_fights),
         "total_kills": int(round(sum(kills_list))) if kills_list else 0,
         "avg_kills": _mean_or_none(kills_list, digits=1),

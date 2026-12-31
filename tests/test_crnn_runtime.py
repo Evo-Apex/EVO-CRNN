@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import tempfile
@@ -156,6 +155,51 @@ class TestCrnnRuntime(unittest.TestCase):
         box = locate_remaining_squads_bbox(blank, 340, 20, default_bbox=(-220, -3, -174, 28))
         self.assertEqual(box, (120, 17, 166, 48))
 
+    def test_hud_cropper_c5a5635_three_guards(self):
+        cropper = cr.CanonicalHudCropper()
+        anchors = {a["name"]: a for a in cropper.cfg["anchors"]}
+        self.assertEqual(anchors["player"]["search_box"], [250, 0, 520, 52])
+        self.assertEqual(anchors["skull"]["search_box"], [0, 50, 290, 110])
+        self.assertEqual(anchors["handshake"]["search_box"], [35, 50, 360, 110])
+        self.assertEqual(anchors["damage"]["search_box"], [220, 50, 510, 110])
+        # 纯黑和纯红零方差画面必须被积分图方差门控拦截 零误报锚点
+        for fill in ((0, 0, 0), (15, 20, 180), (200, 200, 200)):
+            flat = np.full((120, 585, 3), fill, dtype=np.uint8)
+            self.assertEqual(cropper.crop_strip(flat), {})
+        # _match_template_guarded 对零方差搜索区必须返回 -1.0
+        tpl = np.array([[0.0, 10.0], [10.0, 0.0]], dtype=np.float32)
+        flat_feat = np.full((20, 40), 5.0, dtype=np.float32)
+        score, _ = cr._match_template_guarded(flat_feat, tpl)
+        self.assertLess(score, 0.0)
+
+    def test_hud_cropper_4caa183_rp_sign_and_damage_right(self):
+        cropper = cr.CanonicalHudCropper()
+        anchors = {a["name"]: a for a in cropper.cfg["anchors"]}
+        fields = {f["name"]: f for f in cropper.cfg["fields"]}
+        self.assertAlmostEqual(float(anchors["player"]["min_score"]), 0.74, places=2)
+        self.assertEqual(fields["damage"]["bbox"], [39, -6, 120, 31])
+        # rp_delta 与 xp_rp_shown 非零强制显式正负号 xp_combat_total 走 xp_signed 允许裸正数
+        self.assertEqual(cr.field_kind_for_name("rp_delta"), "rp_delta")
+        self.assertEqual(cr.field_kind_for_name("xp_rp_shown"), "rp_delta")
+        self.assertEqual(cr.field_kind_for_name("xp_combat_total"), "xp_signed")
+        self.assertFalse(cr._grammar_valid("rp_delta", "53"))
+        self.assertTrue(cr._grammar_valid("rp_delta", "-53"))
+        self.assertTrue(cr._grammar_valid("rp_delta", "+24"))
+        self.assertTrue(cr._grammar_valid("rp_delta", "0"))
+        self.assertTrue(cr._grammar_valid("xp_signed", "53"))
+        # 三通道色差梯度兜底在纯等亮度红蓝交界处可产出非零梯度
+        roi = np.zeros((40, 80, 3), dtype=np.uint8)
+        roi[:, :40] = (180, 60, 60)
+        roi[:, 40:] = (60, 60, 180)
+        cfeat = cropper._color_feature_roi(roi)
+        self.assertGreater(float(cfeat.max()), 10.0)
+
+
+def main() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCrnnRuntime)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(main())

@@ -1567,6 +1567,107 @@ class TestPostMatchReplay(unittest.TestCase):
         eff = ra._classify_true_skydive_mask(steps, [True, False, True, True], min_mid_skydive_sec=6.0)
         self.assertEqual(eff, [True, False, False, False])
 
+    def test_resource_governor_turbo_eco_hysteresis(self):
+        import replay_governor as rg
+
+        state = {"apex": False}
+        gov = rg.AnalyzeResourceGovernor(
+            detector=lambda: state["apex"],
+            recover_delay_sec=5.0,
+            cpu_count=16,
+        )
+        p0 = gov.current_profile(duration_sec=840.0)
+        self.assertEqual(p0.power_mode, rg.MODE_TURBO)
+        self.assertEqual(p0.label, "高速解析")
+        self.assertGreaterEqual(p0.shards, 4)
+        self.assertEqual(p0.high_freq_hz, 20.0)
+
+        # 游戏拉起零秒切换低占用模式
+        state["apex"] = True
+        p1 = gov.refresh_once(now=100.0)
+        self.assertEqual(p1.power_mode, rg.MODE_ECO)
+        self.assertEqual(p1.label, "低占用模式")
+        self.assertFalse(p1.allow_hwaccel)
+        self.assertEqual(p1.high_freq_hz, 10.0)
+
+        # 退出游戏后 4 秒内仍保持防抖低占用 满 5 秒才恢复高速解析
+        state["apex"] = False
+        p2 = gov.refresh_once(now=104.0)
+        self.assertEqual(p2.power_mode, rg.MODE_ECO)
+        p3 = gov.refresh_once(now=105.1)
+        self.assertEqual(p3.power_mode, rg.MODE_TURBO)
+        self.assertEqual(p3.label, "高速解析")
+
+    def test_replay_io_gzip_columnar_summary_index_and_legacy_compat(self):
+        import replay_io as rio
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            vid = base / "match_demo.mp4"
+            vid.write_bytes(b"mp4")
+            legacy_p = base / "match_demo.replay.json"
+            payload = {
+                "schema_version": rio.SCHEMA_VERSION,
+                "sealed": True,
+                "source": "offline_video",
+                "duration": 60.0,
+                "map_slug": "e_district",
+                "map_label": "电力区域",
+                "summary": {"final_damage": 640, "fights_count": 3, "has_trajectory": True},
+                "samples": [
+                    {"t": float(i) * 0.5, "damage": i * 10, "minimap_xy": [0.41234, 0.51234], "minimap_state": "locked"}
+                    for i in range(120)
+                ],
+                "fights": [],
+                "events": [],
+                "segments": [],
+            }
+            # 模拟旧未压缩文件再覆盖升级为 gz 列式文件
+            rio.atomic_write_json(legacy_p, payload)
+            self.assertTrue(legacy_p.is_file())
+            self.assertIsNotNone(rio.load_replay_file(legacy_p))
+
+            gz_p = rio.atomic_write_replay(legacy_p, payload, compress=True, base_dir=base)
+            self.assertTrue(gz_p.name.endswith(rio.REPLAY_GZ_SUFFIX))
+            self.assertFalse(legacy_p.is_file())
+            self.assertEqual(rio.replay_path_for_video(vid), gz_p)
+
+            # 传入旧后缀路径也可透明回退读取 gz 并自动展开列式 samples
+            loaded = rio.load_replay_file(legacy_p)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(len(loaded["samples"]), 120)
+            self.assertEqual(loaded["samples"][-1]["damage"], 1190)
+
+            # 摘要索引命中校验且不含逐帧 samples
+            s_hit = rio.load_replay_summary(gz_p, base_dir=base)
+            self.assertIsNotNone(s_hit)
+            assert s_hit is not None
+            self.assertEqual(s_hit["summary"]["final_damage"], 640)
+            self.assertNotIn("samples", s_hit)
+
+    def test_sealed_buffer_jpeg_ram_diet(self):
+        import match_replay_buffer as mrb
+        import hud as hud_mod
+
+        buf = mrb.SealedMatchBuffer()
+        frame = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        frame[20:140, 1300:1885] = np.random.randint(0, 255, (120, 585, 3), dtype=np.uint8)
+        hud = hud_mod.Hud(engine=None)
+        ok = buf.record_tick(10.0, frame, hud, state="alive")
+        self.assertTrue(ok)
+        self.assertEqual(buf.buffered_ticks, 1)
+        tick = buf._ticks[0]
+        self.assertIsNone(tick["top_snip"])
+        self.assertIsInstance(tick["top_snip_jpg"], (bytes, bytearray))
+        self.assertLess(len(tick["top_snip_jpg"]), 120 * 585 * 3)
+
+
+def main() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPostMatchReplay)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(main())

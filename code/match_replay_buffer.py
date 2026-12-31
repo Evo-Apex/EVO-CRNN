@@ -17,6 +17,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
+import hud as hud_mod
 import layout
 import minimap_vo
 import replay_pressure
@@ -34,7 +35,6 @@ from replay_analysis import (
     FULLMAP_MIN_INTERVAL_SEC,
     LATEST_INDEX_NAME,
     MAX_FULLMAP_FRAMES,
-    MINIMAP_BGR_INTERVAL_SEC,
     MINIMAP_BGR_MAX_INTERVAL_SEC,
     MINIMAP_BGR_MIN_INTERVAL_SEC,
     REPLAY_SUFFIX,
@@ -48,7 +48,6 @@ from replay_analysis import (
     extract_fullmap_512_jpeg,
     extract_hud_field_crops,
     extract_minimap_96_bgr,
-    extract_minimap_96_gray,
     has_minimap_frame,
     is_fullmap_open,
     is_minimap_steady,
@@ -76,8 +75,9 @@ STATE_TO_SEG = {
     STATE_DEAD: "dead",
 }
 
-MAX_BUFFERED_TICKS = 480  # 单局 HUD 切片内存硬上限 约 6 MB
-MAX_MINIMAP_FRAMES = 1600  # 96x96 uint8 灰度小地图环形缓冲硬上限 约 14.1 MB
+MAX_BUFFERED_TICKS = 480  # 局内右上角条带以 JPEG 轻压缓存 480 帧约 3.5 MB
+MAX_MINIMAP_FRAMES = 1600  # 96x96 灰度小地图环形缓冲上限约 14.1 MB
+_SNIP_JPEG_QUALITY = 92
 MINIMAP_CRUISE_SEC = 1.0  # 平跑 1 Hz
 MINIMAP_COMBAT_SEC = 0.5  # 交战/HUD 变化后 8 秒内 2 Hz
 MINIMAP_COMBAT_BURST_SEC = 8.0
@@ -338,11 +338,30 @@ class SealedMatchBuffer:
                 # 满额后按偶数稀疏抽稀旧帧 保留整局头尾覆盖
                 self._ticks = self._ticks[::2]
 
+            # 将整张右上角条带压缩为轻量 JPEG 字节 大幅压低局内常驻内存
+            snip_jpg: bytes | None = None
+            snip_meta: dict[str, Any] | None = None
+            if top_snip is not None and getattr(top_snip, "img", None) is not None and top_snip.img.size:
+                ok_enc, buf_enc = cv2.imencode(".jpg", top_snip.img, [int(cv2.IMWRITE_JPEG_QUALITY), _SNIP_JPEG_QUALITY])
+                if ok_enc:
+                    snip_jpg = buf_enc.tobytes()
+                    snip_meta = {
+                        "box": top_snip.box,
+                        "base": top_snip.base,
+                        "x0": top_snip.x0,
+                        "y0": top_snip.y0,
+                        "sx": top_snip.sx,
+                        "custom": getattr(top_snip, "custom", False),
+                        "map": top_snip.map,
+                    }
+
             self._ticks.append(
                 {
                     "t": t_rel,
                     "segment_id": seg_id,
-                    "top_snip": top_snip,
+                    "top_snip": None if snip_jpg is not None else top_snip,
+                    "top_snip_jpg": snip_jpg,
+                    "top_snip_meta": snip_meta,
                     "clock_bgr": clock_bgr,
                     "ring_closing": ring_closing,
                     "ring_phase": ring_phase,
@@ -436,6 +455,22 @@ class SealedMatchBuffer:
             if engine is None:
                 continue
             snip = item.get("top_snip")
+            if snip is None and item.get("top_snip_jpg") is not None and hud is not None:
+                raw_jpg = np.frombuffer(item["top_snip_jpg"], dtype=np.uint8)
+                dec_img = cv2.imdecode(raw_jpg, cv2.IMREAD_COLOR)
+                meta = item.get("top_snip_meta") or {}
+                if dec_img is not None and dec_img.size:
+                    snip = hud_mod.Snip.__new__(hud_mod.Snip)
+                    snip.map = meta.get("map")
+                    snip.custom = bool(meta.get("custom", False))
+                    snip.sx = float(meta.get("sx", 1.0))
+                    snip.box = meta.get("box")
+                    snip.base = meta.get("base")
+                    snip.x0 = int(meta.get("x0", 0))
+                    snip.y0 = int(meta.get("y0", 0))
+                    snip.img = dec_img
+                    snip.regions = {}
+                    snip._thumb = None
             if hud is not None and snip is not None:
                 field_crops = extract_hud_field_crops(hud, snip)
                 for fname, crop in field_crops.items():

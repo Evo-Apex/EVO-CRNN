@@ -256,6 +256,73 @@
       return "trade";
     }
 
+    function unpackSamples(data) {
+      if (Array.isArray(data.samples)) return data.samples;
+      var sc = data.samples_col;
+      if (!sc || !Array.isArray(sc.cols) || !Array.isArray(sc.rows)) return [];
+      var out = [];
+      for (var i = 0; i < sc.rows.length; i++) {
+        var r = sc.rows[i];
+        if (!Array.isArray(r)) continue;
+        var obj = {};
+        var lim = Math.min(sc.cols.length, r.length);
+        for (var j = 0; j < lim; j++) {
+          if (r[j] != null) obj[sc.cols[j]] = r[j];
+        }
+        out.push(obj);
+      }
+      return out;
+    }
+
+    function mergeDamageSeries(samples, microSamples) {
+      var pts = [];
+      for (var i = 0; i < samples.length; i++) {
+        if (samples[i] && samples[i].damage != null) {
+          pts.push({ t: Number(samples[i].t) || 0, damage: Number(samples[i].damage) });
+        }
+      }
+      if (Array.isArray(microSamples) && microSamples.length) {
+        for (var j = 0; j < microSamples.length; j++) {
+          var m = microSamples[j];
+          if (m && m.damage != null && m.t != null) {
+            pts.push({ t: Number(m.t) || 0, damage: Number(m.damage) });
+          }
+        }
+        pts.sort(function (a, b) { return a.t - b.t; });
+      }
+      return pts;
+    }
+
+    function bucketCurveByPixel(rawPts, plotW) {
+      var maxBuckets = Math.max(120, Math.floor(plotW));
+      if (rawPts.length <= maxBuckets * 2) return rawPts;
+      var buckets = [];
+      var curPx = -1;
+      var bFirst = null, bMin = null, bMax = null, bLast = null;
+      function flush() {
+        if (!bFirst) return;
+        buckets.push(bFirst);
+        if (bMin && bMin !== bFirst && bMin !== bLast) buckets.push(bMin);
+        if (bMax && bMax !== bFirst && bMax !== bLast && bMax !== bMin) buckets.push(bMax);
+        if (bLast && bLast !== bFirst) buckets.push(bLast);
+      }
+      for (var i = 0; i < rawPts.length; i++) {
+        var pt = rawPts[i];
+        var px = Math.floor(pt.x);
+        if (px !== curPx) {
+          flush();
+          curPx = px;
+          bFirst = bMin = bMax = bLast = pt;
+        } else {
+          if (pt.y > bMin.y) bMin = pt;
+          if (pt.y < bMax.y) bMax = pt;
+          bLast = pt;
+        }
+      }
+      flush();
+      return buckets;
+    }
+
     function findDamageAt(samples, t) {
       if (!samples.length) return null;
       var last = null;
@@ -281,9 +348,10 @@
         tipEl.hidden = true;
         return;
       }
-      var samples = state.replay.samples || [];
+      var samples = unpackSamples(state.replay);
+      var dmgSeries = mergeDamageSeries(samples, state.replay.micro_samples);
       var fights = state.replay.fights || [];
-      var dmg = findDamageAt(samples, state.hoverT);
+      var dmg = findDamageAt(dmgSeries, state.hoverT);
       var lines = [];
       if (state.hoverEp) {
         var eTip = formatEpisodeTip(state.hoverEp);
@@ -318,7 +386,8 @@
       var dur = resolveDuration();
       if (!data || !canvas || !(dur > 0)) return;
 
-      var samples = Array.isArray(data.samples) ? data.samples : [];
+      var samples = unpackSamples(data);
+      var dmgSeries = mergeDamageSeries(samples, data.micro_samples);
       var fights = Array.isArray(data.fights) ? data.fights : [];
       var segments = Array.isArray(data.segments) ? data.segments : [];
       var events = Array.isArray(data.events) ? data.events : [];
@@ -380,8 +449,8 @@
 
       // 2. 水平参考线（0 / 50% / 100%）与纵轴微标
       var maxDmg = 100;
-      for (var i = 0; i < samples.length; i++) {
-        if ((samples[i].damage || 0) > maxDmg) maxDmg = Number(samples[i].damage);
+      for (var i = 0; i < dmgSeries.length; i++) {
+        if ((dmgSeries[i].damage || 0) > maxDmg) maxDmg = Number(dmgSeries[i].damage);
       }
       ctx.strokeStyle = cBorder;
       ctx.lineWidth = 1;
@@ -441,15 +510,15 @@
       }
       state.bars = bars;
 
-      // 4. 累计伤害阶梯曲线 + 浅渐变面积
-      var pts = [];
-      for (var k = 0; k < samples.length; k++) {
-        if (samples[k].damage == null) continue;
-        pts.push({
-          x: xOf(samples[k].t),
-          y: plotBottom - (Number(samples[k].damage) / maxDmg) * plotH
+      // 4. 累计伤害阶梯曲线 20Hz 微样本融合与像素级极值分桶确保 60fps 零锯齿
+      var rawPts = [];
+      for (var k = 0; k < dmgSeries.length; k++) {
+        rawPts.push({
+          x: xOf(dmgSeries[k].t),
+          y: plotBottom - (Number(dmgSeries[k].damage) / maxDmg) * plotH
         });
       }
+      var pts = bucketCurveByPixel(rawPts, plotW);
       if (pts.length) {
         var grad = ctx.createLinearGradient(0, padT, 0, plotBottom);
         grad.addColorStop(0, isLight ? "rgba(37, 99, 235, 0.18)" : "rgba(76, 154, 255, 0.22)");

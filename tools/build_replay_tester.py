@@ -6,12 +6,13 @@ import argparse
 import os
 from pathlib import Path
 import shutil
-import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 
 _EXCLUDE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache"})
 _PANEL_STATIC_KEEP = (
+    "replay_spatial_model.js",
+    "replay_map_renderer.js",
     "replay_tactical_map.js",
     "replay_combat_chart.js",
     "replay_layout_customizer.js",
