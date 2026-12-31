@@ -1,4 +1,4 @@
-"""Hermetic unit tests for zero-PyTorch in-match micro-HUD vitals, teammate spread, and diagnosis tags."""
+"""局内血甲 队友阵型与三秒死因速诊单元测试"""
 
 from __future__ import annotations
 
@@ -10,17 +10,15 @@ import unittest
 import cv2
 import numpy as np
 
-from preprocess.inmatch_micro_hud import (
+from replay.atlas import MapTrackPoint, load_map_calibration, resolve_map_calib
+from replay.diagnosis import build_death_diagnosis_tags
+from replay.minimap_vo import VoStep
+from replay.teammate_spread import (
     MinimapBlob,
-    SquadVitalsTick,
-    build_death_diagnosis_tags,
     extract_minimap_teammate_blobs_96,
-    extract_squad_vitals_1d,
     solve_teammate_spread_timeline,
-    solve_vitals_timeline,
 )
-from preprocess.map_register import MapTrackPoint, load_map_calibration, resolve_map_calib
-from preprocess.minimap_vo import VoStep
+from replay.vitals import SquadVitalsTick, extract_squad_vitals_1d, solve_vitals_timeline
 
 
 def _render_synthetic_hud_frame(
@@ -34,7 +32,7 @@ def _render_synthetic_hud_frame(
     mate2_swatch_bgr: tuple[int, int, int] = (75, 155, 195),
     red_flash: bool = False,
 ) -> np.ndarray:
-    """Render a synthetic 1920x1080 frame containing canonical bottom-left vitals and teammate swatches."""
+    """渲染含左下角五槽护甲血条与队友色标的合成测试帧"""
     frame = np.full((1080, 1920, 3), (34, 38, 42), dtype=np.uint8)
     # 自带暗衬底行
     frame[986:1022, 172:420] = (28, 30, 34)
@@ -67,7 +65,13 @@ def _render_synthetic_hud_frame(
 
 class TestInMatchMicroHud(unittest.TestCase):
     def test_zero_pytorch_import(self) -> None:
-        code = "import sys; import preprocess.inmatch_micro_hud; assert 'torch' not in sys.modules"
+        code = (
+            "import sys, replay.vitals, replay.teammate_spread, replay.diagnosis, preprocess.inmatch_micro_hud as leg; "
+            "assert 'torch' not in sys.modules; "
+            "assert leg.extract_squad_vitals_1d is replay.vitals.extract_squad_vitals_1d; "
+            "assert leg.solve_teammate_spread_timeline is replay.teammate_spread.solve_teammate_spread_timeline; "
+            "assert leg.build_death_diagnosis_tags is replay.diagnosis.build_death_diagnosis_tags"
+        )
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 

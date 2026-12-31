@@ -1,6 +1,49 @@
 # Changelog 与版本演进记录
 
-本文件记录 **EVO-CRNN** 从首版梯度锚点构建、单通道抗色盲轻量化、多界面纯 4D 引擎、总结页确定性门控加固到局内赛后复盘扩展的迭代记录、实测指标与协作分工。
+本文件记录本仓库（沿用 `v1` 历史仓名 **EVO-CRNN**，自 `v1.1` 起已移除循环层，当前主力架构为纯 4D **ConvCTCv2**）从首版梯度锚点构建、单通道抗色盲轻量化、多界面纯 4D 引擎、总结页确定性门控加固到零 PyTorch 赛后全景复盘引擎落地与模块化拆分的迭代记录、实测指标与协作分工。
+
+---
+
+## [Unreleased · 赛后全景复盘引擎与 `replay/` 模块化重构] — 2026-12-31
+
+> **演进背景**：在保持 `v2.2-replay-15ch` 的 `0.3001 MiB` 纯 4D `ConvCTCv2` 权重（五域 38 格、15 字符集、7,882 测试集 `99.86%–99.87%`）与 `.onnx.meta.json` 全部 13 项热插拔元数据契约完全不变的前提下，完成零 PyTorch 纯视觉赛后全景复盘引擎端到端落地与顶层 `replay/` 模块化拆分。
+
+### 核心实测基准汇总
+
+| 评测维度 | 评测口径与样本规模 | 实测指标 |
+|---|---|---|
+| 固定北零 M 键轨迹定位 | 2 局 1080p 配对实录（Steady-BGR） | Match 1 `med 4.90 m / p90 24.64 m / locked 4.63 m`；Match 2 `med 5.99 m / p90 14.92 m / locked 5.73 m`（含飞塔重连与 R5/R6 自动缩放恢复） |
+| 旋转小地图零 M 键轨迹定位 | 2 局 720p 4:3 配对实录（Steady-BGR） | Match 1 `locked 8.16 m / p90 41.08 m`；Match 2 `med 10.20 m / locked 6.99 m` |
+| 全程零 M 键安全区重建 | 14 轮实录安全区 | **14 / 14 轮全中**，圆心中位误差 **5.62 m**（最大 `19.10 m`，半径误差 `0.00 m`，`0` 假圈） |
+| 有 M 键缩放帧 2-DoF 安全区精修 | 全屏大地图固定半径圆心精修 | 圆心误差 **2.93 m** |
+| 圈号 1–6 纯内核 6 模板 | `1,140 B` 模板 · 144 帧留出/旋转/目检 | 固定北 **56 / 56**、旋转 720p **64 / 64**、多分辨率目检 **24 / 24** 均 **100.00%**，单帧 **0.091 ms** |
+| 跨图与变体盲认 | 世界尽头 4 局 + 24 局非世界尽头 | 世界尽头 6 图/12 图 **4 / 4 = 100%**；非目标 24 局（残月/电力区域/风暴点/奥林匹斯）**0 / 24 零误判**，准确择优暗夜电力区域与冬季奥林匹斯变体 |
+| 血甲 1D 提取对账真值 | 16:9 两局 + 720p 4:3 色盲两局 | 16:9 HP/护甲中位误差 **0.0 / 0.0**；720p 色盲 **0.0–1.0 / 0.0–1.0**，单核 **~0.14 ms** |
+| 队友阵型距离追踪 | 4 局实录 · `96×96` 即采即弃 | 相对中位误差 **9.1–21.6 m**（`<=30m` 精度 **55.3%–76.5%**），内存 **<60 KB / 局** |
+| 多画幅实拍全量压测 | 12+ 真实分辨率（16:9 / 16:10 / 21:9 / 4:3 / 4K） | **9,151 / 9,151 帧 0 崩溃、0 NaN/Inf** · 血甲有效率 **97.36%** · 队友色标命中率 **94.60%** |
+| 全仓单元测试 | Python 3.12 与零 PyTorch Python 3.14 | **65 / 65 PASS** |
+
+### 新增与重构
+
+- **顶层零 PyTorch 复盘包 `replay/` 模块化拆分（消除单体上帝模块）**：新建 [`replay/`](replay/__init__.py) 共 **13 个单职责模块**（每文件约 137–861 行），并迁入资产 [replay/assets/minimap_layout.json](replay/assets/minimap_layout.json) 与 `1,140 B` [replay/assets/ring_phase_templates.npz](replay/assets/ring_phase_templates.npz)：
+  - [replay/inmatch_hud.py](replay/inmatch_hud.py)：局内反拉伸裁片、小地图在场检测、缩圈进度条双态路由及圈号 1–6 纯内核 6 模板识别器。
+  - [replay/ring_clock.py](replay/ring_clock.py)：`-1 s/s` 缩圈倒计时一维 RANSAC 锁相与最后 10 秒 `S.CC` 小数别名三层防漂移护栏。
+  - [replay/compass.py](replay/compass.py)：顶部指南针读数、256 点 1D 相位桥接与刚体光流小地图旋转模式判别。
+  - [replay/minimap_vo.py](replay/minimap_vo.py)：固定北稀疏 LK 加 RANSAC、旋转刚体 2D LK 与 `96×96` 环形掩码梯度 2D FFT 双路里程计。
+  - [replay/atlas.py](replay/atlas.py)：官方 6 图坐标标定读取、`MapAtlasPyramid` 进程级 LRU 缓存与惰性 Sobel 梯度金字塔、缓存局部能量 256 NCC 原语。
+  - [replay/minimap_register.py](replay/minimap_register.py)：`0.008 ms` 平稳帧差 `is_minimap_steady_96`、全局 256 / 局部 512 配准、飞塔与重力炮高惩罚维特比链、冬季雪地与暗夜 Sobel 梯度退避。
+  - [replay/map_identifier.py](replay/map_identifier.py)：未知地图跨 6 图盲认与已知主图季节/昼夜变体择优，采用分档独立超底噪维特比链。
+  - [replay/fullmap_anchor.py](replay/fullmap_anchor.py)：`<0.15 ms` 全屏 M 键检测、512 裁片、紧邻小地图自定位防色盲/队友箭头误认、固定半径 2-DoF 安全区圆心精修与缩放视口低置信门控。
+  - [replay/track_fusion.py](replay/track_fusion.py)：不确定度加权双向融合 + 有界 2D 相似锚点闭合 + 显式四态 `skydive / locked / estimated / lost`。
+  - [replay/safe_zone_solver.py](replay/safe_zone_solver.py)：抗闪烁轮次切分与全程零 M 键安全区弧线 + 极坐标引导线重建。
+  - [replay/vitals.py](replay/vitals.py)：左下角 5 槽固定宽度护甲与血条 1D 提取、全色盲与一级白甲免疫、受击红闪拒识、队友边框色标采样与每波双向换血比。
+  - [replay/teammate_spread.py](replay/teammate_spread.py)：热路径 `96×96` 队友点即采即弃（`<60 KB/局`）、旋转圆形外框贴边诚实越界标记、双坐标系运动学 Ping 与水印剥离。
+  - [replay/diagnosis.py](replay/diagnosis.py)：基于实证数据的 3 秒顶栏客观死因速诊标签（`final_trade`、`low_entry_shield`、`squad_spread`、`squad_spread_oor`、`outside_safe_zone`）。
+- **浓毒圈重度遮挡与宽视野复活档加固**（[replay/atlas.py](replay/atlas.py)、[replay/minimap_register.py](replay/minimap_register.py)）：`256` 全局粗搜在有效掩码不足 `70%` 时自动切换精确掩码 NCC（不足 `24%` 或极小模板不足 `160 px` 主动弃权交由梯度回退接管，消除缓存缩放系数虚高海面与边缘假峰）；补齐第 3 常规视野档及 `~1.25×` 宽视野外扩档位（覆盖电力区域、残月 `1216 px4k` 实拍复活视野），并拦截链条精化后仅剩单枚 `<0.62` 非 M 键弱锚点；实机 55% 浓毒圈短复活段由误配海边单峰转为全段 `16` 枚锚点稳定锁回真实房区。
+- **跳伞屏障与越界外推截断**（[replay/track_fusion.py](replay/track_fusion.py)）：`skydive` 态统一输出 `minimap_xy=None`、`minimap_conf=0.0`，向回与向前无锚端外推遇跳伞帧或超出 `[0.01, 0.99]` 画布安全边界即刻截断置 `lost`，防止开局跳伞段被硬夹至地图零边界拉出假直线。
+- **官方 6 张大逃杀主图坐标标定**：[config/map_calibration.json](config/map_calibration.json) 完整覆盖世界尽头、奥林匹斯、风暴点、残月、电力区域与诸王峡谷 6 张主图的精确世界坐标、标准安全区半径、多档小地图视野与季节/昼夜变体元数据。
+- **`preprocess/` 回归纯 OCR 与零破坏向后兼容**：`preprocess/` 专注多界面 OCR 裁剪与确定性门控，5 个旧复盘路径（`preprocess/inmatch_cropper.py`、`preprocess/compass_reader.py`、`preprocess/minimap_vo.py`、`preprocess/map_register.py`、`preprocess/inmatch_micro_hud.py`）保留薄转发层，[`preprocess/__init__.py`](preprocess/__init__.py) 采用按需延迟导入消除循环依赖，100% 向下兼容。
+- **模块化单元测试拆分与扩展**：单测拆分为 [tests/test_replay_fullmap.py](tests/test_replay_fullmap.py)、[tests/test_replay_register.py](tests/test_replay_register.py)、[tests/test_replay_safe_zone.py](tests/test_replay_safe_zone.py)、[tests/test_replay_micro_hud.py](tests/test_replay_micro_hud.py)、[tests/test_inmatch_replay.py](tests/test_inmatch_replay.py) 等，全仓单元测试由 41 项扩充至 **65 项**，在 Python 3.12 与零 PyTorch Python 3.14 均 `65 / 65 PASS`。
 
 ---
 
@@ -29,14 +72,14 @@
 
 ### 新增与改进
 
-- **局内缩圈倒计时与顶部指南针采集及物理时序解算**：实现于 [preprocess/inmatch_cropper.py](preprocess/inmatch_cropper.py)、[preprocess/compass_reader.py](preprocess/compass_reader.py) 与 [model/decode_v2.py](model/decode_v2.py)
+- **局内缩圈倒计时与顶部指南针采集及物理时序解算**：首版实现于 [preprocess/inmatch_cropper.py](preprocess/inmatch_cropper.py)、[preprocess/compass_reader.py](preprocess/compass_reader.py)（后续已模块化迁入 `replay/`，原路径保留兼容转发）与 [model/decode_v2.py](model/decode_v2.py)
   - `model/decode_v2.py` 新增 `ring_clock` 与 `compass_heading` 两类字段字符掩码及正规语法规则：`ring_clock` 兼容等待态前导零 `00:46` 与缩圈态 `1:28` 并保持既有 `duration` 对前导零的拒识不变；`compass_heading` 校验 `0` 至 `359` 度合法整数范围并保持既有 `integer` 规则不变。
-  - `preprocess/inmatch_cropper.py` 新增 `has_minimap_frame` `0.1 ms` 小地图白边与右缘中段刻度在场检测、`detect_ring_closing_bar` 缩圈进度条全宽亮框加左端暖色填充双特征状态检测、`unsqueeze_crop_to_base_aspect` 拉伸画幅反归一化以及 `solve_ring_clock_timeline` `-1 s/s` 斜率一维 RANSAC 锁相器，支持跨短时天空过曝空档回填秒数并在共识不足时安全输出空值。
-  - `preprocess/compass_reader.py` 新增 `read_compass_heading_frame`、`estimate_compass_strip_shift_px` 与 `bridge_compass_sequence` 256 点一维水平梯度相位互相关桥接器，单步耗时约 `0.15 ms`，由相邻有效读数在线自标定 `px_per_deg` 适配不同 FOV，并新增 `detect_minimap_rotation_mode` 环形掩码梯度比值法判别小地图固定北向或随视角旋转模式。
+  - 新增 `has_minimap_frame` `0.1 ms` 小地图白边与右缘中段刻度在场检测、`detect_ring_closing_bar` 缩圈进度条全宽亮框加左端暖色填充双特征状态检测、`unsqueeze_crop_to_base_aspect` 拉伸画幅反归一化以及 `solve_ring_clock_timeline` `-1 s/s` 斜率一维 RANSAC 锁相器，支持跨短时天空过曝空档回填秒数并在共识不足时安全输出空值。
+  - 新增 `read_compass_heading_frame`、`estimate_compass_strip_shift_px` 与 `bridge_compass_sequence` 256 点一维水平梯度相位互相关桥接器，单步耗时约 `0.15 ms`，由相邻有效读数在线自标定 `px_per_deg` 适配不同 FOV，并新增 `detect_minimap_rotation_mode` 环形掩码梯度比值法判别小地图固定北向或随视角旋转模式。
 - **五域 78,383 标签零泄漏数据集与双子权重重训验收**：实现于 [data_pipeline/v22_build_inmatch_dataset.py](data_pipeline/v22_build_inmatch_dataset.py) 与 [data_pipeline/v2_eval_suite.py](data_pipeline/v2_eval_suite.py)
   - 锁定既有 `v2.1` 正负样本的 `file_key` 与 `match_key` 连通分量归属，构建并双模型交叉核验 `ring_clock` 3,541 条与 `compass` 3,292 条多画幅样本，合并为五域零泄漏数据集 `train 62,819 / val 7,682 / test 7,882`，与 `1,414` 真实非数字测试集跨 `id / file_key / match_key` 的 15 项重叠断言全部为 `0`。
   - 默认权重 `conv_ctc_v2_15ch_bg_dist_zpad.onnx` 校准门限为 `min_conf=0.85`、`min_valid_prob=0.60`，历史三域 7,171 格升至 `99.874%`、总结页门控精确率达 `100.00%`、真实负样本拒识率升至 `98.02%`；色盲切换权重 `conv_ctc_v2_15ch_pca_fast.onnx` 校准门限为 `min_conf=0.70`、`min_valid_prob=0.30`，新增两域准确率与门控覆盖率均达 `99.71%–100.00%`，金冠空栏、纯字卡与非数字背景三类拒识率均为 `100.00%`。完整指标见 [docs/reports/model_v22_replay_15ch_metrics.json](docs/reports/model_v22_replay_15ch_metrics.json)。
-- **P2 赛后连续轨迹几何里程计实测与锚点表**：归档于 [docs/reports/p2_minimap_trajectory_rfc.md](docs/reports/p2_minimap_trajectory_rfc.md) 与 [preprocess/assets/minimap_layout.json](preprocess/assets/minimap_layout.json)
+- **P2 赛后连续轨迹几何里程计实测与锚点表**：归档于 [docs/reports/p2_minimap_trajectory_rfc.md](docs/reports/p2_minimap_trajectory_rfc.md) 与 [replay/assets/minimap_layout.json](replay/assets/minimap_layout.json)（原路径 `preprocess/assets/minimap_layout.json`）
   - 完成 7 种主流画幅小地图、缩圈条、倒计时与指南针参考框验证，预测框与实测边缘中位偏差在 `±1` 至 `3 px` 以内。
   - 在 159 对实机 `2 Hz` 连续帧与 400 对已知亚像素位移样本上完成稀疏 LK 光流加双向校验加纯平移 RANSAC 与 `96×96` 环形掩码梯度场 2D FFT 相位相关同台实测，明确双路融合帧间里程计与赛季同源底图、自定义房 LiveAPI 标定清单。
   - 新增 [tests/test_inmatch_replay.py](tests/test_inmatch_replay.py)，全仓单元测试扩充至 **41 项**。
@@ -146,7 +189,7 @@
 
 - **@Jas0nG**：EVO-CRNN 项目发起人，构建梯度模板锚点预处理、`v1` 模型与离线造标工程基线，参与 `v1.1` 评审与 `v2` 字符集收敛设计；在 `v2.1` 定位暗水印归一化根因、提出 `#` 模板动态锚定方案与微模型数字专精原则；在 `v2.2` 建议对比光流加 RANSAC 小地图帧间追踪，并提醒控制局内小文件落盘开销。
 - **@AugustHuangMX**：Evo 主仓 Owner，构建 Evo 识别架构与合规脱敏素材池体系。
-- **@Relogys**：打通素材池同步通道并参与脱敏素材池建设，负责 `v1.1`、`v2.0`、`v2.1`、`v2.2` 五域 78,383 标签与真实负样本数据工程、物理底噪抗色盲前端、纯 4D `ConvCTCv2` 零依赖推理、总结页门控、局内缩圈与指南针赛后复盘管线、P2 小地图几何里程计预研与 `stream/` 实时流式引擎落地。
+- **@Relogys**：打通素材池同步通道并参与脱敏素材池建设，负责 `v1.1`、`v2.0`、`v2.1`、`v2.2` 五域 78,383 标签与真实负样本数据工程、物理底噪抗色盲前端、纯 4D `ConvCTCv2` 零依赖推理、总结页门控、`stream/` 实时流式引擎以及 `replay/` 13 模块零 PyTorch 赛后全景复盘引擎落地。
 - **@jackliu1111**：指出总结页千位逗号与斜杠跨界面字符边界，以 300 份全分辨率端到端总结页测试集推动 `v2.1` 与 `v2.2` 冠军暗水印、滑入纯标签与不对称黑边专项加固；在 `v2.2` 指出局内 Ping 标点对小地图光流的局部遮挡边界，推动补充遮挡与毒圈叠加压测。
 - **@weeplies**：提供 Apex 游戏字形参考资源，支持字形结构分析与多界面扩展评估。
 - **Evo Tracker 社区贡献者**：感谢所有匿名向脱敏素材池贡献多比例、多语言与色盲配色游戏截图的玩家。

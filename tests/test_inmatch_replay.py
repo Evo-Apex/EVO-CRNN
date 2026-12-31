@@ -1,4 +1,4 @@
-"""Unit tests for post-match in-match cropper, ring clock solver, and compass reader."""
+"""局内裁片 缩圈锁相与指南针桥接单元测试"""
 
 from __future__ import annotations
 
@@ -136,9 +136,10 @@ class InMatchReplayTests(unittest.TestCase):
         import json
         from pathlib import Path
 
-        cfg_path = Path(__file__).resolve().parents[1] / "preprocess" / "assets" / "minimap_layout.json"
-        self.assertTrue(cfg_path.exists())
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        from replay.inmatch_hud import MINIMAP_LAYOUT_PATH
+
+        self.assertTrue(MINIMAP_LAYOUT_PATH.exists())
+        cfg = json.loads(MINIMAP_LAYOUT_PATH.read_text(encoding="utf-8"))
         regs = cfg["regions"]
         self.assertEqual(tuple(regs["minimap"]["roi"]), MINIMAP_ROI)
         self.assertEqual(tuple(regs["ring_closing_bar"]["roi"]), RING_CLOSING_BAR_ROI)

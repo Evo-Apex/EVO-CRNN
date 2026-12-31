@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tiny-ocr"
 version = "0.1.0"
-description = "Lightweight anchor-based HUD preprocessing for a tiny numeric CRNN"
+description = "Lightweight anchor-based HUD preprocessing and post-match replay engine for ConvCTCv2"
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.24",
@@ -22,7 +22,8 @@ hud-finalize-labels = "data_pipeline.finalize:main"
 hud-make-splits = "data_pipeline.split:main"
 
 [tool.setuptools.packages.find]
-include = ["preprocess*", "data_pipeline*", "model*", "stream*"]
+include = ["preprocess*", "replay*", "data_pipeline*", "model*", "stream*"]
 
 [tool.setuptools.package-data]
 "preprocess" = ["assets/*.json", "assets/templates/*.png", "assets/summary_templates/*.png"]
+"replay" = ["assets/*.json", "assets/*.npz"]
