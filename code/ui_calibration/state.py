@@ -11,7 +11,7 @@ from threading import RLock
 import paths
 
 from .geometry import bars_to_content_rect, content_rect_to_bars, roi_edge_error
-from .health import CalibrationHealth
+from .health import FAILURE_THRESHOLD, CalibrationHealth
 from .models import PAGE_FIELDS, CalibrationValidationError, packs_rule_fingerprint
 from .pack_calibrate import PACK_FIELD_LABELS
 from .profile_store import ProfileStore, _atomic_write
@@ -252,6 +252,7 @@ def build_calibration_status(store=None, state_path=None, *, screen_size=None, a
     sizes = {name: set() for name in _PAGES}
     local_pages = set()
     local_core = set()
+    suspended_pages = set()
     wizard_pack_ready = wizard_reward_ready = False
     pack_any_reward_sizes = set()
     pack_single_ready = False
@@ -280,6 +281,10 @@ def build_calibration_status(store=None, state_path=None, *, screen_size=None, a
                 if ((language and language != profile.language)
                         or (rect and roi_edge_error(profile.content_rect, rect) > 2)):
                     continue
+            if health.profile_failures(profile) >= FAILURE_THRESHOLD:
+                if matches_current:
+                    suspended_pages.add(page)
+                continue
             enabled = page in official_failed or is_user_calibration(profile)
             if matches_current and enabled and not verified.isdisjoint(PAGE_FIELDS[page]):
                 local_pages.add(page)
@@ -317,7 +322,8 @@ def build_calibration_status(store=None, state_path=None, *, screen_size=None, a
     core_ready = all(ready[f"{page}_ready"] for page in _PAGE_EVIDENCE)
     prompt_pack_after_match = needed and not ready["pack_ready"] and (ready["summary_ready"] or ready["hud_ready"] or core_ready)
     pending_core_types = [page for page in _PAGE_EVIDENCE if not ready[f"{page}_ready"]]
-    needs_ranked_calibration = needed and unadapted and not core_ready
+    # 纯停用页不再自动校准 不能反复提示打排位赛
+    needs_ranked_calibration = needed and unadapted and any(page not in suspended_pages for page in pending_core_types)
     pack_any_reward_ready = ready["pack_ready"] and current in pack_any_reward_sizes
     # 官方区域读得出来的画面，记录程序不会去校准（见 live_auto._may_calibrate）：这一步不用做，直接算完成
     page_done = {page: ready[f"{page}_ready"] or page not in official_failed for page in _PAGE_EVIDENCE}

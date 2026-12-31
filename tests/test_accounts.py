@@ -399,7 +399,6 @@ def mixup_checks():
             self.player_name = None
             self.account_id = None
             self.saved, self.unnamed = [], []
-            self.log = lambda *a, **k: None
 
     job = FakePost()
     when = datetime.datetime(2026, 12, 7, 10, 31, 0)
@@ -448,7 +447,7 @@ def mixup_checks():
                                                "placement": 5, "kills": 3, "assists": 2, "damage": 900,
                                                "player_name": "大号", "needs_review": 0})
     storage.accounts(sole_conn)
-    pm_sole = post_match.PostMatch(sole_conn, log=lambda *_: None)
+    pm_sole = post_match.PostMatch(sole_conn)
     t_sole = datetime.datetime(2026, 12, 10, 10, 5, 0)
     smurf_xp = {"rp_delta": 15, "placement": 5, "kills": 0, "assists": 0,
                 "rank_tier": "青铜", "rank_division": "IV", "rank_progress": 100}
@@ -476,7 +475,7 @@ def mixup_checks():
                            "rank_tier": "白银", "rank_division": "II", "rank_progress": 300},
                           "2026-12-10 11:00:30")
     t_reopen = datetime.datetime(2026, 12, 10, 11, 5, 0)
-    pm_unknown = post_match.PostMatch(xp_conn, log=lambda *_: None)
+    pm_unknown = post_match.PostMatch(xp_conn)
     no_place = {"rp_delta": 120, "placement": None, "kills": 4, "assists": 2,
                 "rank_tier": "白银", "rank_division": "II", "rank_progress": 300}
     miss_kills = {"rp_delta": 120, "placement": 3, "kills": None, "assists": 2,
@@ -489,7 +488,7 @@ def mixup_checks():
     miss_k_rejected = not pm_unknown._xp_of_last_match(miss_kills, [], t_reopen)
     diff_rejected = not pm_unknown._xp_of_last_match(diff_kills, [], t_reopen)
     exact_reused = pm_unknown._xp_of_last_match(same_xp, [], t_reopen)
-    pm_locked = post_match.PostMatch(xp_conn, log=lambda *_: None)
+    pm_locked = post_match.PostMatch(xp_conn)
     pm_locked.set_account_id(accts["Alpha"])
     locked_isolated = not pm_locked._xp_of_last_match(same_xp, [], t_reopen)
     out[f"多账号未知名字放宽核对：旧 XP 计分击杀少于总结页能复用 缺项冲突拒绝 锁号不跨号（{(miss_rejected, miss_k_rejected, diff_rejected, exact_reused, locked_isolated)}）"] = (
@@ -505,7 +504,7 @@ def mixup_checks():
                                                    "placement": 5, "kills": None, "assists": None, "damage": None,
                                                    "player_name": "Beta", "needs_review": 0})
     storage.accounts(attach_conn)
-    pm_att = post_match.PostMatch(attach_conn, log=lambda *_: None)
+    pm_att = post_match.PostMatch(attach_conn)
     t_att = datetime.datetime(2026, 12, 10, 11, 5, 0)
     full_xp = {"rp_delta": 120, "placement": 5, "kills": 3, "assists": 2,
                "rank_tier": "黄金", "rank_division": "III", "rank_progress": 200}

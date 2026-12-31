@@ -128,7 +128,7 @@ def count(dest, where="1"):
 
 def quiet_sync(dest, client, **kw):
     lines = []
-    return pool_sync.sync(dest, client, log=lines.append, **kw), lines
+    return pool_sync.sync(dest, client, **kw), lines
 
 
 def check_key(tmp):

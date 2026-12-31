@@ -769,6 +769,55 @@ def match_sync_checks():
             account.call("PUT", "/v1/matches", {"changes": []}, account_id="wrong-account")
         except account.AccountError as error:
             out["切换账户后不把旧账户变更发给新账户"] = error.code == "signed_out" and len(Server.sync_uploads) == 4
+        state_file = match_sync.state_path(identity, db_path)
+        real_replace = os.replace
+        retry_id = add_match(conn, "2026-12-06 10:40:00")
+        retry_calls = 0
+
+        def flaky_replace(src, dst):
+            nonlocal retry_calls
+            if os.fspath(dst) == os.fspath(state_file):
+                retry_calls += 1
+                if retry_calls <= 2:
+                    raise PermissionError(13, "locked")
+            return real_replace(src, dst)
+
+        retry_sent = None
+        try:
+            with mock.patch.object(os, "replace", side_effect=flaky_replace):
+                retry_sent = sender.run(identity, device, stop)
+        except PermissionError:
+            retry_sent = None
+        saved_state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
+        retry_tmp = list(state_file.parent.glob(f"{state_file.stem}*.tmp"))
+        out["状态文件瞬时 PermissionError 重试后正常落盘且无临时文件残留"] = (
+            retry_sent == 1 and retry_calls >= 3
+            and str(retry_id) in saved_state.get("ack", {})
+            and saved_state.get("pending") == [] and bool(saved_state.get("at"))
+            and not retry_tmp)
+        for leftover in retry_tmp:
+            leftover.unlink(missing_ok=True)
+        add_match(conn, "2026-12-06 11:00:00")
+        fail_calls = 0
+
+        def always_locked(src, dst):
+            nonlocal fail_calls
+            if os.fspath(dst) == os.fspath(state_file):
+                fail_calls += 1
+                raise PermissionError(13, "locked")
+            return real_replace(src, dst)
+
+        raised_perm = False
+        try:
+            with mock.patch.object(os, "replace", side_effect=always_locked):
+                sender.run(identity, device, stop)
+        except PermissionError:
+            raised_perm = True
+        fail_tmp = list(state_file.parent.glob(f"{state_file.stem}*.tmp"))
+        out["状态文件持续 PermissionError 达上限后上抛异常且清理临时文件"] = (
+            raised_perm and fail_calls > 1 and not fail_tmp)
+        for leftover in fail_tmp:
+            leftover.unlink(missing_ok=True)
     finally:
         sender.close()
         conn.close()

@@ -16,7 +16,6 @@
 
 import base64
 import ctypes
-import logging
 import os
 import sys
 import threading
@@ -34,6 +33,7 @@ import splash
 import storage
 import webview2
 from paths import DATA_DIR
+from evo_log import EVO_LOGD, EVO_LOGE, EVO_LOGI
 
 INIT_TIMEOUT_SECONDS = 25.0
 SUSPEND_DELAY_SECONDS = 20.0
@@ -95,7 +95,7 @@ class _PriorityWatcher:
                 try:
                     self.sync_once()
                 except Exception:  # noqa: BLE001 优先级同步异常不影响窗口运行
-                    logging.getLogger("evo").debug("同步窗口进程优先级失败", exc_info=True)
+                    EVO_LOGD("app_window", "同步窗口进程优先级失败", exc_info=True)
 
         self._thread = threading.Thread(target=_loop, name="priority-watch", daemon=True)
         self._thread.start()
@@ -360,9 +360,9 @@ class WindowApi:
         self._restore_wv_visible(wv)
         if isinstance(exc, (AttributeError, NotImplementedError)) or "0x80004001" in str(exc).lower():
             self._suspend_unsupported = True
-            logging.getLogger("evo").info("WebView2 不支持后台挂起，已跳过：%s", exc)
+            EVO_LOGI("app_window", "WebView2 不支持后台挂起，已跳过：%s", exc)
         else:
-            logging.getLogger("evo").info("WebView2 后台挂起未完成：%s", exc)
+            EVO_LOGI("app_window", "WebView2 后台挂起未完成：%s", exc)
 
     def _cancel_suspend_timer(self):
         with self._suspend_lock:
@@ -394,7 +394,7 @@ class WindowApi:
             try:
                 core.Resume()
             except Exception as e:  # noqa: BLE001 恢复渲染进程失败不崩窗 仅记日志
-                logging.getLogger("evo").info("WebView2 恢复渲染进程失败：%s", e)
+                EVO_LOGI("app_window", "WebView2 恢复渲染进程失败：%s", e)
             self._suspended = False
         elif core is not None:
             self._suspended = False
@@ -470,7 +470,7 @@ class WindowApi:
                             try:
                                 core.Resume()
                             except Exception as exc:  # noqa: BLE001 竞态还原补发恢复失败仅记日志
-                                logging.getLogger("evo").info("WebView2 竞态恢复失败：%s", exc)
+                                EVO_LOGI("app_window", "WebView2 竞态恢复失败：%s", exc)
                         self._restore_wv_visible(wv)
                         return
                     if ok:
@@ -516,7 +516,7 @@ class WindowApi:
                     self._memory_low = low
             except Exception as e:  # noqa: BLE001 旧版 WebView2 运行时抛出 COM 或 NotImplemented 异常时熔断重试并记一次日志
                 self._memory_target_unsupported = True
-                logging.getLogger("evo").info("WebView2 不支持低内存水位切换，已跳过：%s", e)
+                EVO_LOGI("app_window", "WebView2 不支持低内存水位切换，已跳过：%s", e)
         self._synced_window_state = state
         if low:
             self._schedule_suspend()
@@ -561,7 +561,7 @@ class WindowApi:
             timer, self._watchdog = self._watchdog, None
         if timer is not None:
             timer.cancel()
-        logging.getLogger("evo").error("%s", reason)
+        EVO_LOGE("app_window", "%s", reason)
         if self._splash is not None:
             try:
                 self._splash.remove()
@@ -870,7 +870,7 @@ def _watch_focus(api, focus):
         except Exception:  # noqa: BLE001 单次失败时仍要能处理下一次托盘请求
             if closed.is_set():
                 return
-            logging.getLogger("evo").exception("从托盘恢复 Evo 窗口时出错")
+            EVO_LOGE("app_window", "从托盘恢复 Evo 窗口时出错", exc_info=True)
 
 
 def run(url, focus=None, runtime_path=None):

@@ -18,6 +18,7 @@ import winreg
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings  # noqa: E402
@@ -75,8 +76,8 @@ class Setup:
         app_settings.set_value(old_data.DECLINED_KEY, None)
 
     def scan(self, **kw):
-        logs = []
-        found = old_data.scan(logs.append, data_dir=kw.pop("data_dir", self.current), source=kw.pop("source", "default"),
+        logs = evo_log_list()
+        found = old_data.scan(data_dir=kw.pop("data_dir", self.current), source=kw.pop("source", "default"),
                               frozen=kw.pop("frozen", True), exe=self.exe, local_dir=self.local, run_key=RUN_KEY,
                               uninstall_key=UNINSTALL_KEY)
         return found, logs
@@ -218,13 +219,13 @@ def answer_checks():
     old_exe = s.old_evo("Evo-0.7.6-win64", 30)
     set_value(RUN_KEY, "Evo Tracker", f'"{old_exe}" --background')
     found, _ = s.scan()
-    logs = []
+    evo_log_list()
     with mock.patch.object(data_move, "supported", return_value=True), \
             mock.patch.object(data_move, "blocker", return_value=None), \
             mock.patch.object(paths, "DATA_DIR", s.current):
         shown = old_data.offer()
         with mock.patch.object(data_move, "start") as start:
-            old_data.use(logs.append)
+            old_data.use()
         out["接着用：照设置页'改用那份数据'走（不复制），记下的清掉"] = (
             shown is not None and shown["blocked"] is None and start.call_args == mock.call(found["path"], use_existing=True)
             and app_settings.get(old_data.OFFER_KEY) is None and old_data.offer() is None)
@@ -232,13 +233,13 @@ def answer_checks():
         s.scan()
         with mock.patch.object(data_move, "start", side_effect=data_move.MoveError("Apex 正在运行")):
             try:
-                old_data.use(logs.append)
+                old_data.use()
                 failed = False
             except data_move.MoveError:
                 failed = True
         out["改不了（比如 Apex 开着）：报原因，还记着、下次照样问"] = failed and old_data.offer() is not None
 
-        old_data.decline(logs.append)
+        old_data.decline()
         declined_now = old_data.offer()
         again, _ = s.scan()
         out["不用了：这一份以后不再问（重新打开 Evo 也不问）"] = (

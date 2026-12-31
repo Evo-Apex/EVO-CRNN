@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
-from _bootstrap import join_thread, wait_until
+from _bootstrap import evo_log_list, join_thread, wait_until
 
 import app_settings
 import esports_data
@@ -256,7 +256,7 @@ def route_checks(out, folder, client):
 def thread_checks(out):
     state = {"wanted": False, "game": False, "found": []}
     counts = {"wanted": 0, "game": 0, "boom": 0}
-    checks, notes, logs = [], [], []
+    checks, notes, logs = [], [], evo_log_list()
     real_wanted, real_check = follow_alerts.wanted, follow_alerts.check
 
     def wanted():
@@ -280,7 +280,7 @@ def thread_checks(out):
     follow_alerts.wake.clear()
     stop = threading.Event()
     try:
-        evo_app.start_follow_checker(logs.append, lambda body, title: notes.append((body, title)), stop, game_running,
+        evo_app.start_follow_checker(lambda body, title: notes.append((body, title)), stop, game_running,
                                      first_delay=0, every=0.04, game_wait=0.02)
         wait_until(lambda: counts["wanted"] >= 2, timeout=5.0)
         idle = len(checks)

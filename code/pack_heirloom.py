@@ -22,7 +22,11 @@ def has_heirloom(frame, page, reader, cfg, roi=None, *, fallback=True):
     if fallback:
         regions.append(("safe", safe_width, _scaled_crop(frame, bounds, safe_left, 0, safe_width, height)))
     if fallback and page == "batch" and safe_left:
-        regions.append(("edge", width, _scaled_crop(frame, bounds, 0, 0, width, height)))
+        if width / height > 2.5:
+            # 32:9 等极宽屏靠右贴边仍按 16:9 字体高度换算，避免整屏宽度稀释行宽门槛。
+            regions.append(("edge", safe_width, _scaled_crop(frame, bounds, width - safe_width, 0, safe_width, height)))
+        else:
+            regions.append(("edge", width, _scaled_crop(frame, bounds, 0, 0, width, height)))
     for anchor, span, area in regions:
         if not area.size:
             continue

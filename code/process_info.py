@@ -20,6 +20,8 @@ PROCESS_SET_INFORMATION = 0x0200
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_POWER_THROTTLING = 4  # SetProcessInformation 的 ProcessPowerThrottling
 POWER_THROTTLING_EXECUTION_SPEED = 0x1
+PROCESS_IO_PRIORITY = 33  # NtSetInformationProcess 的 ProcessIoPriority
+IO_PRIORITY_LOW = 1  # 低磁盘 IO 优先级 让后台 ffmpeg 让路主循环写盘
 
 
 class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
@@ -147,6 +149,11 @@ _ntdll = ctypes.WinDLL("ntdll")
 _ntdll.NtQuerySystemInformation.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
                                             ctypes.POINTER(wintypes.ULONG)]
 _ntdll.NtQuerySystemInformation.restype = ctypes.c_ulong
+try:
+    _ntdll.NtSetInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG]
+    _ntdll.NtSetInformationProcess.restype = ctypes.c_long
+except AttributeError:
+    pass
 _kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)] * 3
 
 # 一个进程：进程号、父进程号、名字（小写）、启动时刻（100 纳秒）、用过的 CPU 时间（秒，所有核加起来）、内存（MB）
@@ -293,11 +300,34 @@ def set_full_speed(on):
                                                 ctypes.byref(state), ctypes.sizeof(state)))
 
 
+def _set_low_io_priority(proc_handle):
+    """尽最大努力降低子进程磁盘 I/O 优先级；接口缺失或权限不足时静默返回 False。"""
+    try:
+        fn = getattr(_ntdll, "NtSetInformationProcess", None)
+        if fn is None:
+            return False
+        prio = wintypes.ULONG(IO_PRIORITY_LOW)
+        return fn(proc_handle, PROCESS_IO_PRIORITY, ctypes.byref(prio), ctypes.sizeof(prio)) == 0
+    except (OSError, ctypes.ArgumentError, TypeError, AttributeError):
+        return False
+
+
+def _throttle_handle(proc_handle):
+    state = PROCESS_POWER_THROTTLING_STATE(1, POWER_THROTTLING_EXECUTION_SPEED, POWER_THROTTLING_EXECUTION_SPEED)
+    try:
+        eco = bool(_kernel32.SetProcessInformation(proc_handle, PROCESS_POWER_THROTTLING,
+                                                   ctypes.byref(state), ctypes.sizeof(state)))
+    except (OSError, ctypes.ArgumentError, TypeError):
+        eco = False
+    # 此处有意为之 仅对 Evo 自身子进程尽最大努力降磁盘 IO 优先级 失败静默降级不中断限速
+    low_io = _set_low_io_priority(proc_handle)
+    return eco or low_io
+
+
 def throttle(pid, handle=None):
-    """给 Evo 自己起的子进程（ffmpeg）开省电限速（EcoQoS），不跟游戏抢满所有核。
+    """给 Evo 自己起的子进程（ffmpeg）开省电限速（EcoQoS）并降磁盘 I/O 优先级，不跟游戏与主循环抢核抢盘。
     优先复用 Popen 已打开的 handle（避免短命子进程退出后 PID 复用）；只传 Evo 自己起的子进程，
     不碰玩家自己的 OBS 或游戏进程。失败（旧系统、权限不够、无效 pid/handle）返回 False，不抛异常。"""
-    state = PROCESS_POWER_THROTTLING_STATE(1, POWER_THROTTLING_EXECUTION_SPEED, POWER_THROTTLING_EXECUTION_SPEED)
     if handle is not None:
         if isinstance(handle, bool):
             return False
@@ -307,11 +337,7 @@ def throttle(pid, handle=None):
             return False
         if raw <= 0:
             return False
-        try:
-            return bool(_kernel32.SetProcessInformation(wintypes.HANDLE(raw), PROCESS_POWER_THROTTLING,
-                                                        ctypes.byref(state), ctypes.sizeof(state)))
-        except (OSError, ctypes.ArgumentError):
-            return False
+        return _throttle_handle(wintypes.HANDLE(raw))
     if isinstance(pid, bool):
         return False
     try:
@@ -325,9 +351,8 @@ def throttle(pid, handle=None):
         opened = _kernel32.OpenProcess(PROCESS_SET_INFORMATION, False, pid_int)
         if not opened:
             return False
-        return bool(_kernel32.SetProcessInformation(opened, PROCESS_POWER_THROTTLING,
-                                                    ctypes.byref(state), ctypes.sizeof(state)))
-    except (OSError, ctypes.ArgumentError):
+        return _throttle_handle(opened)
+    except (OSError, ctypes.ArgumentError, TypeError):
         return False
     finally:
         if opened:

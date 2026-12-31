@@ -144,6 +144,16 @@ class TestCrnnRuntime(unittest.TestCase):
         dec = engine.infer_crops([blank], fields=["damage"], width=96)[0]
         self.assertTrue(dec.rejected)
 
+    def test_hud_cropper_5x4_aspect_and_squads_locator(self):
+        cropper = cr.CanonicalHudCropper()
+        self.assertGreaterEqual(cropper.max_aspect, 9.0)
+        self.assertTrue(cropper.dynamic_remaining_squads)
+        from replay_vision.squads_locator import locate_remaining_squads_bbox
+        blank = np.zeros((120, 585, 3), dtype=np.uint8)
+        # 空白画布无斜边信号时必须稳定回退默认相对框
+        box = locate_remaining_squads_bbox(blank, 340, 20, default_bbox=(-220, -3, -174, 28))
+        self.assertEqual(box, (120, 17, 166, 48))
+
 
 if __name__ == "__main__":
     unittest.main()

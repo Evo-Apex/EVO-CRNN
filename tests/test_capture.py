@@ -24,11 +24,12 @@ import subprocess
 import sys
 import threading
 import winreg
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 import fake_game
+from _bootstrap import evo_log_list
 from fake_game import BLACK, ROOT, report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import numpy as np  # noqa: E402
@@ -36,6 +37,7 @@ from comtypes import COMError  # noqa: E402
 
 import capture  # noqa: E402
 import evo_app  # noqa: E402
+import evo_log  # noqa: E402
 import live_collect  # noqa: E402
 import tester_capture  # noqa: E402
 import tester_info  # noqa: E402
@@ -68,12 +70,12 @@ def read_value():
 
 def open_with(error, restart=True, exe=EXE):
     """dxcam 建截屏对象时报 error（None = 不报错），返回 (截屏对象, 说明, 日志, 抛出的 NeedRestart 或 None)。"""
-    logs = []
+    logs = evo_log_list()
     fake = object()
     create = mock.Mock(side_effect=error) if error is not None else mock.Mock(return_value=fake)
     with fake_game.patch_dxcam_create(create):
         try:
-            camera, notes = capture.open_camera(log=logs.append, restart=restart, exe=exe)
+            camera, notes = capture.open_camera(restart=restart, exe=exe)
         except capture.NeedRestart as e:
             return None, None, logs, e
     if camera is fake:
@@ -216,10 +218,10 @@ def recorder_checks(tmp):
     out = {}
     live = CAPTURES_DIR / "live"
     before = set(live.iterdir()) if live.exists() else set()
-    logs = []
+    logs = evo_log_list()
     with fake_game.patch_dxcam_create(mock.Mock(side_effect=UNSUPPORTED)), mock.patch.object(capture, "program_exe", lambda: EXE):
         try:
-            live_collect.collect(db_path=tmp / "restart.db", stop=threading.Event(), log=logs.append)
+            live_collect.collect(db_path=tmp / "restart.db", stop=threading.Event())
             restarted = False
         except capture.NeedRestart:
             restarted = True
@@ -236,8 +238,8 @@ def recorder_checks(tmp):
         def is_alive(self):
             return False
 
-    tray_logs = []
-    rec = evo_app.Recorder(log=tray_logs.append)
+    tray_logs = evo_log_list()
+    rec = evo_app.Recorder()
     q.put(("restart", "截屏：图形设置要新开的记录程序才生效"))
     rec._read(Gone(), q, {"saved": 0})
     out[f"托盘程序：马上重新开始记录，不等 60 秒（{tray_logs}）"] = (
@@ -249,12 +251,12 @@ def recorder_checks(tmp):
     # 已经是「节能」了还不行：记录程序改用 mss，照常记录（假摄像头代替 mss，假时钟）
     stop = threading.Event()
     camera = fake_game.FakeCamera(list(range(5)), lambda i: BLACK, stop)
-    logs = []
+    logs = evo_log_list()
     with fake_game.patch_dxcam_create(mock.Mock(side_effect=UNSUPPORTED)), mock.patch.object(capture, "program_exe", lambda: EXE), \
             mock.patch.object(capture, "MssCamera", lambda: camera), \
             mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", return_value=True), \
             mock.patch.object(live_collect, "time", fake_game.FakeClock(camera)):
-        live_collect.collect(db_path=tmp / "mss.db", stop=stop, log=logs.append)
+        live_collect.collect(db_path=tmp / "mss.db", stop=stop)
     text = "\n".join(logs)
     out["记录程序：已经是「节能」还是建不起来，改用 mss 照常截屏、记录"] = (
         camera.i == 5 and "改用 mss" in text and "（截屏：mss）" in text and "本次记录：截屏 5 次" in text)
@@ -287,41 +289,44 @@ def fresh_checks():
         and not got[3][0] and got[4][0] and got[4][1] is b and feed.stale == 3)
     out["问 dxcam 时只要新画面（new_frame_only=True）"] = feed.camera.asked == [True] * 5
 
-    logs, clock = [], [100.0]
-    handler = capture.DxcamWarnings.attach(logs.append, clock=lambda: clock[0])
+    logs, clock = evo_log_list(), [100.0]
+    evo_log.reset_rate_limits()
+    handler = capture.DxcamWarnings.attach()
     dx = logging.getLogger("dxcam.dxcam")
     lost = "Output change/access loss detected (backend=%s, output=%dx%d)."
     try:
-        dx.warning(lost, "dxgi", 2560, 1440)
-        clock[0] += 10
-        dx.warning(lost, "dxgi", 2560, 1440)
-        dx.warning(lost, "dxgi", 2560, 1440)
-        logging.getLogger("dxcam.core.dxgi_duplicator").warning("ReleaseFrame access loss (HRESULT=0x%08X).", 0x887A0026)
-        dx.info("Screen Capture FPS: %.4f", 60.0)
-        clock[0] += 60
-        dx.warning(lost, "dxgi", 2560, 1440)
+        with mock.patch("evo_log.time.monotonic", side_effect=[100.0, 110.0, 110.0, 110.0, 170.0]):
+            dx.warning(lost, "dxgi", 2560, 1440)
+            clock[0] += 10
+            dx.warning(lost, "dxgi", 2560, 1440)
+            dx.warning(lost, "dxgi", 2560, 1440)
+            logging.getLogger("dxcam.core.dxgi_duplicator").warning("ReleaseFrame access loss (HRESULT=0x%08X).", 0x887A0026)
+            dx.info("Screen Capture FPS: %.4f", 60.0)
+            clock[0] += 60
+            dx.warning(lost, "dxgi", 2560, 1440)
     finally:
         handler.detach()
     dx.warning(lost, "dxgi", 2560, 1440)
-    out[f"dxcam 的警告写进日志：同一种 1 分钟只写一次，下次带上中间又出现几次；不写普通信息；用完不再接（{logs}）"] = (
-        len(logs) == 3 and logs[0].endswith("dxcam 警告：Output change/access loss detected (backend=dxgi, output=2560x1440).")
-        and "0x887A0026" in logs[1] and logs[2].endswith("（上次写到现在又出现 2 次）") and handler.count == 5)
+    out[f"dxcam 的警告写进日志：同一调用点 1 分钟最多一条；不写普通信息；用完不再接（{logs}）"] = (
+        len(logs) == 2 and logs[0] == "dxcam 警告：Output change/access loss detected (backend=dxgi, output=2560x1440)."
+        and logs[1] == logs[0] and handler.count == 5)
 
-    stale = []
-    watch = live_collect.StaleWatch(stale.append, in_front=lambda: True)
+    stale = evo_log_list()
+    watch = live_collect.StaleWatch(in_front=lambda: True)
     t0 = datetime(2026, 11, 29, 21, 3, 15)
     watch.update(True, 0, t0)
     for tick in range(1, 125):
         watch.update(False, tick, t0)
     watch.update(True, 200, t0)
     out[f"连续 2 分钟没有新画面写一行（只写一次，写出旧图是几点的、Apex 在前台），又截到了写一行（{stale}）"] = (
-        len(stale) == 2 and "⚠ 已经 2 分钟没截到新画面，一直在看 21:03:15 那张旧图：Apex 在前台，多半是截屏卡住了" in stale[0]
+        len(stale) == 2 and "已经 2 分钟没截到新画面，一直在看上次那张旧图：Apex 在前台，多半是截屏卡住了" in stale[0]
         and "截屏恢复了：3 分钟没截到新画面以后，又截到了" in stale[1])
-    away, never = [], []
-    watch = live_collect.StaleWatch(away.append, in_front=lambda: False)
+    away = evo_log_list()
+    watch = live_collect.StaleWatch(in_front=lambda: False)
     for tick in range(0, 122):
         watch.update(False, tick, t0)
-    broken = live_collect.StaleWatch(never.append, in_front=lambda: (_ for _ in ()).throw(OSError("测试")))
+    never = evo_log_list()
+    broken = live_collect.StaleWatch(in_front=lambda: (_ for _ in ()).throw(OSError("测试")))
     for tick in range(0, 119):
         broken.update(False, tick, t0)
     quiet = list(never)
@@ -363,8 +368,8 @@ def black_checks():
     out[f"新画面里全黑的另外数，沿用上一张的不重复数（{flags}，全黑 {feed.black} 张）"] = (
         flags == [(True, True), (True, False), (False, False), (True, True)] and feed.black == 2)
 
-    logs = []
-    watch = live_collect.BlackWatch(logs.append, in_front=lambda: True)
+    logs = evo_log_list()
+    watch = live_collect.BlackWatch(in_front=lambda: True)
     t0 = datetime(2026, 12, 2, 23, 13, 19)
     for tick in range(0, 60):
         watch.update(True, True, tick, t0, "dxcam")
@@ -374,28 +379,30 @@ def black_checks():
     watch.update(True, False, 200, t0, "dxcam")
     out[f"截到的新画面连续 1 分钟全黑写一行（只写一次，写着截法、Apex 在前台），又有画面了写一行（{logs}）"] = (
         early == [] and len(logs) == 2
-        and "⚠ 已经 1 分钟截到的都是全黑的画面（截屏：dxcam）：Apex 在前台，截到的多半不是游戏画面" in logs[0]
+        and "已经 1 分钟截到的都是全黑的画面（截屏：dxcam）：Apex 在前台，截到的多半不是游戏画面" in logs[0]
         and "截屏又截到画面了：全黑了 3 分钟以后" in logs[1])
 
-    short, away, unknown = [], [], []
-    watch = live_collect.BlackWatch(short.append, in_front=lambda: True)
+    short = evo_log_list()
+    watch = live_collect.BlackWatch(in_front=lambda: True)
     for tick in range(0, 30):  # 加载、过场的黑屏只有几秒到几十秒
         watch.update(True, True, tick, t0)
     watch.update(True, False, 30, t0)
     for tick in range(31, 100):
         watch.update(True, True, tick, t0)
-    watch = live_collect.BlackWatch(away.append, in_front=lambda: False)
+    away = evo_log_list()
+    watch = live_collect.BlackWatch(in_front=lambda: False)
     for tick in range(0, 61):
         watch.update(True, True, tick, t0)
-    watch = live_collect.BlackWatch(unknown.append, in_front=lambda: (_ for _ in ()).throw(OSError("测试")))
+    unknown = evo_log_list()
+    watch = live_collect.BlackWatch(in_front=lambda: (_ for _ in ()).throw(OSError("测试")))
     for tick in range(0, 61):
         watch.update(True, True, tick, t0)
     out["黑一会儿（30 秒）又有画面不算，从头再算；不在前台、问不到前台时照样写，说清楚"] = (
         len(short) == 1 and "已经 1 分钟" in short[0] and len(away) == 1 and "Apex 现在不在前台" in away[0]
         and len(unknown) == 1 and "没看出 Apex 在不在前台" in unknown[0] and "截屏：" not in unknown[0])
 
-    lines = []
-    usage = live_collect.Usage(lines.append)
+    lines = evo_log_list()
+    usage = live_collect.Usage()
     usage.mark = (live_collect.perf_counter() - 400, live_collect.process_time())
     usage.tick(10, False, stale=2, label="dxcam", black=5)
     usage.mark = (live_collect.perf_counter() - 400, live_collect.process_time())
@@ -412,30 +419,33 @@ BROKEN = AttributeError("'NoneType' object has no attribute 'AcquireNextFrame'")
 def grab_error_checks():
     """截屏出错（2026-12-05 群友日志：dxcam 坏了以后每秒一行"截屏出错，跳过"，4 个多小时 1.4 万行）。"""
     out = {}
-    logs = []
-    errors = live_collect.GrabErrors(logs.append)
-    t0 = datetime(2026, 12, 5, 13, 28, 0)
-    for s in range(130):  # 每秒出错一次，130 秒
-        errors.error(BROKEN, 1000.0 + s, t0 + timedelta(seconds=s))
-    errors.error(OSError("别的错"), 1130.0, t0 + timedelta(seconds=130))
-    errors.ok(t0 + timedelta(seconds=131))
-    errors.ok(t0 + timedelta(seconds=132))
-    out[f"同一种截屏错误 1 分钟只写一次，下次带上中间又出现几次；别的错照样写；又截到了写一行从几点起连着出错几次（{logs}）"] = (
-        logs == ["[13:28:00] 截屏出错，跳过：'NoneType' object has no attribute 'AcquireNextFrame'",
-                 "[13:29:00] 截屏出错，跳过：'NoneType' object has no attribute 'AcquireNextFrame'（上次写到现在又出现 59 次）",
-                 "[13:30:00] 截屏出错，跳过：'NoneType' object has no attribute 'AcquireNextFrame'（上次写到现在又出现 59 次）",
-                 "[13:30:10] 截屏出错，跳过：别的错",
-                 "[13:30:11] 截屏又截到了：从 13:28:00 起连着出错 131 次以后"]
+    logs = evo_log_list()
+    errors = live_collect.GrabErrors()
+    now = [1000.0]
+    with mock.patch("evo_log.time.monotonic", side_effect=lambda: now[0]):
+        for s in range(130):  # 每秒出错一次，130 秒；限频由 EVO_LOGW_60s 按调用位置处理
+            now[0] = 1000.0 + s
+            errors.error(BROKEN)
+        now[0] = 1130.0
+        errors.error(OSError("别的错"))
+        errors.ok()
+        errors.ok()
+    out[f"截屏错误由 EVO_LOGW_60s 限频，恢复后汇总连续错误次数（{logs}）"] = (
+        logs == ["截屏出错，跳过：'NoneType' object has no attribute 'AcquireNextFrame'"] * 3
+        + ["截屏又截到了：连续出错 131 次以后恢复"]
         and errors.count == 131)
 
-    quiet = []
-    errors = live_collect.GrabErrors(quiet.append)
-    errors.error(BROKEN, 0.0, t0)  # 切分辨率那一下
-    errors.ok(t0)
-    errors.error(BROKEN, 100.0, t0)  # 过了 1 分钟以上，照样写
-    errors.ok(t0)
-    out[f"每次的错都写进日志了：又截到时不再多写一行；过了 1 分钟同一种错照样写、不带次数（{quiet}）"] = (
-        len(quiet) == 2 and all(x.endswith("截屏出错，跳过：'NoneType' object has no attribute 'AcquireNextFrame'") for x in quiet)
+    quiet = evo_log_list()
+    errors = live_collect.GrabErrors()
+    now = [0.0]
+    with mock.patch("evo_log.time.monotonic", side_effect=lambda: now[0]):
+        errors.error(BROKEN)  # 切分辨率那一下
+        errors.ok()
+        now[0] = 100.0
+        errors.error(BROKEN)  # 过了 1 分钟以上，照样写
+        errors.ok()
+    out[f"截屏错误超频窗口后照样写，恢复日志带连续次数（{quiet}）"] = (
+        len(quiet) == 4 and sum("截屏出错，跳过" in x for x in quiet) == 2
         and errors.count == 2)
     return out
 
@@ -456,21 +466,24 @@ class ErrorCamera(fake_game.FakeCamera):
 def grab_error_recorder_checks(tmp):
     stop = threading.Event()
     camera = ErrorCamera(stop)
-    logs = []
+    logs = evo_log_list()
+    clock = fake_game.FakeClock(camera)
+
     # 只看写日志：不让截屏对象重建、改用 mss（wgc_capture 的那部分在 test_wgc_capture.py 里测）
     with fake_game.patch_dxcam_create(lambda **kw: camera), \
             mock.patch.object(wgc_capture.GameCamera, "SCREEN_ERROR_SECONDS", 10 ** 6), \
             mock.patch.object(live_collect.game_window, "game_in_front", lambda: True), \
             mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", return_value=True), \
-            mock.patch.object(live_collect, "time", fake_game.FakeClock(camera)):
-        live_collect.collect(db_path=tmp / "grab_error.db", stop=stop, log=logs.append)
+            mock.patch.object(live_collect, "time", clock), \
+            mock.patch("evo_log.time.monotonic", side_effect=clock.monotonic):
+        live_collect.collect(db_path=tmp / "grab_error.db", stop=stop)
     text = "\n".join(logs)
     lines = [x for x in logs if "截屏出错" in x or "又截到了" in x]
     written = [x for x in lines if "截屏出错，跳过" in x]
     return {
-        f"记录程序：截屏连着出错 130 秒（每秒一张），日志里只写 3 行、又截到了写一行（以前写 130 行）（{lines}）": (
-            len(written) == 3 and written[1].endswith("（上次写到现在又出现 59 次）")
-            and sum("截屏又截到了：" in x and "连着出错 130 次以后" in x for x in lines) == 1),
+        f"记录程序：截屏连着出错 130 秒（每秒一张），EVO_LOGW_60s 只写 3 行、又截到了写一行（{lines}）": (
+            len(written) == 3
+            and sum("截屏又截到了：" in x and "连续出错 130 次以后恢复" in x for x in lines) == 1),
         "\"本次记录\"一行写着另有几次截屏出错（截屏次数只算截到的）": "本次记录：截屏 8 次（新画面里全黑 8 张），另有 130 次截屏出错（跳过）" in text,
     }
 
@@ -478,18 +491,18 @@ def grab_error_recorder_checks(tmp):
 def stuck_checks(tmp):
     stop = threading.Event()
     camera = StuckCamera(stop)
-    logs = []
+    logs = evo_log_list()
     with fake_game.patch_dxcam_create(lambda **kw: camera), \
             mock.patch.object(live_collect.game_window, "game_in_front", lambda: True), \
             mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", return_value=True), \
             mock.patch.object(live_collect, "time", fake_game.FakeClock(camera)):
-        live_collect.collect(db_path=tmp / "stuck.db", stop=stop, log=logs.append)
+        live_collect.collect(db_path=tmp / "stuck.db", stop=stop)
     text = "\n".join(logs)
     handlers = [h for h in logging.getLogger("dxcam").handlers if isinstance(h, capture.DxcamWarnings)]
     return {
         f"记录程序：截屏卡住 2 分钟写一行、恢复了写一行，dxcam 的警告进日志（{[x for x in logs if 'dxcam' in x or '新画面' in x]}）": (
             "dxcam 警告：Output change/access loss detected" in text
-            and "⚠ 已经 2 分钟没截到新画面" in text and "Apex 在前台，多半是截屏卡住了" in text and "截屏恢复了" in text),
+            and "已经 2 分钟没截到新画面" in text and "Apex 在前台，多半是截屏卡住了" in text and "截屏恢复了" in text),
         "\"本次记录\"一行写着几次没有新画面、新画面里几张全黑、几次 dxcam 警告；没有新画面时照样交给识别（截屏次数不变），记完不再接 dxcam 的警告": (
             "本次记录：截屏 138 次（130 次没有新画面，沿用上一张；新画面里全黑 8 张），dxcam 警告 1 次" in text
             and handlers == []),
@@ -498,9 +511,8 @@ def stuck_checks(tmp):
 
 def tester_checks():
     out = {}
-    logs = []
     with fake_game.patch_dxcam_create(mock.Mock(side_effect=UNSUPPORTED)), mock.patch.object(capture, "program_exe", lambda: EXE):
-        dxcam_mod, camera, notes = tester_capture.open_camera(logs.append)
+        dxcam_mod, camera, notes = tester_capture.open_camera()
     info = tester_info.collect_info(dxcam_mod, camera, notes, [])
     text = tester_info.render_info(info)
     out["测试工具：dxcam 建不起来时一样换 mss，把自己设成「节能」（下次打开生效）"] = (
@@ -511,7 +523,7 @@ def tester_checks():
     camera.release()
     with mock.patch.object(capture, "MssCamera", side_effect=OSError("测试：mss 也坏了")), \
             fake_game.patch_dxcam_create(mock.Mock(side_effect=RuntimeError("测试：dxcam 坏了"))):
-        _, camera, notes = tester_capture.open_camera(logs.append)
+        _, camera, notes = tester_capture.open_camera()
     out["连 mss 也建不起来：测试工具照样能跑（只看进程、存缩略图）"] = camera is None and "mss 也坏了" in notes["错误"]
     remove_test_key()
     return out
@@ -534,12 +546,12 @@ def headless_dxcam_checks():
         "assert fake_game.screen_ready() is False, 'screen_ready should be False'\n"
         "sentinel = object()\n"
         "with fake_game.patch_dxcam_create(lambda **kw: sentinel):\n"
-        "    cam, notes = capture.open_camera(log=lambda _: None)\n"
+        "    cam, notes = capture.open_camera()\n"
         "assert cam is sentinel and notes['截法'] == 'dxcam', (cam, notes)\n"
         "assert 'dxcam' not in sys.modules, 'stub should be cleaned up'\n"
         "fake_mss = object()\n"
         "with mock.patch.object(capture, 'MssCamera', lambda: fake_mss):\n"
-        "    cam2, notes2 = capture.open_camera(log=lambda _: None)\n"
+        "    cam2, notes2 = capture.open_camera()\n"
         "assert cam2 is fake_mss and notes2['截法'] == 'mss' and 'NULL COM pointer access' in notes2['dxcam'], (cam2, notes2)\n"
         "print('HEADLESS_OK')\n"
     )
@@ -571,7 +583,7 @@ def backend_checks():
     create_cv2 = mock.Mock(return_value=sentinel)
     import cv2  # noqa: F401
     with fake_game.patch_dxcam_create(create_cv2):
-        cam, notes = capture.open_camera(log=lambda _: None)
+        cam, notes = capture.open_camera()
     kwargs_cv2 = create_cv2.call_args.kwargs if create_cv2.call_args else {}
     out[f"主程序（cv2 可用）：open_camera 传 processor_backend='cv2'（实际 {kwargs_cv2}）"] = (
         cam is sentinel and notes["截法"] == "dxcam"
@@ -580,7 +592,7 @@ def backend_checks():
 
     create_numpy = mock.Mock(return_value=sentinel)
     with mock.patch.dict(sys.modules, {"cv2": None}), fake_game.patch_dxcam_create(create_numpy):
-        cam_np, notes_np = capture.open_camera(log=lambda _: None)
+        cam_np, notes_np = capture.open_camera()
     kwargs_np = create_numpy.call_args.kwargs if create_numpy.call_args else {}
     evo_excludes = _spec_analysis_list(ROOT / "tools" / "evo.spec", "excludes")
     tester_excludes = _spec_analysis_list(ROOT / "tools" / "tester.spec", "excludes")
@@ -600,8 +612,8 @@ def stale_recovery_checks():
     out = {}
     t0 = datetime(2026, 12, 26, 20, 0, 0)
 
-    logs = []
-    watch = live_collect.StaleWatch(logs.append, in_front=lambda: True)
+    logs = evo_log_list()
+    watch = live_collect.StaleWatch(in_front=lambda: True)
     watch.update(True, 0, t0)
     before_reset = [watch.update(False, tick, t0) for tick in range(1, 121)]
     at_reset = watch.update(False, 121, t0)
@@ -620,16 +632,16 @@ def stale_recovery_checks():
         and len(logs) == 2 and "截屏恢复了" in logs[1])
 
     bg_actions = []
-    bg_watch = live_collect.StaleWatch([].append, in_front=lambda: False)
+    bg_watch = live_collect.StaleWatch(in_front=lambda: False)
     for tick in range(0, 400):
         bg_actions.append(bg_watch.update(False, tick, t0))
 
     mss_actions = []
-    mss_watch = live_collect.StaleWatch([].append, in_front=lambda: True)
+    mss_watch = live_collect.StaleWatch(in_front=lambda: True)
     for tick in range(0, 400):
         mss_actions.append(mss_watch.update(False, tick, t0, can_recover=False))
 
-    pause_watch = live_collect.StaleWatch([].append, in_front=lambda: True)
+    pause_watch = live_collect.StaleWatch(in_front=lambda: True)
     pause_watch.update(True, 0, t0)
     for tick in range(1, 100):
         pause_watch.update(False, tick, t0)
@@ -652,7 +664,7 @@ def stale_recovery_checks():
         front_calls[0] += 1
         return front_state[0]
 
-    tr_watch = live_collect.StaleWatch([].append, in_front=transient_front)
+    tr_watch = live_collect.StaleWatch(in_front=transient_front)
     tr_watch.update(True, 0, t0)
     tr_before = [tr_watch.update(False, tick, t0) for tick in range(1, 122)]
     front_state[0] = True

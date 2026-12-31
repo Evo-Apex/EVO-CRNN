@@ -51,7 +51,7 @@ from unittest import mock
 from urllib.parse import unquote, urlencode
 
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
-from _bootstrap import panel_css
+from _bootstrap import capture_evo_logs, panel_css
 
 import app_settings
 import panel_app
@@ -140,7 +140,7 @@ def edit_page_checks(client, token, base):
     calls = []
     result = {"error": None}
 
-    def fake_edit(ffmpeg, video, pieces, log=print):
+    def fake_edit(ffmpeg, video, pieces):
         calls.append((Path(video), pieces))
         if result["error"]:
             raise highlights.HighlightError(result["error"])
@@ -223,7 +223,7 @@ def edit_page_checks(client, token, base):
         raw = client.get("/recordings/watch", query_string={"v": fid}).get_data(as_text=True)
         saved = []
         real_save = highlights.save
-        highlights.save = lambda ffmpeg, video, picked, log=print: saved.append(video) or []
+        highlights.save = lambda ffmpeg, video, picked: saved.append(video) or []
         try:
             client.post("/recordings/highlights", data={"v": fid, "token": token})
         finally:
@@ -406,7 +406,7 @@ def clip_checks(client, token, base, conn):
         calls = []
         result = {"clips": None, "error": None}
 
-        def fake_save(ffmpeg, video, picked, log=print):
+        def fake_save(ffmpeg, video, picked):
             calls.append((Path(video), picked))
             if result["error"]:
                 raise highlights.HighlightError(result["error"])
@@ -1867,7 +1867,7 @@ def trial_recording_checks(client, token):
     class FakeRecording:
         lost = False
 
-        def __init__(self, ffmpeg, options, folder, log, rules, settings=None, **kwargs):
+        def __init__(self, ffmpeg, options, folder, rules, settings=None, **kwargs):
             self.options, self.folder, self.settings = options, Path(folder), settings
 
         def start(self, pid):
@@ -1915,7 +1915,7 @@ def trial_recording_checks(client, token):
           mock.patch.object(obs_engine, "EmbeddedRecording", FakeRecording),
           mock.patch.object(obs_engine.obs_control, "ObsRecording", FakeRecording),
           mock.patch.object(obs_engine.system_load, "Watch", return_value=watch),
-          mock.patch.object(panel_recordings.log, "info") as log):
+          capture_evo_logs() as messages):
         box = section(client.get("/settings").get_data(as_text=True))
         css = panel_css()
         test_form = (re.findall(r'<form[^>]*id="rec-test-form".*?</form>', box, re.S) or [""])[0]
@@ -2022,7 +2022,7 @@ def trial_recording_checks(client, token):
         settings["recording_obs"] = {**own_obs, "port": 4444}
         client.post(url, data={"token": token})
         failed = wait_state("error")
-        lines = [str(call.args) for call in log.call_args_list if "试录结果：" in str(call.args)]
+        lines = [message for message in messages if "试录结果：" in message]
         out["试录复用系统采样，写入成功和失败摘要；自己的 OBS 在录时只报原因"] = (
             watch.start.call_count == watch.text.call_count == watch.close.call_count == 2
             and len(lines) == 3 and "已丢弃" in lines[1] and all("fake-test-password" not in line for line in lines)
@@ -2381,7 +2381,7 @@ def settings_checks(client, token, base):
     machine = {"encoders": ["obs_nvenc_h264_tex", "obs_x264"]}  # 这台电脑：NVIDIA，编得了 H.264、编不了 AV1
     tried = []
 
-    def fake_probe(obs_dir, log=print, timeout=None, fresh=False):
+    def fake_probe(obs_dir, timeout=None, fresh=False):
         tried.append(fresh)
         if Path(obs_dir) != FAKE_OBS:  # 问的不是内置 OBS 的文件夹（0.7.7 保存画质时传成了 ffmpeg 的路径）：OBS 启动不了
             return {"encoders": [], "driver": None, "started": False}
@@ -2788,7 +2788,7 @@ def encoder_check_checks(client, token):
     machine = {"driver_ok": False, "started": True, "busy": False}
     asked = []
 
-    def fake_probe(obs_dir, log=print, timeout=None, fresh=False):  # N 卡（驱动新不新看 machine）+ 锐龙核显
+    def fake_probe(obs_dir, timeout=None, fresh=False):  # N 卡（驱动新不新看 machine）+ 锐龙核显
         asked.append(fresh)
         if machine["busy"]:
             return {"encoders": [], "driver": None, "started": False, "nvenc": None, "retry": True, "loaded": None, "busy": True}
@@ -2975,7 +2975,7 @@ def settings_probe_async_checks(client, token, base):
     real_obs_audio = obs_engine._audio_devices
     probe_calls, audio_calls = [], []
 
-    def fake_probe(obs_dir, log=print, timeout=None, fresh=False):
+    def fake_probe(obs_dir, timeout=None, fresh=False):
         probe_calls.append(fresh)
         return {"encoders": ["obs_nvenc_h264_tex", "obs_x264"], "driver": None, "started": True}
 
@@ -3019,7 +3019,7 @@ def settings_probe_async_checks(client, token, base):
         entered_event = threading.Event()
         release_event = threading.Event()
 
-        def slow_probe(obs_dir, log=print, timeout=None, fresh=False):
+        def slow_probe(obs_dir, timeout=None, fresh=False):
             singleflight_calls.append(fresh)
             entered_event.set()
             release_event.wait(2)

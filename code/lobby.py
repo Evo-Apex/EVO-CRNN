@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 import calibration
+from evo_log import EVO_LOGI
 import game_lang
 import ranks
 import storage
@@ -207,9 +208,9 @@ def describe(r):
 class LobbyWatcher:
     """在记录程序里每张截图调用一次 update(画面, 截图, 时间)。"""
 
-    def __init__(self, reader, post, conn, log, max_reads=None, on_official=None):
+    def __init__(self, reader, post, conn, max_reads=None, on_official=None):
         """on_official(截图, 读出来没有)：用官方区域读完这一次大厅时调用（读得出来就不用校准）。"""
-        self.reader, self.post, self.conn, self.log = reader, post, conn, log
+        self.reader, self.post, self.conn = reader, post, conn
         self.on_official = on_official
         self.user_regions = False  # 校准区域是玩家自己保存的：先用它读（平时先用官方区域）
         self.max_reads = max_reads or reader.cfg["max_reads"]
@@ -227,19 +228,26 @@ class LobbyWatcher:
 
     def _leave(self):
         self.last, self.tries, self.done, self.blank = None, 0, False, 0
+        self._last_name, self._name_reported = None, False
         self.calibrated = False  # 这次用校准过的区域读出来过
 
     def _read(self, frame, rois):
         """先用官方区域读，读不出总分再用校准过的区域；玩家自己保存的校准反过来。"""
         orders = (None,) if not rois else (rois, None) if self.user_regions else (None, rois)
-        first = None
+        results = []
         for regions in orders:
             r = self.reader.read(frame) if regions is None else self.reader.read(frame, field_rois=regions)
             if r["score"] is not None:
                 self.calibrated |= regions is not None
                 return r
-            first = first or r
-        return first
+            results.append(r)
+        # 无总分时按段位完整度择优保留 仅在缺名时跨候选补全玩家名
+        best = max(results, key=lambda item: (item.get("tier") is not None) + (item.get("progress") is not None))
+        if not best.get("name"):
+            name = next((item.get("name") for item in results if item.get("name")), None)
+            if name:
+                return {**best, "name": name}
+        return best
 
     def update(self, screen, frame, now, field_rois=None):
         if screen != "lobby":
@@ -253,6 +261,14 @@ class LobbyWatcher:
         r = self._read(frame, field_rois)
         self.reads += 1
         self.tries += 1
+        name = r.get("name")
+        if not self._name_reported:
+            # 玩家名经两帧一致即独立上报 避免非排位或段位识别失败时丢弃大厅锚定名
+            if name and self._last_name and storage.name_key(name) == storage.name_key(self._last_name):
+                self._name_reported = True
+                self.post.on_player_name(name, now, "大厅")
+            else:
+                self._last_name = name if name and storage.name_key(name) else None
         # 选的不是排位（英文按左下角的模式框认大厅，匹配时也认得出）：段位那一栏不在，连续几次什么都没读到就不读了
         self.blank = self.blank + 1 if r["tier"] is None and r["progress"] is None else 0
         give_up = self.reader.cfg.get("give_up_blank_reads")
@@ -264,9 +280,9 @@ class LobbyWatcher:
             self._blank_streak += 1
             # 此处有意为之 首次保留完整说明 同环境连读未果改极简回执 避免静默制造卡死错觉
             if self._blank_streak == 1:
-                self.log(f"[{now:%H:%M:%S}] 大厅：未读到段位，可能为非排位模式或识别失败，这次不读")
+                EVO_LOGI("lobby", "大厅：未读到段位，可能为非排位模式或识别失败，这次不读")
             else:
-                self.log(f"[{now:%H:%M:%S}] 大厅：仍未读到段位（连续第 {self._blank_streak} 次）")
+                EVO_LOGI("lobby", f"大厅：仍未读到段位（连续第 {self._blank_streak} 次）")
             return
         key = (r["tier"], r["division"], r["progress"]) if r["score"] is not None else None
         if key is not None and self.last is not None and key == self.last[0]:
@@ -281,12 +297,13 @@ class LobbyWatcher:
             self._blank_streak, self._blank_env = 0, None
             if self.on_official is not None:
                 self.on_official(frame, False)
-            self.log(f"[{now:%H:%M:%S}] 大厅：读了 {self.tries} 次，段位和分数没有连续两次一样（最后一次：{describe(r)}），"
+            EVO_LOGI("lobby", f"大厅：读了 {self.tries} 次，段位和分数没有连续两次一样（最后一次：{describe(r)}），"
                      "这次不记，等下次回大厅")
 
     def _save(self, r, now):
         self._blank_streak, self._blank_env = 0, None
-        if r["name"]:
+        if r["name"] and not self._name_reported:
+            self._name_reported = True
             self.post.on_player_name(r["name"], now, "大厅")
         reading = {"read_at": f"{now:%Y-%m-%d %H:%M:%S}", "player_name": self.post.player_name or r["name"],
                    "account_id": self.post.account_id,
@@ -296,8 +313,8 @@ class LobbyWatcher:
         self.saved += 1
         note = f"（段位文字读成 {r['text_division']}，以徽章的 {r['emblem']} 为准）" \
             if r["emblem"] and r["text_division"] and r["emblem"] != r["text_division"] else ""
-        self.log(f"[{now:%H:%M:%S}] 大厅：{describe({**r, 'name': reading['player_name']})}{note}")
-        calibration.calibrate(self.conn, reading, self.log)
+        EVO_LOGI("lobby", f"大厅：{describe({**r, 'name': reading['player_name']})}{note}")
+        calibration.calibrate(self.conn, reading)
 
 
 def main():

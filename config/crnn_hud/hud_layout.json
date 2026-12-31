@@ -5,7 +5,7 @@
     "width": 585,
     "height": 120,
     "min_aspect_ratio": 4.0,
-    "max_aspect_ratio": 6.8
+    "max_aspect_ratio": 9.0
   },
   "matcher": {
     "blur_ksize": 7,

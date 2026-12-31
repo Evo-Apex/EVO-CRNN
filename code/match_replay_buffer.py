@@ -12,10 +12,14 @@ from __future__ import annotations
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+import cv2
 import numpy as np
 
+import layout
+import minimap_vo
+import replay_pressure
 from crnn_runtime import (
     CrnnInferencer,
     InkMaskDiff,
@@ -25,16 +29,41 @@ from crnn_runtime import (
 )
 from in_match import STATE_ALIVE, STATE_DEAD, STATE_KNOCKED
 from replay_analysis import (
+    CRNN_INFER_WIDTH,
+    FULLMAP_JPEG_QUALITY,
+    FULLMAP_MIN_INTERVAL_SEC,
     LATEST_INDEX_NAME,
+    MAX_FULLMAP_FRAMES,
+    MINIMAP_BGR_INTERVAL_SEC,
+    MINIMAP_BGR_MAX_INTERVAL_SEC,
+    MINIMAP_BGR_MIN_INTERVAL_SEC,
     REPLAY_SUFFIX,
+    RING_PHASE_SAMPLE_INTERVAL_SEC,
+    VITALS_SWATCH_INTERVAL_SEC,
+    _filter_ring_clocks,
     atomic_write_json,
     build_replay_payload,
     extract_clock_crop,
     extract_compass_heading_crop,
+    extract_fullmap_512_jpeg,
     extract_hud_field_crops,
+    extract_minimap_96_bgr,
+    extract_minimap_96_gray,
+    has_minimap_frame,
+    is_fullmap_open,
+    is_minimap_steady,
+    link_replay_to_match,
+    normalize_replay_payload,
     prune_old_replays,
+    read_ring_phase_badge,
+    register_sealed_trajectory,
     replays_root,
+    resolve_map_info,
+    synthesize_micro_hud_analytics,
+    try_load_micro_hud,
 )
+
+_UNSET = object()
 
 # 严禁包含 alive / knocked / spectating / alt_tab 等任何非终局理由
 SEAL_ALLOWED_REASONS = frozenset(
@@ -47,7 +76,11 @@ STATE_TO_SEG = {
     STATE_DEAD: "dead",
 }
 
-MAX_BUFFERED_TICKS = 480  # 单局内存硬上限 约 6 MB
+MAX_BUFFERED_TICKS = 480  # 单局 HUD 切片内存硬上限 约 6 MB
+MAX_MINIMAP_FRAMES = 1600  # 96x96 uint8 灰度小地图环形缓冲硬上限 约 14.1 MB
+MINIMAP_CRUISE_SEC = 1.0  # 平跑 1 Hz
+MINIMAP_COMBAT_SEC = 0.5  # 交战/HUD 变化后 8 秒内 2 Hz
+MINIMAP_COMBAT_BURST_SEC = 8.0
 HEARTBEAT_SEC = 3.0
 
 
@@ -67,6 +100,10 @@ class SealedMatchBuffer:
         self._heartbeat_sec = float(heartbeat_sec)
         self._max_ticks = max(8, int(max_ticks))
         self._lock = threading.Lock()
+        self._publish_lock = threading.Lock()
+        self._bg_threads: list[threading.Thread] = []
+        self._last_sealed_info: dict[str, Any] | None = None
+        self._pending_match_id: int | None = None
         self._gate = InkMaskDiff()
         self._reset_locked()
 
@@ -79,6 +116,17 @@ class SealedMatchBuffer:
         self._current_seg: dict[str, Any] | None = None
         self._segments: list[dict[str, Any]] = []
         self._ticks: list[dict[str, Any]] = []
+        self._minimap_frames: list[dict[str, Any]] = []
+        self._vitals_ticks: list[Any] = []
+        self._last_minimap_t: float = -1e9
+        self._last_bgr_t: float = -1e9
+        self._prev_mm_gray: np.ndarray | None = None
+        self._last_ring_phase_t: float = -1e9
+        self._last_swatch_t: float = -1e9
+        self._prev_ring_closing: bool | None = None
+        self._fullmap_frames: list[dict[str, Any]] = []
+        self._last_fullmap_t: float = -1e9
+        self._combat_burst_until: float = -1e9
         self._events: list[dict[str, Any]] = []
         self._fullmap_anchors: list[dict[str, Any]] = []
         self._game_ratio: float | None = None
@@ -94,6 +142,16 @@ class SealedMatchBuffer:
     def buffered_ticks(self) -> int:
         with self._lock:
             return len(self._ticks)
+
+    @property
+    def buffered_minimap_frames(self) -> int:
+        with self._lock:
+            return len(self._minimap_frames)
+
+    @property
+    def buffered_fullmap_frames(self) -> int:
+        with self._lock:
+            return len(self._fullmap_frames)
 
     def _transition_segment_locked(self, seg_state: str, t_rel: float) -> int:
         if self._current_seg is None:
@@ -149,8 +207,9 @@ class SealedMatchBuffer:
         spectating: bool = False,
         game_ratio: float | None = None,
         field_rois: dict[str, Any] | None = None,
+        bars: Any = _UNSET,
     ) -> bool:
-        """局内单帧静默采样：仅做 0.05ms 像素门控与纯内存缓存 绝不跑推理绝不写盘。"""
+        """局内单帧静默采样：仅做 <0.15ms 像素门控与纯内存缓存 绝不跑推理绝不写盘。"""
         with self._lock:
             if not self._active:
                 self._active = True
@@ -171,9 +230,36 @@ class SealedMatchBuffer:
             if seg_state not in ("alive", "knocked") or frame is None or frame.size == 0 or hud is None:
                 return False
 
+            # 热路径透传 layout.bars() 走 is_fullmap_open 0.05-0.14ms 倒置短路快路
+            eff_bars = layout.bars() if bars is _UNSET else bars
+            if is_fullmap_open(frame, game_ratio=self._game_ratio, bars=eff_bars):
+                if (t_rel - self._last_fullmap_t) >= FULLMAP_MIN_INTERVAL_SEC - 1e-6:
+                    jpg = extract_fullmap_512_jpeg(
+                        frame,
+                        quality=FULLMAP_JPEG_QUALITY,
+                        game_ratio=self._game_ratio,
+                        bars=eff_bars,
+                    )
+                    if jpg:
+                        self._last_fullmap_t = t_rel
+                        if len(self._fullmap_frames) >= MAX_FULLMAP_FRAMES:
+                            self._fullmap_frames = self._fullmap_frames[::2]
+                        self._fullmap_frames.append({"t": t_rel, "segment_id": seg_id, "jpeg": jpg})
+                return False
+
             top_snip = hud.top_snip(frame, field_rois=field_rois)
             clock_bgr, ring_closing = extract_clock_crop(frame, game_ratio=self._game_ratio)
             compass_bgr = extract_compass_heading_crop(frame, game_ratio=self._game_ratio)
+            ring_phase: int | None = None
+            if not ring_closing and (
+                (t_rel - self._last_ring_phase_t) >= RING_PHASE_SAMPLE_INTERVAL_SEC - 1e-6
+                or self._prev_ring_closing is True
+            ):
+                rp, _ = read_ring_phase_badge(frame, game_ratio=self._game_ratio, ring_closing=False)
+                if rp is not None:
+                    ring_phase = rp
+                    self._last_ring_phase_t = t_rel
+            self._prev_ring_closing = ring_closing
             gate_crops: dict[str, np.ndarray] = {}
             if top_snip is not None and top_snip.img.size:
                 gate_crops["top_right"] = top_snip.img
@@ -184,6 +270,65 @@ class SealedMatchBuffer:
 
             force_hb = (t_rel - self._last_hb_t) >= self._heartbeat_sec
             dirty, _ = self._gate.dirty_fields(gate_crops, force_all=force_hb)
+            if dirty and not force_hb:
+                self._combat_burst_until = max(self._combat_burst_until, t_rel + MINIMAP_COMBAT_BURST_SEC)
+
+            # 热路径 96x96 小地图环形缓冲（平跑 1 Hz / 交战 2 Hz；[6.5s, 10s] 平稳帧差采 BGR，转灰前即采即弃队友点 + 1D 血甲）
+            mm_interval = MINIMAP_COMBAT_SEC if t_rel <= self._combat_burst_until else MINIMAP_CRUISE_SEC
+            if (t_rel - self._last_minimap_t) >= mm_interval - 1e-6:
+                mh = try_load_micro_hud()
+                has_mm = has_minimap_frame(frame, game_ratio=self._game_ratio)
+                mm_blobs: list[Any] = []
+                if has_mm:
+                    mm_bgr = extract_minimap_96_bgr(frame, game_ratio=self._game_ratio)
+                    if mm_bgr is not None:
+                        if mh is not None:
+                            mm_blobs = mh.extract_minimap_teammate_blobs_96(mm_bgr, is_rot=False)
+                        mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
+                        dt_bgr = t_rel - self._last_bgr_t
+                        want_bgr = (dt_bgr >= MINIMAP_BGR_MAX_INTERVAL_SEC - 1e-6) or (
+                            dt_bgr >= MINIMAP_BGR_MIN_INTERVAL_SEC - 1e-6 and is_minimap_steady(self._prev_mm_gray, mm_gray)
+                        )
+                        mm_frame = mm_bgr if want_bgr else mm_gray
+                        if want_bgr:
+                            self._last_bgr_t = t_rel
+                        self._prev_mm_gray = mm_gray
+                    else:
+                        mm_frame = None
+                    if mh is not None:
+                        want_sw = (t_rel - self._last_swatch_t) >= VITALS_SWATCH_INTERVAL_SEC - 1e-6
+                        vt = mh.extract_squad_vitals_1d(
+                            frame,
+                            t_sec=t_rel,
+                            segment_id=seg_id,
+                            aspect=self._game_ratio,
+                            bars=eff_bars,
+                            read_teammates=True,
+                            sample_swatches=want_sw,
+                        )
+                        if vt.valid:
+                            if len(self._vitals_ticks) >= MAX_MINIMAP_FRAMES:
+                                self._vitals_ticks = self._vitals_ticks[::2]
+                            self._vitals_ticks.append(vt)
+                            if want_sw and (vt.mate1_hue is not None or vt.mate2_hue is not None):
+                                self._last_swatch_t = t_rel
+                else:
+                    mm_frame = None
+                    self._prev_mm_gray = None
+                self._last_minimap_t = t_rel
+                if len(self._minimap_frames) >= MAX_MINIMAP_FRAMES:
+                    self._minimap_frames = self._minimap_frames[::2]
+                self._minimap_frames.append(
+                    {
+                        "t": t_rel,
+                        "segment_id": seg_id,
+                        "frame_96": mm_frame,
+                        "has_minimap": bool(has_mm and mm_frame is not None),
+                        "compass_bgr": compass_bgr if has_mm else None,
+                        "blobs": mm_blobs,
+                    }
+                )
+
             if not dirty:
                 return False
             if force_hb:
@@ -200,6 +345,7 @@ class SealedMatchBuffer:
                     "top_snip": top_snip,
                     "clock_bgr": clock_bgr,
                     "ring_closing": ring_closing,
+                    "ring_phase": ring_phase,
                     "compass_bgr": compass_bgr,
                 }
             )
@@ -219,9 +365,31 @@ class SealedMatchBuffer:
         with self._lock:
             self._reset_locked()
 
-    def seal_and_publish(
+    def take_snapshot(self, reason: str) -> dict[str, Any] | None:
+        """0.05ms 纯内存双缓冲切槽：在锁内瞬间取出本局快照并复位缓冲，下一局可立即录制绝不串局。"""
+        if reason not in SEAL_ALLOWED_REASONS:
+            return None
+        with self._lock:
+            if not self._active or (not self._ticks and not self._segments):
+                return None
+            snap = {
+                "reason": reason,
+                "ticks": list(self._ticks),
+                "mm_frames": list(self._minimap_frames),
+                "vitals_ticks": list(self._vitals_ticks),
+                "fullmap_frames": list(self._fullmap_frames),
+                "segments": [dict(s) for s in self._segments],
+                "events": list(self._events),
+                "anchors": list(self._fullmap_anchors),
+                "ratio": self._game_ratio,
+                "last_t": self._last_t,
+            }
+            self._reset_locked()
+            return snap
+
+    def seal_snapshot(
         self,
-        reason: str,
+        snapshot: dict[str, Any],
         *,
         hud: Any = None,
         match_meta: dict[str, Any] | None = None,
@@ -231,22 +399,18 @@ class SealedMatchBuffer:
         priors: dict[str, Any] | None = None,
         ended_at: str | None = None,
         file_stem: str | None = None,
-    ) -> tuple[Path, dict[str, Any]] | None:
-        """明确收到终局信号后 批量推理并原子发布 sealed=True 的上一局复盘。"""
-        if reason not in SEAL_ALLOWED_REASONS:
-            return None
-
-        # with lock 内仅做纯内存快照提取与复位 严禁在锁内做模型推理或磁盘 IO
-        with self._lock:
-            if not self._active or (not self._ticks and not self._segments):
-                return None
-            ticks = list(self._ticks)
-            segments = [dict(s) for s in self._segments]
-            events = list(self._events)
-            anchors = list(self._fullmap_anchors)
-            ratio = self._game_ratio
-            last_t = self._last_t
-            self._reset_locked()
+    ) -> tuple[Path, dict[str, Any]]:
+        """在锁外对已切槽快照执行 ConvCTCv2（width=128）、VO、map_register 与原子落盘。"""
+        reason = str(snapshot["reason"])
+        ticks = list(snapshot["ticks"])
+        mm_frames = list(snapshot["mm_frames"])
+        vitals_ticks = list(snapshot.get("vitals_ticks") or ())
+        fullmap_frames = list(snapshot["fullmap_frames"])
+        segments = list(snapshot["segments"])
+        events = list(snapshot["events"])
+        anchors = list(snapshot["anchors"])
+        ratio = snapshot["ratio"]
+        last_t = float(snapshot["last_t"])
 
         if reason == "champion":
             events.append({"t": round(last_t, 3), "type": "champion", "segment_id": segments[-1]["segment_id"] if segments else 0})
@@ -266,6 +430,7 @@ class SealedMatchBuffer:
                 "t": item["t"],
                 "segment_id": item["segment_id"],
                 "ring_closing": item.get("ring_closing"),
+                "ring_phase": item.get("ring_phase"),
             }
             raw_ticks.append(raw_entry)
             if engine is None:
@@ -292,7 +457,7 @@ class SealedMatchBuffer:
                 decoded = engine.infer_crops(
                     batch_crops[start : start + chunk_size],
                     fields=batch_fields[start : start + chunk_size],
-                    width=96,
+                    width=CRNN_INFER_WIDTH,
                 )
                 for (tick_idx, fname), dec in zip(batch_refs[start : start + chunk_size], decoded):
                     if dec.rejected:
@@ -314,6 +479,156 @@ class SealedMatchBuffer:
         if ratio is not None:
             priors_all["game_aspect_ratio"] = round(ratio, 4)
         priors_all["seal_reason"] = reason
+        priors_all["fullmap_frames_buffered"] = len(fullmap_frames)
+
+        # 终局在锁外执行零 PyTorch 双路里程计（LK + 2D FFT）与 map_register 全局配准
+        reg_meta: dict[str, Any] = {}
+        aligned_steps: list[minimap_vo.VoStep] = []
+        aligned_headings: list[float | None] = []
+        blobs_per_frame: list[list[Any]] = []
+        match_meta_eff = dict(match_meta or {})
+        if mm_frames or fullmap_frames:
+            valid_idx = [
+                i
+                for i, mf in enumerate(mm_frames)
+                if mf.get("has_minimap") and (mf.get("frame_96") is not None or mf.get("gray_96") is not None)
+            ]
+            mm_headings: list[float | None] = [None] * len(valid_idx)
+            if engine is not None and valid_idx:
+                cmp_crops: list[np.ndarray] = []
+                cmp_pos: list[int] = []
+                for pos, mi in enumerate(valid_idx):
+                    cb = mm_frames[mi].get("compass_bgr")
+                    if cb is not None and cb.size:
+                        cmp_crops.append(cb)
+                        cmp_pos.append(pos)
+                for start in range(0, len(cmp_crops), 256):
+                    sub = cmp_crops[start : start + 256]
+                    decs = engine.infer_crops(sub, fields=["compass_heading"] * len(sub), width=CRNN_INFER_WIDTH)
+                    for pos, dec in zip(cmp_pos[start : start + 256], decs):
+                        if not dec.rejected:
+                            try:
+                                mm_headings[pos] = float(int(dec.text))
+                            except ValueError:
+                                pass
+
+            vo_valid = (
+                minimap_vo.estimate_trajectory_odometry(
+                    [mm_frames[i].get("frame_96") if mm_frames[i].get("frame_96") is not None else mm_frames[i].get("gray_96") for i in valid_idx],
+                    [mm_frames[i]["t"] for i in valid_idx],
+                    [mm_frames[i]["segment_id"] for i in valid_idx],
+                    headings_deg=mm_headings,
+                    minimap_rotate=priors_all.get("minimap_rotate"),
+                )
+                if valid_idx
+                else []
+            )
+            vo_by_idx = {slot_i: (st, hdg) for slot_i, st, hdg in zip(valid_idx, vo_valid, mm_headings)}
+            aligned_frames: list[np.ndarray] = []
+            skydive_mask: list[bool] = []
+            zero_frame = np.zeros((minimap_vo.VO_SIZE, minimap_vo.VO_SIZE), dtype=np.uint8)
+            last_cum_x, last_cum_y = 0.0, 0.0
+            last_seg_id: int | None = None
+            for i, mf in enumerate(mm_frames):
+                cur_seg = int(mf["segment_id"])
+                if last_seg_id != cur_seg:
+                    last_cum_x, last_cum_y = 0.0, 0.0
+                    last_seg_id = cur_seg
+                blobs_per_frame.append(list(mf.get("blobs") or []))
+                if i in vo_by_idx:
+                    st_i, hdg_i = vo_by_idx[i]
+                    last_cum_x, last_cum_y = float(st_i.cum_x_px), float(st_i.cum_y_px)
+                    f96 = mf.get("frame_96") if mf.get("frame_96") is not None else mf.get("gray_96")
+                    aligned_steps.append(st_i)
+                    aligned_frames.append(f96)
+                    aligned_headings.append(hdg_i if hdg_i is not None else st_i.heading_deg)
+                    skydive_mask.append(False)
+                else:
+                    aligned_steps.append(
+                        minimap_vo.VoStep(
+                            t=float(mf["t"]),
+                            segment_id=cur_seg,
+                            dx_px=None,
+                            dy_px=None,
+                            cum_x_px=last_cum_x,
+                            cum_y_px=last_cum_y,
+                            method="skydive",
+                            state="skydive",
+                            confidence=0.0,
+                            inliers=0,
+                            psr=0.0,
+                            dt=0.0,
+                        )
+                    )
+                    aligned_frames.append(zero_frame)
+                    aligned_headings.append(None)
+                    skydive_mask.append(True)
+
+            map_slug, _ = resolve_map_info({"match": match_meta_eff})
+            clk_solved = _filter_ring_clocks(
+                [(float(rt["t"]), rt.get("ring_clock_sec"), rt.get("ring_closing")) for rt in raw_ticks]
+            )
+            ring_t_live = [float(rt["t"]) for rt in raw_ticks]
+            ring_clk_live = [c[0] for c in clk_solved]
+            # 使用 RANSAC 时钟滤波确认后的 ring_closing（未确认闪烁帧保持 None），避免缩圈中途偶发闪烁误拆轮次
+            ring_cls_live = [c[2] for c in clk_solved]
+            ring_ph_live = [rt.get("ring_phase") for rt in raw_ticks]
+            fused_pts, reg_anchors = register_sealed_trajectory(
+                frames_96=aligned_frames,
+                vo_steps=aligned_steps,
+                fullmap_frames=fullmap_frames,
+                skydive_mask=skydive_mask,
+                headings_deg=aligned_headings,
+                minimap_rotate=priors_all.get("minimap_rotate"),
+                ring_t_secs=ring_t_live,
+                ring_clock_secs=ring_clk_live,
+                ring_closings=ring_cls_live,
+                ring_phases=ring_ph_live,
+                map_slug=map_slug,
+                base_dir=self._out_root,
+                out_meta=reg_meta,
+            )
+            if reg_meta.get("resolved_map_slug"):
+                match_meta_eff.setdefault("map", str(reg_meta["resolved_map_slug"]))
+                priors_all["resolved_map_slug"] = str(reg_meta["resolved_map_slug"])
+            if reg_anchors:
+                anchors.extend(reg_anchors)
+
+            # 按同 segment 最近时间将里程计位姿（以及可选全局配准坐标）回填到 raw_ticks
+            by_seg: dict[int, list[tuple[float, minimap_vo.VoStep]]] = {}
+            for st in aligned_steps:
+                by_seg.setdefault(st.segment_id, []).append((st.t, st))
+            fused_by_seg: dict[int, list[tuple[float, dict[str, Any]]]] = {}
+            for fp in fused_pts:
+                fused_by_seg.setdefault(int(fp["segment_id"]), []).append((float(fp["t"]), fp))
+
+            for rt in raw_ticks:
+                seg_key = int(rt.get("segment_id", 0))
+                t_rt = float(rt["t"])
+                cand_list = by_seg.get(seg_key)
+                if cand_list:
+                    best_t_s, best_st = min(cand_list, key=lambda row: abs(row[0] - t_rt))
+                    if abs(best_t_s - t_rt) <= 2.5:
+                        rt["minimap_state"] = best_st.state
+                        rt["minimap_conf"] = best_st.confidence
+                        if best_st.state != "skydive":
+                            rt["vo_dx_px"] = best_st.dx_px
+                            rt["vo_dy_px"] = best_st.dy_px
+                            rt["vo_cum_x_px"] = best_st.cum_x_px
+                            rt["vo_cum_y_px"] = best_st.cum_y_px
+                            rt["vo_method"] = best_st.method
+                        if best_st.heading_deg is not None and rt.get("heading_deg") is None:
+                            rt["heading_deg"] = best_st.heading_deg
+                fused_cands = fused_by_seg.get(seg_key)
+                if fused_cands:
+                    best_t_f, best_fp = min(fused_cands, key=lambda row: abs(row[0] - t_rt))
+                    if abs(best_t_f - t_rt) <= 2.5:
+                        rt["minimap_xy"] = best_fp["minimap_xy"]
+                        rt["minimap_state"] = best_fp["minimap_state"]
+                        if best_fp.get("minimap_conf") is not None:
+                            rt["minimap_conf"] = best_fp["minimap_conf"]
+                        if best_fp.get("ring_phase") is not None and rt.get("ring_phase") is None:
+                            rt["ring_phase"] = best_fp["ring_phase"]
 
         now_iso = ended_at or datetime.now().isoformat(timespec="seconds")
         payload = build_replay_payload(
@@ -322,27 +637,199 @@ class SealedMatchBuffer:
             events=events,
             weapon_holds=weapon_holds,
             fullmap_anchors=anchors,
-            match_meta=match_meta,
+            match_meta=match_meta_eff,
             game_priors=priors_all,
             model_meta=engine.model_summary() if engine is not None else {},
             ended_at=now_iso,
             source="live_sealed",
         )
+        if vitals_ticks or blobs_per_frame or reg_meta.get("fused_objs"):
+            micro = synthesize_micro_hud_analytics(
+                vitals_ticks=vitals_ticks,
+                blobs_per_frame=blobs_per_frame,
+                fights=payload.get("fights") or (),
+                fused_objs=reg_meta.get("fused_objs") or (),
+                vo_steps=aligned_steps,
+                anchors_objs=reg_meta.get("anchors_objs") or (),
+                atlas_ref=reg_meta.get("atlas_ref"),
+                map_calib=reg_meta.get("map_calib"),
+                headings_deg=aligned_headings or None,
+                minimap_rotate=priors_all.get("minimap_rotate"),
+                events=payload.get("events") or (),
+            )
+            fv_map = micro.get("fight_vitals_by_id") or {}
+            for fw in payload.get("fights") or ():
+                fv_row = fv_map.get(int(fw.get("fight_id", 0)))
+                if fv_row:
+                    fw["entry_hp"] = fv_row["entry_hp"]
+                    fw["entry_shield"] = fv_row["entry_shield"]
+                    fw["damage_taken"] = fv_row["damage_taken"]
+                    fw["trade_ratio"] = fv_row["trade_ratio"]
+            payload["vitals_summary"] = micro.get("vitals_summary")
+            payload["squad_spread"] = micro.get("squad_spread")
+            payload["death_diagnosis"] = micro.get("death_diagnosis") or []
+            payload = normalize_replay_payload(payload)
+            payload["pressure"] = replay_pressure.solve_pressure_analytics(
+                vitals_ticks=vitals_ticks,
+                samples=payload.get("samples") or (),
+                fights=payload.get("fights") or (),
+                events=payload.get("events") or (),
+                audio_events=payload.get("audio_events") or (),
+                squad_spread=payload.get("squad_spread"),
+                ring_decisions=payload.get("ring_decisions") or (),
+                map_span_meters=payload.get("map_span_meters"),
+                duration=payload.get("duration"),
+            )
+            payload["fights"] = replay_pressure.attach_pressure_to_fights(
+                payload.get("fights") or [],
+                payload["pressure"],
+            )
+        if reg_meta.get("resolved_map_slug") and not payload.get("map_slug"):
+            payload["map_slug"] = str(reg_meta["resolved_map_slug"])
 
         root = replays_root(self._out_root)
         stem = file_stem or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         out_path = root / f"{stem}{REPLAY_SUFFIX}"
-        atomic_write_json(out_path, payload)
-        atomic_write_json(
-            root / LATEST_INDEX_NAME,
-            {
-                "schema_version": payload["schema_version"],
-                "sealed": True,
-                "ended_at": payload["ended_at"],
-                "file": out_path.name,
+        with self._publish_lock:
+            atomic_write_json(out_path, payload)
+            atomic_write_json(
+                root / LATEST_INDEX_NAME,
+                {
+                    "schema_version": payload["schema_version"],
+                    "sealed": True,
+                    "ended_at": payload["ended_at"],
+                    "file": out_path.name,
+                    "match": payload.get("match") or {},
+                    "summary": payload.get("summary") or {},
+                },
+            )
+            self._last_sealed_info = {
+                "path": out_path,
                 "match": payload.get("match") or {},
                 "summary": payload.get("summary") or {},
-            },
-        )
-        prune_old_replays(root)
+            }
+            if self._pending_match_id is not None:
+                link_replay_to_match(
+                    self._pending_match_id,
+                    out_path,
+                    base_dir=self._out_root,
+                    summary=payload.get("summary") or {},
+                    match_meta=payload.get("match") or {},
+                )
+                self._pending_match_id = None
+            prune_old_replays(root)
         return out_path, payload
+
+    def link_last_sealed_to_match(self, match_id: int) -> Path | None:
+        """将刚封存（或正在后台封存）的上一局复盘关联到战绩 match_id（零 evo.db 改动）。"""
+        try:
+            mid = int(match_id)
+        except (TypeError, ValueError):
+            return None
+        if mid <= 0:
+            return None
+        with self._publish_lock:
+            bg_alive = any(th.is_alive() for th in self._bg_threads)
+            if bg_alive:
+                self._pending_match_id = mid
+                return None
+            info = self._last_sealed_info
+            if info is None or not Path(info["path"]).is_file():
+                self._pending_match_id = mid
+                return None
+            return link_replay_to_match(
+                mid,
+                info["path"],
+                base_dir=self._out_root,
+                summary=info.get("summary") or {},
+                match_meta=info.get("match") or {},
+            )
+
+    def seal_and_publish(
+        self,
+        reason: str,
+        *,
+        hud: Any = None,
+        match_meta: dict[str, Any] | None = None,
+        weapon_holds: list[dict[str, Any]] | None = None,
+        extra_events: list[dict[str, Any]] | None = None,
+        inferencer: CrnnInferencer | None = None,
+        priors: dict[str, Any] | None = None,
+        ended_at: str | None = None,
+        file_stem: str | None = None,
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """明确收到终局信号后 同步批量推理并原子发布 sealed=True 的上一局复盘。"""
+        snap = self.take_snapshot(reason)
+        if snap is None:
+            return None
+        return self.seal_snapshot(
+            snap,
+            hud=hud,
+            match_meta=match_meta,
+            weapon_holds=weapon_holds,
+            extra_events=extra_events,
+            inferencer=inferencer,
+            priors=priors,
+            ended_at=ended_at,
+            file_stem=file_stem,
+        )
+
+    def seal_and_publish_async(
+        self,
+        reason: str,
+        *,
+        hud: Any = None,
+        match_meta: dict[str, Any] | None = None,
+        weapon_holds: list[dict[str, Any]] | None = None,
+        extra_events: list[dict[str, Any]] | None = None,
+        inferencer: CrnnInferencer | None = None,
+        priors: dict[str, Any] | None = None,
+        ended_at: str | None = None,
+        file_stem: str | None = None,
+        on_done: Callable[[Path, dict[str, Any]], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> bool:
+        """0.05ms 同步切槽拿快照 + 后台线程串行计算写盘，彻底防连排秒排阻塞与串局。"""
+        snap = self.take_snapshot(reason)
+        if snap is None:
+            return False
+        meta_copy = dict(match_meta) if match_meta else None
+        holds_copy = [dict(h) for h in weapon_holds] if weapon_holds else None
+        extra_copy = [dict(e) for e in extra_events] if extra_events else None
+        priors_copy = dict(priors) if priors is not None else None
+
+        def _worker() -> None:
+            try:
+                out_path, payload = self.seal_snapshot(
+                    snap,
+                    hud=hud,
+                    match_meta=meta_copy,
+                    weapon_holds=holds_copy,
+                    extra_events=extra_copy,
+                    inferencer=inferencer,
+                    priors=priors_copy,
+                    ended_at=ended_at,
+                    file_stem=file_stem,
+                )
+                if on_done is not None:
+                    on_done(out_path, payload)
+            except Exception as err:
+                if on_error is not None:
+                    on_error(err)
+
+        th = threading.Thread(target=_worker, name="replay-seal", daemon=True)
+        with self._lock:
+            self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+            self._bg_threads.append(th)
+        th.start()
+        return True
+
+    def wait_pending(self, timeout: float = 5.0) -> None:
+        """收尾阶段等待后台已切槽的赛后复盘封存线程落盘完成。"""
+        with self._lock:
+            threads = list(self._bg_threads)
+        for th in threads:
+            if th.is_alive():
+                th.join(timeout=max(0.1, float(timeout)))
+        with self._lock:
+            self._bg_threads = [t for t in self._bg_threads if t.is_alive()]

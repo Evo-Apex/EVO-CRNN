@@ -7,6 +7,7 @@ from math import isfinite
 import game_aspect
 import game_lang
 import layout
+from evo_log import EVO_LOGI
 
 from . import state
 from .anchors import detect_content_rect
@@ -38,11 +39,11 @@ def _brightness(frame):
 class LiveCalibrationManager:
     """在采集进程里保存新区域，并为当前画面追踪校准进度。"""
 
-    def __init__(self, store=None, resolver=None, engine=None, *, log=None, state_path=None, probe_interval=2.0,
+    def __init__(self, store=None, resolver=None, engine=None, *, state_path=None, probe_interval=2.0,
                  on_milestone=None, clock=time.monotonic):
         self.store = (resolver.store if resolver is not None else ProfileStore()) if store is None else store
         self.resolver = RoiResolver(self.store) if resolver is None else resolver
-        self.engine, self.log, self.state_path = engine, log or (lambda message: None), state_path
+        self.engine, self.state_path = engine, state_path
         self.probe_interval = probe_interval
         self.clock = clock
         self.on_milestone = on_milestone
@@ -246,14 +247,14 @@ class LiveCalibrationManager:
             status = status or state.build_calibration_status(self.store, self.state_path, screen_size=size)
             prefix = f"检测到非官方适配画面比例 {label}"
             if status["core_ready"]:
-                self.log(prefix + "，已切换至该比例的已存校准区域")
+                EVO_LOGI("live_auto", prefix + "，已切换至该比例的已存校准区域")
             else:
                 if ignored:
                     width, height = self._video_size or size
                     if abs(width / height - ratio) < layout.SAME_ASPECT:
                         prefix += f"（{width}×{height}）"
                     prefix += f"，已将 {ignored} 份不匹配的本机校准配置置为不适用"
-                self.log(prefix + "，请打 1 把排位赛自动完成全页面适配")
+                EVO_LOGI("live_auto", prefix + "，请打 1 把排位赛自动完成全页面适配")
         return self._state
 
     def _milestone_environment(self, size):
@@ -289,7 +290,7 @@ class LiveCalibrationManager:
                        and (environment, name) not in self._milestones_announced]
             self._milestones_announced.update((environment, name) for name in reached)
             if "core_ready" in reached and prompt_key in self._milestones_announced and not current["full_ready"]:
-                self.log(CORE_READY_MESSAGE)
+                EVO_LOGI("live_auto", CORE_READY_MESSAGE)
                 reached.remove("core_ready")
             if reached:
                 self.on_milestone(reached[-1], size)
@@ -304,9 +305,9 @@ class LiveCalibrationManager:
             event = self._state["last_event"]
             if event and event != previous:
                 suffix = "，将在下一局总结页或下次开箱时校准" if self._state["resolution_changed"] else ""
-                self.log(event + suffix)
+                EVO_LOGI("live_auto", event + suffix)
         except OSError as exc:
-            self.log(f"无法保存分辨率校准状态：{exc}")
+            EVO_LOGI("live_auto", f"无法保存分辨率校准状态：{exc}")
 
     def _record_calibrated(self, page_type, profile, summary, pack, *, detail=""):
         try:
@@ -314,9 +315,9 @@ class LiveCalibrationManager:
                                                   has_summary=state.page_ready("summary", summary.field_rois),
                                                   has_pack=state.pack_is_ready(pack),
                                                   state_path=self.state_path, detail=detail)
-            self.log(self._state["last_event"])
+            EVO_LOGI("live_auto", self._state["last_event"])
         except OSError as exc:
-            self.log(f"校准配置已保存，无法更新状态：{exc}")
+            EVO_LOGI("live_auto", f"校准配置已保存，无法更新状态：{exc}")
         if page_type in _GEOMETRY_PAGES or page_type == "hud":
             self.refresh_hud_profiles()
         if self._last_size in (None, profile.resolution):
@@ -352,7 +353,7 @@ class LiveCalibrationManager:
             readings = result.validation.get("fields", {})
             labels = "、".join(readings[name]["label"] for name in result.uncertain_fields if name in readings)
             detail = f"需补齐：{labels}" if labels else "战绩读数待核对"
-            self.log(f"总结页自动校准暂未通过（{detail}），稍后重试")
+            EVO_LOGI("live_auto", f"总结页自动校准暂未通过（{detail}），稍后重试")
         return None
 
     def _summary_geometry(self, frame, profile, aspect):
@@ -389,7 +390,7 @@ class LiveCalibrationManager:
         return True
 
     def _use_learned_aspect(self, frame, profile, aspect, bars):
-        if profile.game_aspect is None or not is_official_aspect(aspect):
+        if is_official_aspect(profile.game_aspect) or not is_official_aspect(aspect):
             return aspect
         if self._automatic_aspect and self._last_size == profile.resolution:
             self._learned_aspect = profile.game_aspect
@@ -449,7 +450,7 @@ class LiveCalibrationManager:
             self._record_calibrated("summary", profile, resolved, pack)
             return resolved if resolved.active else None
         except (OSError, CalibrationValidationError) as exc:
-            self.log(f"无法保存战绩总结页自动校准：{exc}")
+            EVO_LOGI("live_auto", f"无法保存战绩总结页自动校准：{exc}")
             return None
 
     def _may_calibrate(self, page, size, aspect, *, recognized=False, language=None, bars=None):
@@ -494,7 +495,7 @@ class LiveCalibrationManager:
             profile_id = f"auto-pack-{size[0]}x{size[1]}"
             existing = self.store.load(profile_id)
             if existing is not None and (existing.page_type != "pack" or existing.source != "auto"):
-                self.log(f"开箱自动校准的配置名称已被占用：{profile_id}")
+                EVO_LOGI("live_auto", f"开箱自动校准的配置名称已被占用：{profile_id}")
                 return None
             # 同画幅的旧配置可能记录了推测的比例，新发现的框通过回读后一起更新。
             refresh_fields = existing is not None and existing.game_aspect is not None
@@ -511,7 +512,7 @@ class LiveCalibrationManager:
                     reward_detail = f"，批量奖励页仍缺：{'、'.join(missing)}"
                 gap = (size, tuple(missing)) if missing else None
                 if profile is None and gap is not None and gap != self._last_pack_reward_gap:
-                    self.log(f"检测到批量奖励页，仍缺：{'、'.join(missing)}")
+                    EVO_LOGI("live_auto", f"检测到批量奖励页，仍缺：{'、'.join(missing)}")
                 self._last_pack_reward_gap = gap
             if profile is None:
                 return None
@@ -527,7 +528,7 @@ class LiveCalibrationManager:
             self._record_calibrated("pack", profile, summary, resolved, detail=detail)
             return resolved if resolved.active else None
         except (OSError, CalibrationValidationError) as exc:
-            self.log(f"无法保存开箱页自动校准：{exc}")
+            EVO_LOGI("live_auto", f"无法保存开箱页自动校准：{exc}")
             return None
 
     def _probe_due(self, page, environment, now_ts):
@@ -588,7 +589,7 @@ class LiveCalibrationManager:
             resolved = resolve(size, language, aspect, detected_bars)
             return resolved if resolved.active else None
         except (OSError, CalibrationValidationError) as exc:
-            self.log(f"无法保存{state._PAGES[page]}自动校准：{exc}")
+            EVO_LOGI("live_auto", f"无法保存{state._PAGES[page]}自动校准：{exc}")
             return None
 
     def maybe_calibrate_lobby(self, frame, *, screen, language, bars=None, aspect=None, now_ts=None):

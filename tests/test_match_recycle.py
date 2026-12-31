@@ -389,7 +389,7 @@ def redteam_regression_checks(checks, client, token):
             "score": ranks.score("黄金", "III", 350),
         }
         storage.save_lobby(conn, new_lobby)
-        calibration.calibrate(conn, new_lobby, log=lambda _: None)
+        calibration.calibrate(conn, new_lobby)
         live_after = storage.get_match(conn, m_early_live)
     checks["R2-P1-1：回大厅校准不越过已删局错写更早现存局段位，而是精确反推"] = (
         live_after is not None

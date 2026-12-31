@@ -15,7 +15,6 @@
 """
 
 import json
-import logging
 import re
 import sys
 import urllib.error
@@ -27,8 +26,8 @@ import live_status
 import net_route
 import storage
 import telemetry
+from evo_log import EVO_LOGI
 
-log = logging.getLogger("evo")
 
 PATH = "/v1/recommend"
 TIMEOUT = 15  # 秒：同反馈版
@@ -173,9 +172,9 @@ def create(text, kind, platform, reason):
         reply = _post({"id": feedback.feedback_id(), "url": link, "platform": platform, "kind": kind, "reason": reason,
                        "version": storage.APP_VERSION})
     except RecommendError as e:
-        log.info("推荐主播：没提交上（%s）", e)
+        EVO_LOGI("recommend", "推荐主播：没提交上（%s）", e)
         return {"ok": False, "error": str(e), "field": e.field, "offline": e.offline}
-    log.info("推荐主播：提交了（%s，%s%s）", platform_name(platform), KINDS[kind], "，一天内推荐过这个地址" if reply.get("again") else "")
+    EVO_LOGI("recommend", "推荐主播：提交了（%s，%s%s）", platform_name(platform), KINDS[kind], "，一天内推荐过这个地址" if reply.get("again") else "")
     return {"ok": True}
 
 

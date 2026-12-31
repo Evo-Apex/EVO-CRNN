@@ -12,6 +12,7 @@ import sqlite3
 from contextlib import closing
 
 import app_settings
+from evo_log import EVO_LOGI, EVO_LOGW
 import messages
 from paths import DB_DIR
 
@@ -20,7 +21,7 @@ SETTING_KEYS = ("squad_key", "squad_prefs")
 MESSAGE_KIND = "squad"
 
 
-def clean(log, messages_path=None):
+def clean(messages_path=None):
     """有就删，返回删了几样（文件、设置、消息各算一样；日志、测试用）。出错只写日志，不往外抛。"""
     found = [f for f in FILES if f.exists()]
     had_settings = any(app_settings.get(k) is not None for k in SETTING_KEYS)
@@ -38,8 +39,8 @@ def clean(log, messages_path=None):
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").fetchone():
                     done += conn.execute("DELETE FROM messages WHERE kind = ?", (MESSAGE_KIND,)).rowcount > 0
     except (OSError, sqlite3.Error) as e:
-        log(f"组队大厅：删以前留下的文件没删完（{e}），下次启动再删")
+        EVO_LOGW("squad_leftovers", f"组队大厅：删以前留下的文件没删完（{e}），下次启动再删")
         return done
     if done:
-        log("组队大厅：已经下线，删掉了本机留下的组队文件、设置和消息")
+        EVO_LOGI("squad_leftovers", "组队大厅：已经下线，删掉了本机留下的组队文件、设置和消息")
     return done

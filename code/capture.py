@@ -21,11 +21,11 @@ Windows 11 上只抓 Apex 的窗口，Windows 10、找不到窗口、只抓窗�
 
 import logging
 import sys
-import time
 import winreg
 from pathlib import Path
 
 import numpy as np
+from evo_log import EVO_LOGI, EVO_LOGI_60s, EVO_LOGW_60s
 
 DXGI_ERROR_UNSUPPORTED = 0x887A0004  # "指定的设备接口或功能级别在此系统上不受支持"
 # Windows 的图形设置：每个程序一个值，名字是 exe 的完整路径，内容如 "GpuPreference=1;"（可能还有别的设置）。测试时换成别的位置
@@ -100,7 +100,7 @@ def set_power_saving(exe):
     set_preference(exe, POWER_SAVING)
 
 
-def _use_power_saving(exe, log, restart):
+def _use_power_saving(exe, restart):
     """dxcam 报 DXGI_ERROR_UNSUPPORTED 时：把 exe 设成「节能」。返回这次怎么处理的（写进说明）；
     刚设好、restart 时抛出 NeedRestart。"""
     if exe is None:
@@ -114,7 +114,7 @@ def _use_power_saving(exe, log, restart):
         return f"想把 {exe.name} 设成「节能」，写不进去（{e}）"
     if gpu_preference(exe) != POWER_SAVING:
         return f"想把 {exe.name} 设成「节能」，写了没生效"
-    log(f"截屏：dxcam 建不起来（DXGI_ERROR_UNSUPPORTED：双显卡的电脑上，{exe.name} 跑在了没接屏幕的显卡上）。"
+    EVO_LOGI("capture", f"截屏：dxcam 建不起来（DXGI_ERROR_UNSUPPORTED：双显卡的电脑上，{exe.name} 跑在了没接屏幕的显卡上）。"
         f"已在 Windows 的图形设置里把 {exe.name} 设成「节能」（原来是{GPU_PREF_NAMES.get(was, '没设过')}；"
         "设置 → 系统 → 屏幕 → 显示卡 里看得到，只改了这一项）")
     if restart:
@@ -160,7 +160,7 @@ def dxcam_processor_backend():
     return "cv2"
 
 
-def open_camera(log=print, restart=True, exe=None):
+def open_camera(restart=True, exe=None):
     """建截屏对象，返回 (截屏对象, 说明)。截屏对象有 width、height、grab(new_frame_only)、release()。
     说明：{"截法": "dxcam" 或 "mss", "dxcam": None 或建不起来的原因, "图形设置": None 或这次怎么处理的}。
     restart：刚设成「节能」时，True = 抛出 NeedRestart（记录程序：托盘程序马上新开一个），False = 这次先用 mss（测试工具）。
@@ -174,11 +174,11 @@ def open_camera(log=print, restart=True, exe=None):
         error = e
     notes["dxcam"] = f"{type(error).__name__}: {error}"
     if hresult(error) == DXGI_ERROR_UNSUPPORTED:
-        notes["图形设置"] = _use_power_saving(program_exe() if exe is None else exe, log, restart)
+        notes["图形设置"] = _use_power_saving(program_exe() if exe is None else exe, restart)
     camera = MssCamera()
     notes["截法"] = "mss"
     pref = f"；{notes['图形设置']}" if notes["图形设置"] else ""
-    log(f"截屏：dxcam 用不了（{notes['dxcam']}{pref}），改用 mss（Windows 自带的截屏，每张多花一点 CPU）")
+    EVO_LOGI("capture", f"截屏：dxcam 用不了（{notes['dxcam']}{pref}），改用 mss（Windows 自带的截屏，每张多花一点 CPU）")
     return camera, notes
 
 
@@ -227,21 +227,18 @@ class DxcamWarnings(logging.Handler):
     dxcam 用 Python 的 logging 打警告，以前没人接，Evo 的日志里看不到。同一种警告 1 分钟内只写一次，下次写时带上中间又出现了几次。
     普通信息里只写 dxcam 自己恢复截屏的那几句（"Output recovery: 2560x1440@0 -> …"、试了几次；2026-11-30：日志 2FEPU3 里
     访问丢失以后看不出 dxcam 恢复成了什么样）。losses：访问丢失了几次（live_collect 判断要不要新开记录程序用）。
-    用法：handler = DxcamWarnings.attach(log)，用完 handler.detach()。clock：测试换成假时钟。"""
+    用法：handler = DxcamWarnings.attach()，用完 handler.detach()。"""
 
-    REPEAT_SECONDS = 60
     RECOVERY = ("Output recovery", "Recovery keeps retrying")  # 这几种普通信息也写
 
-    def __init__(self, log, clock=time.monotonic):
+    def __init__(self):
         super().__init__(logging.INFO)
-        self.write, self.clock = log, clock
-        self.seen = {}  # 一种警告（没填数字的那句）→ [上次写进日志的时刻, 之后又出现了几次]
         self.count = 0  # 一共收到几次警告
         self.losses = 0  # 其中访问丢失（ACCESS_LOST，切出全屏、弹管理员确认框、显示器或显卡变了时）几次
 
     @classmethod
-    def attach(cls, log, clock=time.monotonic):
-        handler = cls(log, clock)
+    def attach(cls):
+        handler = cls()
         logger = logging.getLogger("dxcam")  # dxcam 各个文件的 logger（dxcam.dxcam、dxcam.core.…）都会传到这里
         logger.addHandler(handler)
         if logger.getEffectiveLevel() > logging.INFO:
@@ -263,15 +260,10 @@ class DxcamWarnings(logging.Handler):
             self.count += 1
             if "access loss" in text.lower():
                 self.losses += 1
-        now = self.clock()
-        key = str(record.msg)
-        last = self.seen.get(key)
-        if last is not None and now - last[0] < self.REPEAT_SECONDS:
-            last[1] += 1
-            return
-        more = f"（上次写到现在又出现 {last[1]} 次）" if last and last[1] else ""
-        self.seen[key] = [now, 0]
-        self.write(f"[{time.strftime('%H:%M:%S')}] dxcam {'警告' if warning else '恢复'}：{text}{more}")
+        if warning:
+            EVO_LOGW_60s("capture", f"dxcam 警告：{text}")
+        else:
+            EVO_LOGI_60s("capture", f"dxcam 恢复：{text}")
 
 
 if __name__ == "__main__":

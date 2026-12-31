@@ -19,6 +19,7 @@ import winreg
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings  # noqa: E402
@@ -95,18 +96,18 @@ def module_checks():
     app = folder("reg-app", installed_=True)
     data = BASE / "reg-data"
     set_key(app, "0.7.6")
-    logs = []
+    logs = evo_log_list()
     out["一键更新后：版本号改成现在的"] = (
-        installed.sync_registry(logs.append, app, TEST_KEY, "0.7.7", data) and key_value("DisplayVersion") == "0.7.7"
+        installed.sync_registry(app, TEST_KEY, "0.7.7", data) and key_value("DisplayVersion") == "0.7.7"
         and "0.7.6 改成了 0.7.7" in logs[-1])
     out["记下数据文件夹（卸载程序用）"] = key_value("EvoDataDir") == str(data)
-    out["已经一样：不再改、不记日志"] = not installed.sync_registry(logs.append, app, TEST_KEY, "0.7.7", data) and len(logs) == 1
-    out["数据文件夹换了：跟着改"] = (not installed.sync_registry(logs.append, app, TEST_KEY, "0.7.7", BASE / "moved")
+    out["已经一样：不再改、不记日志"] = not installed.sync_registry(app, TEST_KEY, "0.7.7", data) and len(logs) == 1
+    out["数据文件夹换了：跟着改"] = (not installed.sync_registry(app, TEST_KEY, "0.7.7", BASE / "moved")
                              and key_value("EvoDataDir") == str(BASE / "moved"))
     out["不是这个文件夹的登记（别处的安装版）：不动"] = (
-        not installed.sync_registry(logs.append, folder("elsewhere", installed_=True), TEST_KEY, "0.7.8", data)
+        not installed.sync_registry(folder("elsewhere", installed_=True), TEST_KEY, "0.7.8", data)
         and key_value("DisplayVersion") == "0.7.7")
-    out["压缩包版：不动登记"] = not installed.sync_registry(logs.append, folder("zip"), TEST_KEY, "0.7.8", data)
+    out["压缩包版：不动登记"] = not installed.sync_registry(folder("zip"), TEST_KEY, "0.7.8", data)
     remove_key()
 
     stub = BASE / "stub" / "Evo-register.exe"
@@ -133,44 +134,44 @@ def module_checks():
             zipped, frozen=True, stub=stub, key_path=TEST_KEY)
 
     calls, run = fake_stub()
-    logs = []
+    logs = evo_log_list()
     with mock.patch.object(installed.subprocess, "run", run):
-        ok = installed.register(logs.append, exe_dir=zipped, stub=stub, log_dir=BASE / "logs")
+        ok = installed.register(exe_dir=zipped, stub=stub, log_dir=BASE / "logs")
     args = calls[0]
     out["小安装程序：静默、装到现在的文件夹、记录写进数据文件夹的 logs"] = (
         ok and "/VERYSILENT" in args and f"/DIR={zipped}" in args
         and f"/LOG={BASE / 'logs' / installed.REGISTER_LOG}" in args and not any("MERGETASKS" in a for a in args))
     calls, run = fake_stub()
     with mock.patch.object(installed.subprocess, "run", run):
-        installed.register(logs.append, desktop=True, exe_dir=folder("desk"), stub=stub, log_dir=BASE / "logs")
+        installed.register(desktop=True, exe_dir=folder("desk"), stub=stub, log_dir=BASE / "logs")
     out["要桌面快捷方式：加上 /MERGETASKS=desktopicon"] = "/MERGETASKS=desktopicon" in calls[0]
     calls, run = fake_stub(code=1, make=False)
     with mock.patch.object(installed.subprocess, "run", run):
-        bad = installed.register(logs.append, exe_dir=folder("fail"), stub=stub, log_dir=BASE / "logs")
+        bad = installed.register(exe_dir=folder("fail"), stub=stub, log_dir=BASE / "logs")
     out["小安装程序没做完：照旧当压缩包版，日志写返回码"] = not bad and "返回码 1" in logs[-1]
     with mock.patch.object(installed.subprocess, "run", side_effect=OSError("被拦住")):
-        bad = installed.register(logs.append, exe_dir=folder("blocked"), stub=stub, log_dir=BASE / "logs")
+        bad = installed.register(exe_dir=folder("blocked"), stub=stub, log_dir=BASE / "logs")
     out["被杀毒软件拦住（跑不起来）：照旧当压缩包版"] = not bad and "没跑成" in logs[-1]
 
     fresh = folder("after-update")
     calls, run = fake_stub()
-    logs = []
+    logs = evo_log_list()
     app_settings.set_value(installed.DESKTOP_ASK_KEY, None)
     with mock.patch.object(installed.subprocess, "run", run), mock.patch.object(paths, "_in_temp", lambda p: False), \
             mock.patch.object(installed, "UNINSTALL_KEY", TEST_KEY), mock.patch.object(paths, "EXE_DIR", fresh):
-        changed = installed.after_update(logs.append, fresh, frozen=True, stub=stub, log_dir=BASE / "logs")
+        changed = installed.after_update(fresh, frozen=True, stub=stub, log_dir=BASE / "logs")
         out["一键更新好以后：原地变成安装版，不直接加桌面快捷方式"] = (
             changed and installed.is_installed(fresh) and not any("MERGETASKS" in a for a in calls[0])
             and "已原地变成安装版" in logs[-1])
         out["然后窗口顶部问一次要不要桌面快捷方式"] = installed.ask_desktop()
-        out["已经是安装版：不再跑小安装程序"] = (not installed.after_update(logs.append, fresh, frozen=True, stub=stub)
+        out["已经是安装版：不再跑小安装程序"] = (not installed.after_update(fresh, frozen=True, stub=stub)
                                      and len(calls) == 1)
-        out["回答\"不用了\"：不再问，也不跑小安装程序"] = installed.answer_desktop(logs.append, False) and not installed.ask_desktop() \
+        out["回答\"不用了\"：不再问，也不跑小安装程序"] = installed.answer_desktop(False) and not installed.ask_desktop() \
             and len(calls) == 1
         app_settings.set_value(installed.DESKTOP_ASK_KEY, True)
         with mock.patch.object(installed, "REGISTER_EXE", stub):
             out["回答\"加上\"：再跑一次小安装程序，带上桌面快捷方式"] = (
-                installed.answer_desktop(logs.append, True) and "/MERGETASKS=desktopicon" in calls[-1]
+                installed.answer_desktop(True) and "/MERGETASKS=desktopicon" in calls[-1]
                 and not installed.ask_desktop())
     return out
 

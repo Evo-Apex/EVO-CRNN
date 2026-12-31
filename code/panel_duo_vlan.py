@@ -1,6 +1,5 @@
 """虚拟局域网直连双视角复盘面板路由 双向零落盘分段流与会话控制"""
 
-import logging
 import math
 import re
 import secrets
@@ -13,8 +12,8 @@ import panel_duo_pack
 import recording_duo_ext
 import recording_duo_vlan
 import recording_room_media
+from evo_log import EVO_LOGW
 
-log = logging.getLogger("evo")
 
 _vlan_manager = recording_duo_vlan.VlanManager()
 _AUTO_OFFSET_MAX_SECONDS = 180.0
@@ -109,7 +108,7 @@ def duo_vlan_host_create():
     except recording_duo_vlan.VlanError as exc:
         return duo._duo_json({"ok": False, "code": exc.code, "error": exc.message}, 400)
     except OSError:
-        log.warning("创建直连房间监听失败", exc_info=True)
+        EVO_LOGW("panel_duo_vlan", "创建直连房间监听失败", exc_info=True)
         return duo._duo_json({"ok": False, "code": "refused", "error": "无法在所选网卡上开启临时端口，请切换网卡或稍后重试。"}, 500)
     _vlan_manager.set(sess, duo._duo_scope())
     status = _vlan_status_payload(sess)

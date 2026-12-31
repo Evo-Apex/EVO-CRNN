@@ -90,8 +90,10 @@ Evo 正常在一局的总结页、经验值页上读名次、击杀、助攻、�
 
 import argparse
 import bisect
+import contextlib
 import itertools
 import json
+import logging
 import re
 import sqlite3
 import sys
@@ -546,6 +548,33 @@ def aspect_from_log(lines):
     return found or "日志里没写"
 
 
+class _ListLogHandler(logging.Handler):
+    """把 evo 日志的消息正文收进列表，保留重放报告原来的纯文本格式。"""
+
+    def __init__(self, lines):
+        super().__init__(logging.DEBUG)
+        self.lines = lines
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+@contextlib.contextmanager
+def _capture_evo_logs(lines):
+    """临时接管 evo 日志器，让 collect() 通过统一日志宏写出的内容进入本次重放。"""
+    logger = logging.getLogger("evo")
+    old_handlers, old_level, old_propagate = logger.handlers[:], logger.level, logger.propagate
+    logger.handlers = [_ListLogHandler(lines)]
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    try:
+        yield lines
+    finally:
+        logger.handlers = old_handlers
+        logger.setLevel(old_level)
+        logger.propagate = old_propagate
+
+
 def replay_recording(video, db_path=None, aspect=None, tail_seconds=TAIL_SECONDS, hide_pages=True, classify=None):
     """把一段录像喂给真正的记录程序（live_collect.collect），返回这次的结果（字典）：
     video（Video）、matches（临时数据库里的每一局）、sources（每局读到了哪些来源）、log（collect 的日志每一行）、
@@ -584,8 +613,9 @@ def replay_recording(video, db_path=None, aspect=None, tail_seconds=TAIL_SECONDS
         # 和 tests/fake_game.py 的 run_collect 一样：dxcam.create 换成假摄像头，live_collect 里的 time 换成假时钟
         with mock.patch.object(dxcam, "create", lambda **kw: camera), \
                 mock.patch.object(live_collect, "time", clock), \
-                mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", return_value=True):
-            live_collect.collect(db_path=db, stop=stop, log=log_lines.append, game_aspect=aspect,
+                mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", return_value=True), \
+                _capture_evo_logs(log_lines):
+            live_collect.collect(db_path=db, stop=stop, game_aspect=aspect,
                                  status=status, keep_all=False)
     except Exception:  # noqa: BLE001 一段录像出错不能影响后面的：记下来，报告里写出来
         result["error"] = traceback.format_exc()

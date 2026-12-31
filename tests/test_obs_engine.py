@@ -37,6 +37,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import match_recording
@@ -231,10 +232,10 @@ def unit_checks(tmp):
     out[f"电脑上所有的声音：录设置里选的播放设备（{dev_of(picked)}），没选录默认（{dev_of(native)}）；设置读得对，乱的当没选（{junk}）"] = (
         dev_of(picked) == ["{dev-headset}"] and dev_of(native) == ["default"]
         and (chosen.audio_device, chosen.audio_device_name) == ("{dev-headset}", "耳机 (HyperX Cloud III)") and junk == ["", "", "", ""])
-    logs = []
+    logs = evo_log_list()
     rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(audio=True, audio_source="system", audio_device="{dev-headset}",
                                                                     audio_device_name="耳机 (HyperX Cloud III)"),
-                                       tmp / "rec", log=logs.append, rules=rules, obs_dir=fake)
+                                       tmp / "rec", rules=rules, obs_dir=fake)
     real_devices = obs_engine.playback_devices
     try:
         obs_engine.playback_devices = lambda: [{"id": "{dev-headset}", "name": "耳机 (HyperX Cloud III)", "default": False}]
@@ -266,10 +267,10 @@ def unit_checks(tmp):
         and chosen.audio_device == "" and junk == ["", "", "", ""])
     out[f"测试麦克风：录选的那个（{mic_of(obs_engine.mic_plan(tmp, '{mic-headset}'))}），没选录默认（{mic_of(obs_engine.mic_plan(tmp))}）"] = (
         mic_of(obs_engine.mic_plan(tmp, "{mic-headset}")) == ["{mic-headset}"] and mic_of(obs_engine.mic_plan(tmp)) == ["default"])
-    logs = []
+    logs = evo_log_list()
     rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(audio=True, mic=True, mic_device="{mic-headset}",
                                                                     mic_device_name="麦克风 (HyperX Cloud III)"),
-                                       tmp / "rec", log=logs.append, rules=rules, obs_dir=fake)
+                                       tmp / "rec", rules=rules, obs_dir=fake)
     real_mics, real_devices = obs_engine.microphones, obs_engine.playback_devices
     try:
         obs_engine.playback_devices = lambda: (_ for _ in ()).throw(AssertionError("没选播放设备，不该去读"))
@@ -389,7 +390,7 @@ def pipe_checks():
 class FakeEngineRec:
     made = []
 
-    def __init__(self, ffmpeg, options, out_dir, log=print, rules=None):
+    def __init__(self, ffmpeg, options, out_dir, rules=None):
         self.out_dir, self.events, self.hud_changes = out_dir, [], []
         FakeEngineRec.made.append(self)
 
@@ -413,7 +414,7 @@ def probe_checks(tmp):
         """在一个新的 OBS 文件夹里探 calls 次（每次启动 OBS 依次写 texts 里的日志），返回 (每次的结果, 日志, 启动了几次)。"""
         obs_dir = tmp / f"probe_{name}"
         logs_dir = obs_engine.config_dir(obs_dir) / "logs"
-        queue, lines, start = list(texts), [], len(launched)
+        queue, lines, start = list(texts), evo_log_list(), len(launched)
 
         def fake_launch(folder, pipe=None, game_window=None):
             logs_dir.mkdir(parents=True, exist_ok=True)
@@ -424,7 +425,7 @@ def probe_checks(tmp):
 
         obs_engine.launch, obs_engine.quit_obs = fake_launch, lambda proc, wait=None: None
         obs_engine.write_config = lambda folder, plan: None
-        results = [obs_engine.probe(obs_dir, log=lines.append, timeout=5, fresh=fresh) for _ in range(calls)]
+        results = [obs_engine.probe(obs_dir, timeout=5, fresh=fresh) for _ in range(calls)]
         return results, lines, len(launched) - start
 
     try:
@@ -472,7 +473,7 @@ def probe_checks(tmp):
 
         rec_dir = tmp / "probe_start_rec"
         run("start", [TIMEOUT_LOG], 0)  # 只为装好假的 launch（写到 probe_start 的日志文件夹）
-        rec = obs_engine.EmbeddedRecording("ffmpeg.exe", match_recording.options_from({}), rec_dir, log=lambda s: None,
+        rec = obs_engine.EmbeddedRecording("ffmpeg.exe", match_recording.options_from({}), rec_dir,
                                            obs_dir=tmp / "probe_start")
         try:
             rec.start()
@@ -489,7 +490,7 @@ def probe_checks(tmp):
             run(f"start_102_{gpu}", [amd_log], 0)
             obs_engine.gpu_for = lambda monitor, found=None, gpu=gpu: (0, "显卡", gpu)
             rec = obs_engine.EmbeddedRecording("ffmpeg.exe", match_recording.options_from({}), tmp / f"rec_102_{gpu}",
-                                               log=lambda s: None, obs_dir=tmp / f"probe_start_102_{gpu}")
+                                                obs_dir=tmp / f"probe_start_102_{gpu}")
             rec._check_device = lambda opts: (_ for _ in ()).throw(  # 挑好编码器后的下一步：到这里就停，不启动 OBS
                 recorder.RecordingUnavailable("到这里就算挑好了编码器"))
             try:
@@ -624,9 +625,9 @@ def adapter_checks(tmp):
 
         obs_engine.launch = fake_launch
         obs_engine.screen_luid = screen_luid if callable(screen_luid) else lambda monitor: screen_luid
-        lines = []
+        lines = evo_log_list()
         rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(source=source, audio=False), tmp / f"rec_{name}",
-                                           log=lines.append, rules=rules, obs_dir=obs_dir,
+                                            rules=rules, obs_dir=obs_dir,
                                            find_pid_name=lambda pid: "r5apex_dx12.exe")
         rec._ask = fake_ask
         rec.start()
@@ -684,19 +685,19 @@ def adapter_checks(tmp):
         obs_engine.find_dir = lambda: tmp / "obs_look"
         obs_engine.screen_luid = lambda monitor: LOW
         remove_gpu_key()
-        said, before_look = [], len(launched)
-        looks = {"两块、录整个屏幕": obs_engine.look_at_gpus(said.append, whole_screen=True),
-                 "两块、只抓窗口": obs_engine.look_at_gpus(said.append, whole_screen=False)}
+        said, before_look = evo_log_list(), len(launched)
+        looks = {"两块、录整个屏幕": obs_engine.look_at_gpus(whole_screen=True),
+                 "两块、只抓窗口": obs_engine.look_at_gpus(whole_screen=False)}
         obs_engine.gpu_luids = lambda: (LOW, LOW)
-        looks["只有一块"] = obs_engine.look_at_gpus(said.append, whole_screen=True)
+        looks["只有一块"] = obs_engine.look_at_gpus(whole_screen=True)
         obs_engine.gpu_luids = lambda: (None, None)
-        looks["Windows 太旧"] = obs_engine.look_at_gpus(said.append, whole_screen=True)
+        looks["Windows 太旧"] = obs_engine.look_at_gpus(whole_screen=True)
         obs_engine.gpu_luids = lambda: (LOW, HIGH)
         obs_engine.adapters = lambda: (_ for _ in ()).throw(ctypes.ArgumentError("想不到的错"))
-        looks["出错"] = obs_engine.look_at_gpus(said.append, whole_screen=True)
+        looks["出错"] = obs_engine.look_at_gpus(whole_screen=True)
         obs_engine.adapters = lambda: ADAPTERS
         obs_engine.find_dir = lambda: None
-        looks["没有内置 OBS"] = obs_engine.look_at_gpus(said.append, whole_screen=True)
+        looks["没有内置 OBS"] = obs_engine.look_at_gpus(whole_screen=True)
         out[f"① 看到 Apex 启动时只问 Windows、不开 OBS（启动了 {len(launched) - before_look} 次）：两块显卡、录整个屏幕 → "
             f"探编码器时顺便看；只抓窗口、只有一块、没有内置 OBS 不看；查不出几块照录不录整个屏幕；出错只说一句（{looks}）；"
             f"日志写一行（{said[:1]}）"] = (
@@ -710,7 +711,7 @@ def adapter_checks(tmp):
         # ②：在后台探编码器那次启动顺便看（不多开一次 OBS），对不上就改图形设置、不重启；下一局开录时 OBS 一启动就对
         probes = []
 
-        def fake_probe(obs_dir, log=print, adapter=None, **k):
+        def fake_probe(obs_dir, adapter=None, **k):
             """假的探编码器：记下写的 AdapterIdx；图形设置是「节能」时 OBS 用核显，不然用 N 卡（和 record 的假 OBS 一样）。"""
             probes.append(adapter)
             on_igpu = obs_engine.obs_preference(obs_dir) == "1"
@@ -720,8 +721,8 @@ def adapter_checks(tmp):
         lobby_dir = tmp / "obs_lobby"
         obs_engine.find_dir = lambda: lobby_dir
         remove_gpu_key()
-        said = []
-        obs_engine.warm_up(said.append, check_gpu=True)
+        said = evo_log_list()
+        obs_engine.warm_up(check_gpu=True)
         lobby_probes, lobby_pref = list(probes), obs_engine.obs_preference(lobby_dir)
         rec, lines, n = record("after_lobby", lobby_dir)
         out[f"② 在后台探编码器时顺便看（写和开录时一样的 AdapterIdx：{lobby_probes}）：OBS 在没接屏幕的 N 卡上 → 设成「节能」、"
@@ -732,16 +733,16 @@ def adapter_checks(tmp):
             and not any("不是接着屏幕" in l for l in lines))
 
         probes.clear()
-        said = []
+        said = evo_log_list()
         obs_engine.find_dir = lambda: tmp / "obs_lobby_ok"
         obs_engine.screen_luid = lambda monitor: HIGH  # 屏幕接在 N 卡上，OBS 也在 N 卡上：对得上
-        obs_engine.warm_up(said.append, check_gpu=True)
+        obs_engine.warm_up(check_gpu=True)
         obs_engine.screen_luid = lambda monitor: LOW
         obs_engine.find_dir = lambda: tmp / "obs_lobby_skip"
-        obs_engine.warm_up(said.append, check_gpu=False)  # ① 说不用看（只有一块显卡、只抓窗口）：OBS 在 N 卡上也不管
+        obs_engine.warm_up(check_gpu=False)  # ① 说不用看（只有一块显卡、只抓窗口）：OBS 在 N 卡上也不管
         obs_engine.screen_luid = boom
         obs_engine.find_dir = lambda: tmp / "obs_lobby_boom"
-        obs_engine.warm_up(said.append, check_gpu=True)
+        obs_engine.warm_up(check_gpu=True)
         obs_engine.screen_luid = lambda monitor: LOW
         prefs = [obs_engine.obs_preference(tmp / name) for name in ("obs_lobby_ok", "obs_lobby_skip", "obs_lobby_boom")]
         out[f"② 对得上什么都不改；① 说不用看时不写 AdapterIdx、不看；看显卡出错只说一句，编码器照探（写的 AdapterIdx：{probes}，"
@@ -759,7 +760,7 @@ def adapter_checks(tmp):
             n == 1 and rec.capture_mode == "window" and launched[-1]["started"] and obs_engine.obs_preference(tmp / "obs_window") is None
             and not any("不是接着屏幕" in l for l in lines))
         desk_rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(source="desktop", audio=True, audio_source="game"),
-                                                tmp / "rec_desk_audio", log=lambda *_: None, rules=rules,
+                                                tmp / "rec_desk_audio", rules=rules,
                                                 obs_dir=tmp / "obs_window", find_pid_name=lambda pid: "r5apex_dx12.exe")
         desk_cap = desk_rec._capture(apex_pid=1234)
         desk_plan = obs_engine.make_plan(rules, desk_rec.options, "obs_nvenc_h264_tex", desk_cap, tmp / "rec_desk_audio")
@@ -776,7 +777,7 @@ def adapter_checks(tmp):
         side_plan = obs_engine.make_plan(rules, desk_rec.options, "obs_nvenc_h264_tex", side, tmp / "rec_desk_audio")
         side_id = side_plan["sources"][0]["settings"]["monitor_id"]
         win_rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(source="window", audio=False),
-                                               tmp / "rec_side_window", log=lambda *_: None, rules=rules,
+                                               tmp / "rec_side_window", rules=rules,
                                                obs_dir=tmp / "obs_window", find_pid_name=lambda pid: "r5apex_dx12.exe")
         side_win = win_rec._capture(apex_pid=1234)
         side_win_plan = obs_engine.make_plan(rules, win_rec.options, "obs_nvenc_h264_tex", side_win, tmp / "rec_side_window")
@@ -839,9 +840,9 @@ def adapter_checks(tmp):
             return {"ready": True, "active": True, "started_at": time.time()} if me["started"] else {"ready": True}
 
         obs_engine.launch = fb_launch
-        fb_lines = []
+        fb_lines = evo_log_list()
         fb_rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(source="window", codec="hevc", audio=False),
-                                              tmp / "rec_hevc_fb", log=fb_lines.append, rules=rules, obs_dir=fb_dir,
+                                              tmp / "rec_hevc_fb", rules=rules, obs_dir=fb_dir,
                                               find_pid_name=lambda pid: "r5apex_dx12.exe")
         fb_rec._ask = fb_ask
         fb_rec.start()
@@ -861,7 +862,7 @@ def adapter_checks(tmp):
 
         obs_engine.launch = fail_launch
         fail_rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(source="window", codec="hevc", audio=False),
-                                                tmp / "rec_hevc_both_fail", log=lambda *_: None, rules=rules, obs_dir=fb_dir,
+                                                tmp / "rec_hevc_both_fail", rules=rules, obs_dir=fb_dir,
                                                 find_pid_name=lambda pid: "r5apex_dx12.exe")
         fail_rec._ask = lambda cmd, timeout=2.0: {"ready": True, "active": False, "stopped_at": time.time()} if cmd == "status" else {"ok": True}
         try:
@@ -877,7 +878,7 @@ def adapter_checks(tmp):
 
         obs_engine.launch = oserr_launch
         os_rec = obs_engine.EmbeddedRecording("ffmpeg.exe", recorder.Options(source="window", codec="hevc", audio=False),
-                                              tmp / "rec_hevc_oserr", log=lambda *_: None, rules=rules, obs_dir=fb_dir,
+                                              tmp / "rec_hevc_oserr", rules=rules, obs_dir=fb_dir,
                                               find_pid_name=lambda pid: "r5apex_dx12.exe")
         try:
             os_rec.start()
@@ -900,9 +901,9 @@ def match_checks(tmp):
     out = {}
     warmed, recovered, looked = [], [], []
     # look_at_gpus（看到 Apex 启动时只问 Windows）说要看显卡：在后台探编码器时带上 check_gpu
-    engine = SimpleNamespace(warm_up=lambda log=print, check_gpu=False: warmed.append(check_gpu),
-                             look_at_gpus=lambda log=print, whole_screen=True: looked.append(whole_screen) or True,
-                             recover_leftovers=lambda ffmpeg, out_dir, log=print, before=None: recovered.append(before))
+    engine = SimpleNamespace(warm_up=lambda check_gpu=False: warmed.append(check_gpu),
+                             look_at_gpus=lambda whole_screen=True: looked.append(whole_screen) or True,
+                             recover_leftovers=lambda ffmpeg, out_dir, before=None: recovered.append(before))
     FakeEngineRec.made = []
     settings = {"recording_enabled": True}
     real_find, real_border = recorder.find_ffmpeg, recorder.window_capture_has_border
@@ -912,7 +913,7 @@ def match_checks(tmp):
     clock = lambda: now[0]  # noqa: E731
     try:
         t0 = time.time()
-        mr = match_recording.MatchRecorder(lambda s: None, settings=lambda: settings, data_dir=tmp, factory=FakeEngineRec,
+        mr = match_recording.MatchRecorder(settings=lambda: settings, data_dir=tmp, factory=FakeEngineRec,
                                            engine=engine, find_pid=lambda: 1, clock=clock)
         time.sleep(0.1)
         mr._warm_up(None, now[0])  # 刚开始记录（看到 Apex 启动）、还没认出大厅：不探
@@ -925,8 +926,8 @@ def match_checks(tmp):
         for w in mr.workers:
             w.join(5)
         late_warmed = []
-        late = match_recording.MatchRecorder(lambda s: None, settings=lambda: settings, data_dir=tmp, factory=FakeEngineRec,
-                                             engine=SimpleNamespace(warm_up=lambda log=print, **k: late_warmed.append(now[0]),
+        late = match_recording.MatchRecorder(settings=lambda: settings, data_dir=tmp, factory=FakeEngineRec,
+                                             engine=SimpleNamespace(warm_up=lambda **k: late_warmed.append(now[0]),
                                                                     look_at_gpus=lambda **k: False),
                                              find_pid=lambda: 1, clock=clock)
         start_at = now[0]
@@ -936,8 +937,8 @@ def match_checks(tmp):
         late._warm_up(None, now[0])
         time.sleep(0.2)
         first_warmed = []
-        first = match_recording.MatchRecorder(lambda s: None, settings=lambda: settings, data_dir=tmp, factory=FakeEngineRec,
-                                              engine=SimpleNamespace(warm_up=lambda log=print, **k: first_warmed.append("不该探"),
+        first = match_recording.MatchRecorder(settings=lambda: settings, data_dir=tmp, factory=FakeEngineRec,
+                                              engine=SimpleNamespace(warm_up=lambda **k: first_warmed.append("不该探"),
                                                                      look_at_gpus=lambda **k: False,
                                                                      recover_leftovers=lambda *a, **k: []),
                                               find_pid=lambda: 1, clock=clock)
@@ -946,8 +947,8 @@ def match_checks(tmp):
         for w in first.workers:
             w.join(5)
         time.sleep(0.1)
-        off = match_recording.MatchRecorder(lambda s: None, settings=lambda: {}, data_dir=tmp, factory=FakeEngineRec,
-                                            engine=SimpleNamespace(warm_up=lambda log=print: warmed.append("不该探")),
+        off = match_recording.MatchRecorder(settings=lambda: {}, data_dir=tmp, factory=FakeEngineRec,
+                                            engine=SimpleNamespace(warm_up=lambda: warmed.append("不该探")),
                                             find_pid=lambda: 1)
         off._warm_up("lobby", time.monotonic() + 999)
         obs_settings = {"recording_enabled": True, "recording_strategy": "obs"}
@@ -959,9 +960,9 @@ def match_checks(tmp):
                 picked.append("obs")
                 super().__init__(*a, **k)
 
-        mr3 = match_recording.MatchRecorder(lambda s: None, settings=lambda: obs_settings, data_dir=tmp, factory=FakeEngineRec,
+        mr3 = match_recording.MatchRecorder(settings=lambda: obs_settings, data_dir=tmp, factory=FakeEngineRec,
                                             obs_factory=ObsRec, obs=fake_obs, find_pid=lambda: 1,
-                                            engine=SimpleNamespace(warm_up=lambda log=print: warmed.append("不该探"),
+                                            engine=SimpleNamespace(warm_up=lambda: warmed.append("不该探"),
                                                                    recover_leftovers=lambda *a, **k: []))
         mr3._ensure_obs = lambda settings=None: "running"
         mr3._start(SimpleNamespace(started=1, state="alive", saw_start=True))
@@ -971,10 +972,9 @@ def match_checks(tmp):
         for name, extra, border in (("录整个屏幕", {"recording_source": "desktop"}, False), ("Windows 10", {}, True)):
             seen, probed = [], []
             recorder.window_capture_has_border = lambda b=border: b
-            one = match_recording.MatchRecorder(
-                lambda s: None, settings=lambda e=extra: {"recording_enabled": True, **e}, data_dir=tmp, factory=FakeEngineRec,
-                engine=SimpleNamespace(warm_up=lambda log=print, check_gpu=False, p=probed: p.append(check_gpu),
-                                       look_at_gpus=lambda log=print, whole_screen=True, s=seen: s.append(whole_screen) or False),
+            one = match_recording.MatchRecorder(settings=lambda e=extra: {"recording_enabled": True, **e}, data_dir=tmp, factory=FakeEngineRec,
+                engine=SimpleNamespace(warm_up=lambda check_gpu=False, p=probed: p.append(check_gpu),
+                                       look_at_gpus=lambda whole_screen=True, s=seen: s.append(whole_screen) or False),
                 find_pid=lambda: 1, clock=clock)
             time.sleep(0.1)
             one._warm_up("lobby", now[0])
@@ -1103,10 +1103,10 @@ def poll_diag_checks(tmp):
     fake_mkv.parent.mkdir(parents=True, exist_ok=True)
     fake_mkv.write_bytes(b"data")
 
-    captured_logs = []
+    captured_logs = evo_log_list()
     rec = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_diag", log=captured_logs.append, rules=rules, obs_dir=obs_dir,
+        tmp / "rec_diag", rules=rules, obs_dir=obs_dir,
     )
     # 模拟未显式捕获 log_path 时仅在启动后新增日志中回退查找
     rec._logs_before = {old_log}
@@ -1118,7 +1118,7 @@ def poll_diag_checks(tmp):
     # 模拟 _log_text 在启动期记录会话日志路径，且重开前重置
     track_rec = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_track", log=lambda *_: None, rules=rules, obs_dir=obs_dir,
+        tmp / "rec_track", rules=rules, obs_dir=obs_dir,
     )
     before = {old_log}
     track_rec._log_text(logs_dir, before)
@@ -1150,10 +1150,10 @@ def poll_diag_checks(tmp):
     idempotent_ok = second_poll is None and len(captured_logs) == 1
 
     # 2b. 日志文件缺失：不抛异常、回退默认文案
-    missing_logs = []
+    missing_logs = evo_log_list()
     rec_missing = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_missing", log=missing_logs.append, rules=rules, obs_dir=tmp / "no_obs_dir",
+        tmp / "rec_missing", rules=rules, obs_dir=tmp / "no_obs_dir",
     )
     rec_missing.log_path = tmp / "nonexistent_obs_log.txt"
     rec_missing.proc = SimpleNamespace(poll=lambda: None)
@@ -1174,10 +1174,10 @@ def poll_diag_checks(tmp):
     bad_utf8_log.write_bytes(
         b"20:12:00.000: \xff\xfe\x80[obs-nvenc] encoding overloaded: failed to encode frame\n"
     )
-    bad_logs = []
+    bad_logs = evo_log_list()
     rec_bad = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_bad_utf8", log=bad_logs.append, rules=rules, obs_dir=obs_dir,
+        tmp / "rec_bad_utf8", rules=rules, obs_dir=obs_dir,
     )
     rec_bad.log_path = bad_utf8_log
     rec_bad.proc = SimpleNamespace(poll=lambda: None)
@@ -1199,10 +1199,10 @@ def poll_diag_checks(tmp):
         + "20:13:05.000: ==== Recording Start ====\n",
         encoding="utf-8",
     )
-    clean_logs = []
+    clean_logs = evo_log_list()
     rec_clean = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_clean", log=clean_logs.append, rules=rules, obs_dir=obs_dir,
+        tmp / "rec_clean", rules=rules, obs_dir=obs_dir,
     )
     rec_clean.log_path = clean_log
     rec_clean.proc = SimpleNamespace(poll=lambda: None)
@@ -1219,10 +1219,10 @@ def poll_diag_checks(tmp):
     )
 
     # 2e. PipeError 退出分支同样采集日志尾部报错
-    pipe_logs = []
+    pipe_logs = evo_log_list()
     rec_pipe = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_pipe_err", log=pipe_logs.append, rules=rules, obs_dir=obs_dir,
+        tmp / "rec_pipe_err", rules=rules, obs_dir=obs_dir,
     )
     rec_pipe.log_path = session_log
     rec_pipe.proc = SimpleNamespace(poll=lambda: 1, kill=lambda: None, wait=lambda *a, **k: 1)
@@ -1255,10 +1255,10 @@ def poll_diag_checks(tmp):
         SAMPLE_LOG + "23:05:00.000: [obs-nvenc] nvEncEncodePicture failed: 10 (NV_ENC_ERR_OUT_OF_MEMORY)\n",
         encoding="utf-8",
     )
-    old_only_said = []
+    old_only_said = evo_log_list()
     rec_old_only = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_old_only", log=old_only_said.append, rules=rules, obs_dir=old_only_obs,
+        tmp / "rec_old_only", rules=rules, obs_dir=old_only_obs,
     )
     real_write, real_launch, real_calm = obs_engine.write_config, obs_engine.launch, obs_engine.calm_obs_windows
     try:
@@ -1332,7 +1332,7 @@ def poll_diag_checks(tmp):
     cancel_ev.set()
     rec_cancel = obs_engine.EmbeddedRecording(
         "ffmpeg.exe", recorder.Options(source="window", codec="h264", audio=False),
-        tmp / "rec_cancel_log", log=lambda *_: None, rules=rules, obs_dir=obs_dir,
+        tmp / "rec_cancel_log", rules=rules, obs_dir=obs_dir,
     )
     rec_cancel.log_path = session_log
     rec_cancel._logs_before = {old_log}
@@ -1364,7 +1364,7 @@ def async_match_recorder_checks(tmp):
     class SlowFakeRec:
         made = []
 
-        def __init__(self, ffmpeg, options, out_dir, log=None, rules=None):
+        def __init__(self, ffmpeg, options, out_dir, rules=None):
             self.ffmpeg, self.options, self.out_dir = ffmpeg, options, Path(out_dir)
             self.events, self.hud_changes = [], []
             self.started = threading.Event()
@@ -1437,8 +1437,7 @@ def async_match_recorder_checks(tmp):
         SlowFakeRec.made = []
         now = [100.0]
         settings = {"recording_enabled": True, "recording_start": "select"}
-        mr = match_recording.MatchRecorder(
-            lambda *_: None, settings=lambda: dict(settings), data_dir=tmp / "async_ok",
+        mr = match_recording.MatchRecorder(settings=lambda: dict(settings), data_dir=tmp / "async_ok",
             factory=SlowFakeRec, clock=lambda: now[0], find_pid=lambda: 1, engine=quiet,
         )
         im = make_in_match()
@@ -1484,9 +1483,8 @@ def async_match_recorder_checks(tmp):
         # 场景二：开录尚未完成时提前结束 / 模式不符，均不阻塞捕获线程且在后台调用 abort，close 回收全部线程
         SlowFakeRec.made = []
         now = [200.0]
-        cancel_logs = []
-        mr2 = match_recording.MatchRecorder(
-            cancel_logs.append, settings=lambda: {"recording_enabled": True, "recording_start": "select"},
+        cancel_logs = evo_log_list()
+        mr2 = match_recording.MatchRecorder(settings=lambda: {"recording_enabled": True, "recording_start": "select"},
             data_dir=tmp / "async_cancel", factory=SlowFakeRec, clock=lambda: now[0], find_pid=lambda: 1, engine=quiet,
         )
         im2 = make_in_match()
@@ -1508,9 +1506,7 @@ def async_match_recorder_checks(tmp):
         SlowFakeRec.made = []
         now = [300.0]
         mode_box = [None]
-        mr3 = match_recording.MatchRecorder(
-            lambda *_: None,
-            settings=lambda: {"recording_enabled": True, "recording_start": "select", "recording_modes": ["ranked"]},
+        mr3 = match_recording.MatchRecorder(settings=lambda: {"recording_enabled": True, "recording_start": "select", "recording_modes": ["ranked"]},
             data_dir=tmp / "async_mode", factory=SlowFakeRec, clock=lambda: now[0], find_pid=lambda: 1,
             engine=quiet, mode=lambda: mode_box[0],
         )
@@ -1539,7 +1535,7 @@ def async_match_recorder_checks(tmp):
         class FailWindowRec:
             made = []
 
-            def __init__(self, ffmpeg, options, out_dir, log=None, rules=None):
+            def __init__(self, ffmpeg, options, out_dir, rules=None):
                 self.ffmpeg, self.options, self.out_dir = ffmpeg, options, Path(out_dir)
                 self.events, self.hud_changes = [], []
                 self.entered = threading.Event()
@@ -1574,8 +1570,7 @@ def async_match_recorder_checks(tmp):
                 pass
 
         now = [400.0]
-        mr4 = match_recording.MatchRecorder(
-            lambda *_: None, settings=lambda: {"recording_enabled": True, "recording_start": "select"},
+        mr4 = match_recording.MatchRecorder(settings=lambda: {"recording_enabled": True, "recording_start": "select"},
             data_dir=tmp / "async_fail_window", factory=FailWindowRec, clock=lambda: now[0], find_pid=lambda: 1,
             engine=quiet,
         )
@@ -1648,14 +1643,14 @@ def fail_closed_lock_and_probe_checks(tmp):
         busy_key = str(busy_dir.resolve())
         obs_engine._probed.pop(busy_key, None)
         obs_engine._probe_tries.pop(busy_key, None)
-        probe_logs = []
+        evo_log_list()
 
         with real_lock(busy_dir, timeout=1) as held:
-            probe_res = obs_engine.probe(busy_dir, log=probe_logs.append, timeout=0.2)
+            probe_res = obs_engine.probe(busy_dir, timeout=0.2)
             # 冷缓存开录应 fail-closed
             rec_cold = obs_engine.EmbeddedRecording(
                 "ffmpeg.exe", match_recording.options_from({}), tmp / "rec_cold",
-                log=lambda *_: None, obs_dir=busy_dir,
+                 obs_dir=busy_dir,
             )
             try:
                 rec_cold.start()
@@ -1669,7 +1664,7 @@ def fail_closed_lock_and_probe_checks(tmp):
             }
             rec_warm = obs_engine.EmbeddedRecording(
                 "ffmpeg.exe", match_recording.options_from({}), tmp / "rec_warm",
-                log=lambda *_: None, obs_dir=busy_dir,
+                 obs_dir=busy_dir,
             )
             rec_warm._check_device = lambda opts: None
             try:
@@ -1723,12 +1718,12 @@ def fail_closed_lock_and_probe_checks(tmp):
 
         def run_wait_probe():
             t0 = time.monotonic()
-            wait_res["probe"] = obs_engine.probe(wait_probe_dir, log=lambda *_: None, timeout=5)
+            wait_res["probe"] = obs_engine.probe(wait_probe_dir, timeout=5)
             wait_res["probe_dt"] = time.monotonic() - t0
 
         rec_wait = obs_engine.EmbeddedRecording(
             "ffmpeg.exe", match_recording.options_from({}), tmp / "rec_wait",
-            log=lambda *_: None, obs_dir=wait_start_dir,
+             obs_dir=wait_start_dir,
         )
         rec_wait._capture = lambda pid: {
             "mode": "monitor", "spec": None, "size": (1920, 1080), "monitor_id": "MON", "gpu": "nvenc", "prefer": None,
@@ -1796,8 +1791,8 @@ def fail_closed_lock_and_probe_checks(tmp):
 
         obs_engine.launch = slow_launch
         results = [None, None]
-        t1 = threading.Thread(target=lambda: results.__setitem__(0, obs_engine.probe(conc_dir, log=lambda *_: None, timeout=5)))
-        t2 = threading.Thread(target=lambda: results.__setitem__(1, obs_engine.probe(conc_dir, log=lambda *_: None, timeout=5)))
+        t1 = threading.Thread(target=lambda: results.__setitem__(0, obs_engine.probe(conc_dir, timeout=5)))
+        t2 = threading.Thread(target=lambda: results.__setitem__(1, obs_engine.probe(conc_dir, timeout=5)))
         t1.start()
         entered = in_io.wait(2.0)
         t2.start()
@@ -1842,8 +1837,8 @@ def recover_checks(tmp, ffmpeg, sample):
     current = left / "2026-11-30 21-00-00.mp4"  # 这一局正在写的（开录以后才改过）
     shutil.copy2(sample, current)
     os.utime(current, None)  # copy2 连修改时间一起复制了：改成现在
-    logs = []
-    done = obs_engine.recover_leftovers(ffmpeg, out_dir, log=logs.append, before=cutoff)
+    logs = evo_log_list()
+    done = obs_engine.recover_leftovers(ffmpeg, out_dir, before=cutoff)
     made = out_dir / "2026-11" / "2026-11-29_221005_未完成.mp4"
     meta = json.loads(made.with_suffix(".json").read_text(encoding="utf-8")) if made.exists() else {}
     out[f"Evo 崩了以后：上次录到一半的转成 MP4（{[p.name for p in done]}），名字照开始的时刻加'_未完成'，有 .json、缩略图；"
@@ -1954,17 +1949,17 @@ def real_checks(tmp):
         print("  （没有精简版 OBS（先运行 python tools/obs_lite.py）或 ffmpeg：跳过真录的那些）")
         return out
     rules = recorder.load_rules()
-    available = obs_engine.available_encoders(obs_dir, log=print)
+    available = obs_engine.available_encoders(obs_dir)
     if obs_engine.pick_encoder(rules, "h264", available)[1] is None:
         print(f"  （这台电脑的 OBS 没有显卡编码器（{available}）：跳过真录的那些）")
         return out
     crashes = obs_engine.config_dir(obs_dir) / "crashes"
     before = set(crashes.glob("*")) if crashes.exists() else set()
     out_dir = tmp / "录像"
-    logs = []
+    logs = evo_log_list()
     rec = obs_engine.EmbeddedRecording(ffmpeg, recorder.Options(source="desktop", size="1080p", fps=60, audio=True,
                                                                 audio_source="system", mic=True),
-                                       out_dir, log=logs.append, rules=rules, obs_dir=obs_dir)
+                                       out_dir, rules=rules, obs_dir=obs_dir)
     rec.start(None)
     proc = rec.proc
     windows = obs_engine.windows_of(proc.pid, visible_only=True)
@@ -2012,9 +2007,9 @@ def real_checks(tmp):
         and not list((out_dir / obs_engine.TEMP_DIR_NAME).glob("*"))
         and (set(crashes.glob("*")) if crashes.exists() else set()) == before)
 
-    logs = []
+    logs = evo_log_list()
     rec = obs_engine.EmbeddedRecording(ffmpeg, recorder.Options(source="desktop", size="720p", fps=30, audio=False),
-                                       out_dir, log=logs.append, rules=rules, obs_dir=obs_dir)
+                                       out_dir, rules=rules, obs_dir=obs_dir)
     rec.start(None)
     time.sleep(7)  # OBS 每隔几秒才往文件里写一次（混合 MP4 的一段）：录 2.5 秒就没了的话文件还是空的
     rec.proc.kill()  # OBS 没了（崩了、被结束）
@@ -2037,9 +2032,9 @@ def start_handoff_checks(tmp):
     """用同步回调触发交接，不启动 OBS 或编码。"""
     checks = {}
     for fault in ("启动前取消", "启动后异常", "回填中取消", "回填异常", "正常取消"):
-        jobs, logs = [], []
+        jobs, logs = [], evo_log_list()
         rec = SimpleNamespace(finish=mock.Mock(return_value=None), abort=mock.Mock(), out_dir=tmp)
-        owner = match_recording.MatchRecorder(logs.append, settings=dict, data_dir=tmp, find_pid=lambda: None,
+        owner = match_recording.MatchRecorder(settings=dict, data_dir=tmp, find_pid=lambda: None,
                                                factory=lambda *a, **kw: rec)
         owner.settings = lambda: {"recording_enabled": True}
         owner._background = lambda action, name: jobs.append(action)
@@ -2138,10 +2133,10 @@ def cancellable_start_checks(tmp):
         # 1. _begin() 轮询期间取消：不等满 START_SECONDS，立即终止子进程且不写 t0
         obs_dir = tmp / "cancel_obs"
         obs_dir.mkdir(parents=True, exist_ok=True)
-        logs = []
+        logs = evo_log_list()
         rec = obs_engine.EmbeddedRecording(
             "ffmpeg.exe", match_recording.options_from({}), tmp / "cancel_out",
-            log=logs.append, obs_dir=obs_dir,
+             obs_dir=obs_dir,
         )
         rec._capture = lambda pid: {
             "mode": "monitor", "spec": None, "size": (1920, 1080), "monitor_id": "MON", "gpu": "nvenc", "prefer": None,
@@ -2176,7 +2171,7 @@ def cancellable_start_checks(tmp):
         proc2 = FakeProc()
         rec2 = obs_engine.EmbeddedRecording(
             "ffmpeg.exe", match_recording.options_from({}), tmp / "cancel_win",
-            log=lambda *_: None, obs_dir=obs_dir,
+             obs_dir=obs_dir,
         )
         rec2.proc = proc2
         rec2.capture_mode = "window"
@@ -2448,10 +2443,10 @@ def hdr_sdr_white_checks(tmp):
             recorder.window_capture_has_border = lambda: border
             obs_engine.sdr_white_level = lambda mon: (white_by_mon or {}).get(mon)
             obs_engine.launch = fake_launch
-            lines = []
+            lines = evo_log_list()
             rec = obs_engine.EmbeddedRecording(
                 "ffmpeg.exe", recorder.Options(source=source, codec=codec, audio=False),
-                tmp / f"rec_case_{case_name}", log=lines.append, rules=rules, obs_dir=obs_dir,
+                tmp / f"rec_case_{case_name}", rules=rules, obs_dir=obs_dir,
                 find_pid_name=lambda pid: "r5apex_dx12.exe",
             )
             rec._ask = fake_ask
@@ -2491,13 +2486,13 @@ def remux_checks(tmp):
     """卡住旧局补拼，同时停下本局。原片和成片仅用临时占位文件。"""
     from concurrent.futures import ThreadPoolExecutor
 
-    out, logs = {}, []
+    out, logs = {}, evo_log_list()
     root = tmp / "remux"
     old = root / obs_engine.TEMP_DIR_NAME / "2026-12-02 10-00-00.mkv"
     old.parent.mkdir(parents=True)
     old.write_bytes(b"previous")
     src = root / "source.mkv"
-    rec = obs_control.ObsRecording("fake", recorder.Options(), root, log=logs.append)
+    rec = obs_control.ObsRecording("fake", recorder.Options(), root)
     rec.started = datetime(2026, 12, 2, 11)
     stopped, writing, release = threading.Event(), threading.Event(), threading.Event()
     queued = threading.Event()
@@ -2535,7 +2530,7 @@ def remux_checks(tmp):
           mock.patch.object(recorder, "mp4_duration", return_value=10) as duration,
           mock.patch.object(recorder, "black_video", return_value=None),
           mock.patch.object(recorder, "make_thumbnail"), ThreadPoolExecutor(3) as pool):
-        first = pool.submit(obs_engine.recover_leftovers, "fake", root, logs.append)
+        first = pool.submit(obs_engine.recover_leftovers, "fake", root)
         try:
             writing.wait(2)
             second = pool.submit(rec.finish)
@@ -2568,7 +2563,7 @@ def missing_output_checks(tmp):
     """停录没有返回本局路径时，不能把等待转封装的上一局原件交给 abort。"""
     out = {}
     rec = obs_engine.EmbeddedRecording("fake", recorder.Options(), tmp / "missing-output",
-                                       obs_dir=tmp / "fake_obs", log=lambda _: None)
+                                       obs_dir=tmp / "fake_obs")
     rec.rec_dir.mkdir(parents=True)
     old = rec.rec_dir / "2026-12-02 09-00-00.mp4"
     old.write_bytes(b"prior")
@@ -2617,7 +2612,7 @@ def replacement_checks(tmp):
 
     unlink = Path.unlink
     for phase in ("排队", "转封装", "缩略图", "重试", "补拼"):
-        rec = obs_engine.EmbeddedRecording("fake", recorder.Options(), tmp / phase, obs_dir=tmp, log=lambda _: None)
+        rec = obs_engine.EmbeddedRecording("fake", recorder.Options(), tmp / phase, obs_dir=tmp)
         rec.rec_dir.mkdir(parents=True)
         src = rec.rec_dir / "2026-12-02 12-00-00.mp4"
         src.write_bytes(b"old")
@@ -2647,7 +2642,7 @@ def replacement_checks(tmp):
               mock.patch.object(recorder, "make_thumbnail", lambda *a: swap(src) if phase in ("缩略图", "补拼") else None),
               mock.patch.object(recorder, "mp4_duration", return_value=6)):
             if phase == "补拼":
-                obs_engine.recover_leftovers("fake", rec.out_dir, log=lambda _: None)
+                obs_engine.recover_leftovers("fake", rec.out_dir)
             else:
                 rec.finish()
         expected = [] if phase in ("排队", "转封装") else [b"old"]
@@ -2667,7 +2662,7 @@ def replacement_checks(tmp):
     swap(changed)
     obs_engine._handled_marker(bad).write_text("invalid", encoding="utf-8")
     with mock.patch.object(recorder, "run_ffmpeg", return_value=(1, "unexpected")) as run:
-        obs_engine.recover_leftovers("fake", folder.parent, log=lambda _: None)
+        obs_engine.recover_leftovers("fake", folder.parent)
     out["旧标记仍能清理，标记冲突或损坏不删原件、不重复补拼"] = (
         not old.exists() and not obs_engine._handled_marker(old).exists() and not run.called
         and changed.is_file() and changed.read_bytes() == b"new" and bad.is_file())
@@ -2699,7 +2694,6 @@ def unlink_tombstone_checks(tmp):
             "ffmpeg.exe",
             recorder.Options(source="window", codec="h264", audio=False),
             out_dir,
-            log=logs.append,
             rules=rules,
             obs_dir=tmp / "fake_obs",
         )
@@ -2738,7 +2732,7 @@ def unlink_tombstone_checks(tmp):
         finish_src = finish_temp / "2026-12-18 20-00-00.mp4"
         finish_src.write_bytes(b"video-bytes-finish")
         fail_counts[str(finish_src)] = 2
-        finish_logs = []
+        finish_logs = evo_log_list()
         rec_finish = make_rec(finish_dir, finish_logs, finish_src)
         mp4 = rec_finish.finish({"mode": "测试"})
 
@@ -2748,7 +2742,7 @@ def unlink_tombstone_checks(tmp):
         abort_src = abort_temp / "2026-12-18 20-05-00.mp4"
         abort_src.write_bytes(b"video-bytes-abort")
         fail_counts[str(abort_src)] = 2
-        abort_logs = []
+        abort_logs = evo_log_list()
         rec_abort = make_rec(abort_dir, abort_logs, abort_src)
         rec_abort.abort()
 
@@ -2778,7 +2772,7 @@ def unlink_tombstone_checks(tmp):
 
         # 模拟原文件在 finish 期间持续被占用
         fail_counts[str(locked_src)] = 999
-        tomb_logs = []
+        tomb_logs = evo_log_list()
         rec_tomb = make_rec(tomb_dir, tomb_logs, locked_src)
         saved_mp4 = rec_tomb.finish({"mode": "测试"})
         marker = tomb_temp / f"{locked_src.name}.done"
@@ -2794,8 +2788,8 @@ def unlink_tombstone_checks(tmp):
 
         # 2a. 仍被占用时 recover_leftovers 跳过转封装且保留 .done 墓碑
         cutoff = time.time()
-        still_locked_logs = []
-        still_locked_done = obs_engine.recover_leftovers("ffmpeg.exe", tomb_dir, log=still_locked_logs.append, before=cutoff)
+        evo_log_list()
+        still_locked_done = obs_engine.recover_leftovers("ffmpeg.exe", tomb_dir, before=cutoff)
         still_locked_ok = (
             still_locked_done == []
             and not list(tomb_dir.rglob(f"*{obs_engine.LEFTOVER_SUFFIX}.mp4"))
@@ -2807,8 +2801,8 @@ def unlink_tombstone_checks(tmp):
         orphan_marker = tomb_temp / "2026-12-18 19-00-00.mp4.done"
         orphan_marker.write_text("orphan", encoding="utf-8")
         fail_counts.pop(str(locked_src), None)
-        release_logs = []
-        release_done = obs_engine.recover_leftovers("ffmpeg.exe", tomb_dir, log=release_logs.append, before=cutoff)
+        evo_log_list()
+        release_done = obs_engine.recover_leftovers("ffmpeg.exe", tomb_dir, before=cutoff)
         release_ok = (
             release_done == []
             and not list(tomb_dir.rglob(f"*{obs_engine.LEFTOVER_SUFFIX}.mp4"))
@@ -2822,8 +2816,8 @@ def unlink_tombstone_checks(tmp):
         crash_src.write_bytes(b"video-bytes-crash")
         os.utime(crash_src, (old_ts, old_ts))
         fail_counts[str(crash_src)] = 999
-        crash_logs = []
-        crash_done = obs_engine.recover_leftovers("ffmpeg.exe", tomb_dir, log=crash_logs.append, before=cutoff)
+        evo_log_list()
+        crash_done = obs_engine.recover_leftovers("ffmpeg.exe", tomb_dir, before=cutoff)
         crash_expected = tomb_dir / "2026-12" / f"2026-12-18_220000{obs_engine.LEFTOVER_SUFFIX}.mp4"
         crash_marker = tomb_temp / f"{crash_src.name}.done"
         crash_ok = (
@@ -2863,10 +2857,10 @@ def runasadmin_and_trial_diag_checks(tmp):
         obs_engine.CAPTURE_CHECK_SECONDS = 0.01
 
         # 1a. 窗口采集回退整屏且游戏勾选 RUNASADMIN：记录 fallback_reason 与取消指引
-        logs_admin = []
+        logs_admin = evo_log_list()
         rec_admin = obs_engine.EmbeddedRecording(
             "ffmpeg.exe", recorder.options_from({}, rules), tmp / "runas_admin",
-            log=logs_admin.append, rules=rules, obs_dir=obs_dir,
+             rules=rules, obs_dir=obs_dir,
         )
         rec_admin.capture_mode = "window"
         rec_admin._ask = lambda cmd, timeout=2.0: {"width": 0} if cmd.startswith("size ") else {"ok": True}
@@ -2886,10 +2880,10 @@ def runasadmin_and_trial_diag_checks(tmp):
         )
 
         # 1b. 无 RUNASADMIN 标记时：记录 window_empty 并保持原有回退文案
-        logs_plain = []
+        logs_plain = evo_log_list()
         rec_plain = obs_engine.EmbeddedRecording(
             "ffmpeg.exe", recorder.options_from({}, rules), tmp / "runas_plain",
-            log=logs_plain.append, rules=rules, obs_dir=obs_dir,
+             rules=rules, obs_dir=obs_dir,
         )
         rec_plain.capture_mode = "window"
         rec_plain._ask = lambda cmd, timeout=2.0: {"width": 0} if cmd.startswith("size ") else {"ok": True}
@@ -2916,7 +2910,7 @@ def runasadmin_and_trial_diag_checks(tmp):
             video.write_bytes(data)
             if meta is not None:
                 video.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
-            trial_logs = []
+            trial_logs = evo_log_list()
             seq = list(in_front_seq)
 
             class FakeRec:
@@ -2957,7 +2951,7 @@ def runasadmin_and_trial_diag_checks(tmp):
                     pass
 
             settings = {"recording_strategy": "obs"} if capture_mode is None else {}
-            check = obs_engine.RecordingCheck(settings, trial_dir, tmp, obs_dir=obs_dir, log=trial_logs.append)
+            check = obs_engine.RecordingCheck(settings, trial_dir, tmp, obs_dir=obs_dir)
             wait_calls = [0]
 
             def fast_wait(_timeout=None):

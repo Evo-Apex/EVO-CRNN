@@ -57,6 +57,7 @@ from data_move_fs import (
     writable as _writable,
     write_json as _write_json,
 )
+from evo_log import EVO_LOGE, EVO_LOGI
 
 QUIT_DELAY = 1.5  # 秒：新的 Evo 打开后，旧的等一下再退出，让页面先显示"正在重新打开"
 OLD_EXIT_WAIT = 120  # 秒：新的 Evo 最多等旧的退出这么久
@@ -203,11 +204,11 @@ def write_pointers(target, exe_dir=None, local_dir=None):
     data_move_fs.write_pointers(target, exe_dir or paths.EXE_DIR, local_dir or paths.LOCAL_DIR)
 
 
-def delete_old(old, items, retry=DELETE_RETRY, log=None):
+def delete_old(old, items, retry=DELETE_RETRY):
     """删掉旧位置里搬走的顶层项和窗口缓存（别的不动）；文件夹空了也删掉。返回没删掉的项。
     每一项都要能对回 old 里的一项才删（2026-12-06：items 可能是别人写的 `..`、绝对路径，
     `(old / item).resolve().parent` 不等于 `old.resolve()` 就跳过、记一行日志）。"""
-    return data_move_fs.delete_old(old, items, retry=retry, log=log or _log())
+    return data_move_fs.delete_old(old, items, retry=retry)
 
 
 # ---------- 搬 ----------
@@ -242,7 +243,6 @@ def _set(**fields):
 
 def _run(src, target, use_existing, auto):
     _hooks["hold"](True)
-    log = _log()
     move_cleanup = {}
     move_completed = False
     marker_written = False
@@ -251,9 +251,9 @@ def _run(src, target, use_existing, auto):
     try:
         if use_existing:
             items = []
-            log(f"数据文件夹：改用 {target} 里已有的数据（原来的 {src} 留着不动）")
+            EVO_LOGI("data_move", f"数据文件夹：改用 {target} 里已有的数据（原来的 {src} 留着不动）")
         else:
-            log(f"数据文件夹：开始从 {src} 搬到 {target}")
+            EVO_LOGI("data_move", f"数据文件夹：开始从 {src} 搬到 {target}")
             items = move_files(src, target, progress=lambda done, total: _set(done=done, total=total),
                                on_verify=lambda: _set(phase="verifying"), cleanup=move_cleanup)
             move_completed = True
@@ -265,7 +265,7 @@ def _run(src, target, use_existing, auto):
         pointers_touched = True
         write_pointers(target)
         _set(phase="restarting")
-        log(f"数据文件夹：已经{'搬' if not use_existing else '改'}到 {target}，重新打开 Evo")
+        EVO_LOGI("data_move", f"数据文件夹：已经{'搬' if not use_existing else '改'}到 {target}，重新打开 Evo")
         _hooks["relaunch"](auto)
         threading.Timer(QUIT_DELAY, _hooks["quit"]).start()
     except Exception as e:  # noqa: BLE001  出错：数据还在原来的位置，接着用
@@ -286,16 +286,16 @@ def _run(src, target, use_existing, auto):
             failed_desc = "、".join(f"{item['path']}（{item['error']}）" for item in failed_pointers)
             kept_note = f"已保留目标副本 {target} 以免下次启动指向空目录，" if (not use_existing and move_completed) else ""
             error = f"{error}；回滚未完成：指路文件未能恢复（{failed_desc}），{kept_note}原数据仍在 {src}"
-            log(f"数据文件夹：没搬成（{error}），指路恢复未完成，原位置 {src}\n{traceback.format_exc()}")
+            EVO_LOGE("data_move", f"数据文件夹：没搬成（{error}），指路恢复未完成，原位置 {src}\n{traceback.format_exc()}")
         else:
-            log(f"数据文件夹：没搬成（{error}），接着用原来的位置 {src}\n{traceback.format_exc()}")
+            EVO_LOGE("data_move", f"数据文件夹：没搬成（{error}），接着用原来的位置 {src}\n{traceback.format_exc()}")
         if auto:
             app_settings.set_value(AUTO_FAILED_KEY, error)
         _hooks["hold"](False)
         _set(phase="failed", error=error)
 
 
-def remember_location(log, data_dir=None, source=None, local_dir=None, frozen=None):
+def remember_location(data_dir=None, source=None, local_dir=None, frozen=None):
     """每次打开都把数据文件夹记进 C 盘的指路文件 %LOCALAPPDATA%\\Evo\\data_location.txt（2026-11-30 用户定的，
     为安装程序做准备）。以前只有搬过家才写，没搬过的玩家装了安装版（装到别的文件夹）、或者把新版本解压到别处，
     新的 Evo 找不到原来的数据（paths.py 第 3 条）。只改 C 盘这份，不写 Evo.exe 旁边的那份：
@@ -314,9 +314,9 @@ def remember_location(log, data_dir=None, source=None, local_dir=None, frozen=No
     try:
         data_move_fs.write_text_atomic(local, f"{data_dir}\n")
     except OSError as e:
-        log(f"没能把数据文件夹的位置记进 {local}（{e}）：换了程序文件夹时可能要在设置页手动选回这份数据")
+        EVO_LOGI("data_move", f"没能把数据文件夹的位置记进 {local}（{e}）：换了程序文件夹时可能要在设置页手动选回这份数据")
         return False
-    log(f"把数据文件夹的位置记进了 {local}" + (f"（原来记的是 {old}）" if old else "")
+    EVO_LOGI("data_move", f"把数据文件夹的位置记进了 {local}" + (f"（原来记的是 {old}）" if old else "")
         + "：装了安装版、换了程序文件夹也找得到这份数据")
     return True
 
@@ -350,7 +350,7 @@ def relaunch_args(argv, keep_background):
 
 # ---------- 新的 Evo 打开后 ----------
 
-def after_start(log, data_dir=None):
+def after_start(data_dir=None):
     """新位置的 Evo 打开后调用（托盘程序启动时）：刚搬过家就删掉旧位置里搬走的东西，结果交给面板显示一次。
     标记文件不对（2026-12-06：数据文件夹可能整个来自别人的电脑，这个文件里写什么就不能照什么做；
     `from:null`、`items:[".."]`、绝对路径都不能让它删东西）就改名成 `.bad`、记一行日志、照常启动，不崩。
@@ -366,7 +366,7 @@ def after_start(log, data_dir=None):
     else:
         problem = "读不出来（不是 JSON）" if info is None else _marker_problem(info, source)
         if problem:
-            _reject_marker(marker, log, problem)
+            _reject_marker(marker, problem)
             return
     old = Path(info["from"])
     message = {"ok": True, "to": str(data_dir), "from": str(old), "kept": bool(info.get("keep_old")), "left": []}
@@ -378,18 +378,18 @@ def after_start(log, data_dir=None):
     try:
         games = _games(data_dir / "data" / "evo.db") if (data_dir / "data" / "evo.db").is_file() else 0
     except sqlite3.Error as e:
-        log(f"数据文件夹：新位置 {data_dir} 的数据库读不出来（{e}），旧位置 {old} 的数据先不删")
+        EVO_LOGI("data_move", f"数据文件夹：新位置 {data_dir} 的数据库读不出来（{e}），旧位置 {old} 的数据先不删")
         message.update(ok=False, kept=True)
         app_settings.set_value(RESULT_KEY, message)
         marker.unlink(missing_ok=True)
         return
     if not info.get("keep_old") and not paths.same_path(old, data_dir):
-        left = delete_old(old, info.get("items", []), log=log)
+        left = delete_old(old, info.get("items", []))
         message["left"] = left
-        log(f"数据文件夹：已经搬到 {data_dir}（{games} 局），删掉了旧位置 {old} 里的数据"
+        EVO_LOGI("data_move", f"数据文件夹：已经搬到 {data_dir}（{games} 局），删掉了旧位置 {old} 里的数据"
             + (f"；这些没删掉：{'、'.join(left)}" if left else ""))
     else:
-        log(f"数据文件夹：改用 {data_dir}（{games} 局）；原来位置 {old} 的数据留着")
+        EVO_LOGI("data_move", f"数据文件夹：改用 {data_dir}（{games} 局）；原来位置 {old} 的数据留着")
     message["games"] = games
     app_settings.set_value(RESULT_KEY, message)
     app_settings.set_value(AUTO_FAILED_KEY, None)
@@ -409,28 +409,21 @@ def auto_target():
     return folder
 
 
-def watch_auto_move(log, stop, check_seconds=30):
+def watch_auto_move(stop, check_seconds=30):
     """托盘程序启动后在后台等着：要自动搬、Apex 没在运行时就开始搬（搬完 Evo 会重新打开一次）。"""
     def loop():
         target = auto_target()
         if target is None:
             return
-        log(f"数据文件夹：数据还在 C 盘旧的默认位置 {paths.DATA_DIR}，等 Apex 没在运行时自动搬到 {target}")
+        EVO_LOGI("data_move", f"数据文件夹：数据还在 C 盘旧的默认位置 {paths.DATA_DIR}，等 Apex 没在运行时自动搬到 {target}")
         while not stop.is_set():
             if not _hooks["game_running"]() and not busy():
                 try:
                     start(target, auto=True)
                 except MoveError as e:
-                    log(f"数据文件夹：自动搬到 {target} 没开始（{e}），接着用 {paths.DATA_DIR}；可以在设置页手动改")
+                    EVO_LOGI("data_move", f"数据文件夹：自动搬到 {target} 没开始（{e}），接着用 {paths.DATA_DIR}；可以在设置页手动改")
                     app_settings.set_value(AUTO_FAILED_KEY, str(e))
                 return
             stop.wait(check_seconds)
 
     threading.Thread(target=loop, name="data-auto-move", daemon=True).start()
-
-
-def _log():
-    """写进 Evo 的运行记录（托盘程序的 logger）。"""
-    import logging
-
-    return logging.getLogger("evo").info

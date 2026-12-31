@@ -16,6 +16,7 @@ import rapidocr
 from rapidocr import RapidOCR
 
 import game_lang
+from evo_log import EVO_LOGI, EVO_LOGW, EVO_LOGW_60s
 from layout import cut
 
 MODEL_DIR = Path(rapidocr.__file__).parent / "models"
@@ -51,7 +52,6 @@ def create_engine(extra_params=None):
 SLOW_LOAD_MS = 1000  # 毫秒 首次以外加载超过此阈值必记日志
 DEGRADED_LOAD_RATIO = 2.5  # 相对首载耗时的明显退化倍率
 DEGRADED_LOAD_MIN_MS = 600  # 毫秒 触发退化提示的最低耗时下限
-ERROR_LOG_REPEAT_SECONDS = 60
 @dataclass(frozen=True)
 class _EmptyResult:
     txts: tuple = ()
@@ -68,22 +68,13 @@ class LazyEngine:
     用法和 create_engine() 返回的引擎一样：engine(图片)。
     clock：取当前时间的函数（秒），测试时可以换成假时钟；warn_if：返回真值时对意外加载打告警。"""
 
-    def __init__(self, params=None, idle_seconds=120, clock=time.monotonic, log=None, warn_if=None):
+    def __init__(self, params=None, idle_seconds=120, clock=time.monotonic, warn_if=None):
         self.params, self.idle_seconds, self.clock = params, idle_seconds, clock
-        self.log = log or (lambda message: None)
         self.warn_if = warn_if
         self._engine, self._last_used = None, 0.0
-        self._last_error_log = {}
         self.first_load_ms = None  # 首次加载耗时毫秒数 供后续热降频退化比对
         self.loads = self.releases = self.calls = 0  # 加载释放识别次数统计
         self.busy = 0.0  # 识别一共用了几秒（真实时间，统计用，笔记本上可能比台式机慢 10 倍以上）
-
-    def _log_error(self, key, message):
-        now = self.clock()
-        last = self._last_error_log.get(key)
-        if last is None or now - last >= ERROR_LOG_REPEAT_SECONDS:
-            self._last_error_log[key] = now
-            self.log(message)
 
     @property
     def loaded(self):
@@ -96,7 +87,7 @@ class LazyEngine:
                 self._engine = create_engine(self.params)
             except Exception as e:  # noqa: BLE001 加载失败不让采集主循环退出，返回空结果并节流记日志
                 self._engine = None
-                self._log_error("load", f"⚠ 加载识别模型出错（{type(e).__name__}: {e}），跳过本次识别")
+                EVO_LOGW_60s("ocr", f"⚠ 加载识别模型出错（{type(e).__name__}: {e}），跳过本次识别")
                 return _EMPTY_RESULT
             self.loads += 1
             ms = (time.perf_counter() - start) * 1000
@@ -107,10 +98,10 @@ class LazyEngine:
                         and ms >= DEGRADED_LOAD_MIN_MS and ms >= self.first_load_ms * DEGRADED_LOAD_RATIO)
             # 此处有意为之 常规重加载由 5 分钟占用增量随车带出 仅首载与慢载和退化及对局中误载单独记日志
             if unexpected:
-                self.log(f"⚠ 对局中意外加载识别模型（用时 {ms:.0f} 毫秒）")
+                EVO_LOGW("ocr", f"⚠ 对局中意外加载识别模型（用时 {ms:.0f} 毫秒）")
             elif self.loads == 1 or ms >= SLOW_LOAD_MS or degraded:
                 extra = f"，较首次 {self.first_load_ms:.0f} 毫秒变慢" if degraded else ""
-                self.log(f"加载识别模型（用时 {ms:.0f} 毫秒{extra}）")
+                EVO_LOGI("ocr", f"加载识别模型（用时 {ms:.0f} 毫秒{extra}）")
         self.calls += 1
         self._last_used = self.clock()
         start = time.perf_counter()
@@ -120,7 +111,7 @@ class LazyEngine:
             if type(e).__name__ == "ResizeImgError":
                 return _EMPTY_RESULT
             self._engine = None
-            self._log_error("infer", f"⚠ 识别引擎出错（{type(e).__name__}: {e}），重建模型重试一次")
+            EVO_LOGW_60s("ocr", f"⚠ 识别引擎出错（{type(e).__name__}: {e}），重建模型重试一次")
             try:
                 self._engine = create_engine(self.params)
                 self.loads += 1
@@ -129,7 +120,7 @@ class LazyEngine:
                 if type(e2).__name__ == "ResizeImgError":
                     return _EMPTY_RESULT
                 self._engine = None
-                self._log_error("retry", f"⚠ 识别引擎重建重试仍失败（{type(e2).__name__}: {e2}），跳过本次识别")
+                EVO_LOGW_60s("ocr", f"⚠ 识别引擎重建重试仍失败（{type(e2).__name__}: {e2}），跳过本次识别")
                 return _EMPTY_RESULT
         finally:
             self.busy += time.perf_counter() - start
@@ -141,7 +132,7 @@ class LazyEngine:
             gc.collect()
             self.releases += 1
             if self.releases == 1:
-                self.log(f"识别模型闲置了 {self.idle_seconds} 秒，已释放")
+                EVO_LOGI("ocr", f"识别模型闲置了 {self.idle_seconds} 秒，已释放")
 
 
 def load_config(name, lang=None):

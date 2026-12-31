@@ -33,6 +33,7 @@ import urllib.parse
 from collections import Counter
 from contextlib import closing
 from datetime import datetime
+from evo_log import EVO_LOGI, EVO_LOGW
 from pathlib import Path
 
 import account
@@ -275,7 +276,7 @@ def due(now=None):
     return (now or time.time()) - then >= EVERY_HOURS * 3600
 
 
-def start(log, stop, background=False):
+def start(stop, background=False):
     """托盘程序里定时备份。没登录时什么都不做；传了、没传上写进日志（同样的错误只写一次）。"""
 
     def loop():
@@ -286,11 +287,11 @@ def start(log, stop, background=False):
             try:
                 result = backup_now() if due() else None
                 if result and not result.get("skipped"):
-                    log(f"云备份：传了一份（{result['matches']} 局，{result['size'] // 1024} KB）")
+                    EVO_LOGI("cloud_backup", f"云备份：传了一份（{result['matches']} 局，{result['size'] // 1024} KB）")
                 last_error = None
             except Exception as e:  # noqa: BLE001  后台线程：出错写进日志，下次照样试
                 if str(e) != last_error:
-                    log(f"云备份：没传上（{e}），下次再试")
+                    EVO_LOGW("cloud_backup", f"云备份：没传上（{e}），下次再试")
                 last_error = str(e)
             if stop.wait(CHECK_EVERY):
                 return

@@ -11,6 +11,7 @@
 import shutil
 
 import app_settings
+from evo_log import EVO_LOGI, EVO_LOGW
 from paths import DB_PATH
 
 QUEUE_DIR = DB_PATH.parent / "pool_queue"
@@ -18,16 +19,16 @@ SENT_FILE = DB_PATH.parent / "pool_sent.json"
 SETTING_KEYS = ("pool_on", "pool_since", "pool_backfill", "pool_me")
 
 
-def clean(log):
+def clean():
     """有就删，返回删了多少个待传的文件（日志、测试用）。出错只写日志，不往外抛。"""
     count = 0
     try:
         if QUEUE_DIR.is_dir():
             count = sum(1 for p in QUEUE_DIR.iterdir() if p.is_file() and p.suffix.lower() != ".json")
             shutil.rmtree(QUEUE_DIR)
-            log(f"素材池：Evo 不再自动上传，删掉了数据文件夹里没传的 {count} 张截图（pool_queue）")
+            EVO_LOGI("pool_leftovers", f"素材池：Evo 不再自动上传，删掉了数据文件夹里没传的 {count} 张截图（pool_queue）")
         SENT_FILE.unlink(missing_ok=True)
         app_settings.remove(*SETTING_KEYS)
     except OSError as e:
-        log(f"素材池：删以前没传的截图没删完（{e}），下次启动再删")
+        EVO_LOGW("pool_leftovers", f"素材池：删以前没传的截图没删完（{e}），下次启动再删")
     return count

@@ -128,7 +128,7 @@ def mode_checks():
     def watcher_until(value):
         """设置写成 value 时，记录程序的 check_mode 不抛错，看到的"录到什么时候"。"""
         app_settings.set_value(season_import.UNTIL_KEY, value)
-        watcher = live_collect.SeasonWatcher(None, None, lambda *a, **k: None, lambda text: None)
+        watcher = live_collect.SeasonWatcher(None, None, lambda *a, **k: None)
         watcher.check_mode(now, True)
         return watcher.until
 
@@ -159,7 +159,7 @@ def owner_checks():
     post = mock.Mock(player_name="MyName", account_id=None)
     page = season_stats.SeasonPage(None)
     frame = fake_game.BLACK.copy()
-    watcher = live_collect.SeasonWatcher(None, None, post, lambda _: None)
+    watcher = live_collect.SeasonWatcher(None, None, post)
     with (mock.patch.object(storage, "known_names", return_value={"MyName"}),
           mock.patch.object(page, "name", side_effect=[None, "MyName", "Visitor", "MyName", "Visitor"]) as read):
         def own(seconds):
@@ -208,7 +208,7 @@ def career_skip_checks():
     post = mock.Mock(player_name="MyName", account_id=1)
     page = season_stats.SeasonPage(None)
     frame = fake_game.BLACK.copy()
-    watcher = live_collect.SeasonWatcher(None, None, post, lambda _: None, play=lambda _: False)
+    watcher = live_collect.SeasonWatcher(None, None, post, play=lambda _: False)
     watcher.pages["test"], watcher.memo["test"] = page, {}
 
     current_season = [31, "all", "S31"]
@@ -357,7 +357,7 @@ def capture_checks():
             retry_rows == want and retry_sounds == ["summary"],
         "倒计时结束时即使丢帧也停止，之后恢复画面也不录入":
             not expired_rows and not expired_sounds
-            and any("[16:10:00] 录入历史赛季数据：结束" in line for line in expired_log),
+            and any("录入历史赛季数据：结束" in line for line in expired_log),
         f"完整读数后遇到连续残缺帧：保留完整读数、不重复响提示音且不重复查库（{degrade_sounds} / {degrade_saves} 次写库尝试）":
             len(degrade_ranked) == 1
             and all(degrade_ranked[0][k] == full_reading[k] for k in storage.SEASON_FIELDS)

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from _bootstrap import evo_log_list
 import fake_game
 from fake_game import CODE, FakeCamera, run_collect
 from test_ui_calibration_anchors import summary_image
@@ -87,8 +88,8 @@ class LiveAutoTests(unittest.TestCase):
         self.state_path = folder / "state.json"
         self.store = ProfileStore(folder / "profiles-root")
         self.resolver = RoiResolver(self.store)
-        self.logs = []
-        self.manager = LiveCalibrationManager(self.store, self.resolver, log=self.logs.append, state_path=self.state_path)
+        self.logs = evo_log_list()
+        self.manager = LiveCalibrationManager(self.store, self.resolver, state_path=self.state_path)
         self.enterContext(patch.object(layout, "bars", return_value=None))
         self.enterContext(patch.object(layout, "game_aspect", return_value=None))
 
@@ -144,10 +145,9 @@ class LiveAutoTests(unittest.TestCase):
             xp_engine.mark(xp_frame, box["alternates"][0] if name == "progress" else box, value, top=0.23)
         frames = {"存活": alive, "末帧": latest, "经验值页": xp_frame}
 
-        def manager(*, engine, on_milestone, log, **kwargs):
+        def manager(*, engine, on_milestone, **kwargs):
             self.manager.engine = engine
             self.manager.on_milestone = on_milestone
-            self.manager.log = log
             return self.manager
 
         def fit_hud(samples, **kwargs):
@@ -283,11 +283,11 @@ class LiveAutoTests(unittest.TestCase):
             self.assertEqual(sum(call.kwargs["screen"] == "squad_out" for call in probe.call_args_list), 2)
         saved, = self.store.list_profiles("summary")
         self.assertTrue(saved.verified)
-        self.assertIsNone(saved.game_aspect)
-        self.assertFalse(self.resolver.resolve_summary(HD, "en", 16 / 11).active)
-        for runtime_aspect in (4 / 3, 16 / 9, 21 / 9):
-            resolved = self.resolver.resolve_summary(HD, "en", runtime_aspect)
-            self.assertTrue(resolved.active)
+        self.assertEqual(saved.game_aspect, round(16 / 9, 6))
+        for runtime_aspect in (16 / 11, 4 / 3, 21 / 9):
+            self.assertFalse(self.resolver.resolve_summary(HD, "en", runtime_aspect).active)
+        resolved = self.resolver.resolve_summary(HD, "en", 16 / 9)
+        self.assertTrue(resolved.active)
         self.assertEqual(first_summary_box, [resolved.field_rois, resolved.field_rois])
         self.assertEqual([(row["placement"], row["kills"], row["damage"]) for row in rows], [(4, 3, 1250)])
 
@@ -395,7 +395,7 @@ class LiveAutoTests(unittest.TestCase):
         ready = build_calibration_status(self.store, self.state_path)
         self.assertTrue(ready["core_ready"])
         self.assertFalse(ready["needs_ranked_calibration"])
-        restarted = LiveCalibrationManager(self.store, state_path=self.state_path, log=self.logs.append)
+        restarted = LiveCalibrationManager(self.store, state_path=self.state_path)
         restarted.on_frame(frame, language="en", aspect=4 / 3)
         self.assertEqual(self.logs[-1], "检测到非官方适配画面比例 16:11，已切换至该比例的已存校准区域")
 
@@ -414,7 +414,7 @@ class LiveAutoTests(unittest.TestCase):
         resolver = RoiResolver(self.store, official_first=True)
         for _ in range(FAILURE_THRESHOLD):
             resolver.note_official("summary", (1920, 1200), 16 / 10, False)
-        self.assertTrue(resolver.resolve_summary((1920, 1200), "zh-TW", 16 / 10).active)
+        self.assertFalse(resolver.resolve_summary((1920, 1200), "zh-TW", 16 / 10).active)
         video = self.state_path.with_name("videoconfig.txt")
         ratios = []
 
@@ -499,7 +499,7 @@ class LiveAutoTests(unittest.TestCase):
                 with self.subTest(page=page):
                     self.manager.reset_page_probe_baseline()
                     ocr.reset_mock()
-                    options = dict(screen=None, language=language, bars=margins, aspect=16 / 9)
+                    options = dict(screen=None, language=language, bars=margins, aspect=ratio)
                     self.assertIsNone(probe(blank, now_ts=0, **options))
                     self.assertIsNone(probe(blank + 10, now_ts=1, **options))
                     self.assertIsNone(probe(blank + 10, now_ts=2, **options))
@@ -511,16 +511,16 @@ class LiveAutoTests(unittest.TestCase):
                     resolved = probe(frame, now_ts=5, **options)
                     self.assertTrue(resolved.active)
                     self.assertGreater(ocr.call_count, 0)
-                    self.assertEqual(self.manager.fitted_geometry(HD, language=language), (ratio, margins))
+                    self.assertEqual(self.manager.fitted_geometry(HD, language=language), (round(ratio, 6), margins))
         restarted = LiveCalibrationManager(self.store, state_path=self.state_path)
-        self.assertEqual(restarted.fitted_geometry(HD, language="en"), (ratio, margins))
+        self.assertEqual(restarted.fitted_geometry(HD, language="en"), (round(ratio, 6), margins))
         self.assertIsNone(restarted.fitted_geometry(HD, language="zh-TW"))
         self.assertIsNone(restarted.fitted_geometry(QHD, language="en"))
 
     def test_collect_routes_new_pages_on_the_same_frame_and_reuses_lobby_geometry(self):
         from ui_calibration.page_calibrate import page_result
 
-        ratio, language = 4 / 3, "en"
+        ratio, language = 16 / 9, "en"
         geometry = HD, (0, 0, *HD), None
         frame = np.full((*HD[::-1], 3), 32, np.uint8)
         lobby = page_result("lobby", language, geometry, ratio,
@@ -533,7 +533,7 @@ class LiveAutoTests(unittest.TestCase):
                 mode="assisted", profile=None)
 
         def detect(detector, image):
-            if FakeCamera.showing == "开局" and layout.game_aspect() == ratio:
+            if FakeCamera.showing == "开局" and layout.game_aspect() == round(ratio, 6):
                 return "match_start"
             return None
 
@@ -870,7 +870,7 @@ class LiveAutoTests(unittest.TestCase):
               patch.object(auto_calibrate, "auto_calibrate_summary") as auto):
             self.manager.on_frame(second, language="en")
             resolved = self.manager.maybe_calibrate_summary(second, screen="summary", in_match=False, language="en",
-                                                            aspect=4 / 3)
+                                                            aspect=16 / 9)
             self.assertTrue(resolved.active)
             migrate.assert_called_once()
             auto.assert_not_called()
@@ -878,7 +878,7 @@ class LiveAutoTests(unittest.TestCase):
         self.assertEqual({p.resolution for p in profiles}, {HD, QHD})
         saved = self.store.load(resolved.profile_ids[0])
         self.assertEqual(saved.metadata["migrated_from"], "summary-1920x1080")
-        self.assertIsNone(saved.game_aspect)
+        self.assertEqual(saved.game_aspect, round(16 / 9, 6))
 
 
 def main():

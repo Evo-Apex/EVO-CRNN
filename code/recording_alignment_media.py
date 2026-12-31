@@ -199,7 +199,7 @@ class Analysis:
                     while True:
                         self.check()
                         try:
-                            data, log = proc.communicate(timeout=0.1)
+                            data, stderr = proc.communicate(timeout=0.1)
                             break
                         except subprocess.TimeoutExpired:
                             continue
@@ -209,7 +209,7 @@ class Analysis:
                         proc.communicate()
             self.check()
             if not output:
-                return _probe(log.decode("utf-8", "replace"), src.game)
+                return _probe(stderr.decode("utf-8", "replace"), src.game)
             if proc.returncode:
                 raise AlignmentError("解码失败，请检查录像或更新支持自动对齐的 FFmpeg。")
             return data

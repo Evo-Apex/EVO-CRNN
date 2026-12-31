@@ -24,6 +24,7 @@ import winreg
 from pathlib import Path
 
 import app_settings
+from evo_log import EVO_LOGI
 import autostart
 import data_move
 import installed
@@ -107,7 +108,7 @@ def candidates(exe=None, local_dir=None, run_key=None, uninstall_key=None):
     return found
 
 
-def scan(log, data_dir=None, source=None, frozen=None, **where):
+def scan(data_dir=None, source=None, frozen=None, **where):
     """托盘程序启动时（写 C 盘指路文件之前）：现在的数据文件夹一局都没有，就找以前的战绩，找到的记进 settings.json。
     返回找到的 {"path", "games", "last", "how"}，没找到 / 不用找返回 None。where 是 candidates 的参数（测试用）。"""
     data_dir = Path(data_dir or paths.DATA_DIR)
@@ -138,7 +139,7 @@ def scan(log, data_dir=None, source=None, frozen=None, **where):
     if app_settings.get(OFFER_KEY) != best:
         app_settings.set_value(OFFER_KEY, best)
     if best:
-        log(f"找以前的战绩：现在的数据文件夹里还没有战绩，在 {best['path']} 找到了 {best['games']} 局"
+        EVO_LOGI("old_data", f"找以前的战绩：现在的数据文件夹里还没有战绩，在 {best['path']} 找到了 {best['games']} 局"
             f"（{best['how']}），窗口顶部问要不要接着用")
     return best
 
@@ -155,17 +156,17 @@ def offer():
     return {**found, "blocked": data_move.blocker()}
 
 
-def use(log):
+def use():
     """点了"接着用以前的战绩"：和设置页"改用那份数据"一样，只改指路文件、重新打开 Evo。不能改时抛出 data_move.MoveError。"""
     found = app_settings.get(OFFER_KEY)
     if not found:
         raise data_move.MoveError("没有找到以前的战绩")
     data_move.start(found["path"], use_existing=True)
     app_settings.set_value(OFFER_KEY, None)
-    log(f"找以前的战绩：玩家选了接着用 {found['path']}（{found['games']} 局）")
+    EVO_LOGI("old_data", f"找以前的战绩：玩家选了接着用 {found['path']}（{found['games']} 局）")
 
 
-def decline(log):
+def decline():
     """点了"不用了"：这一份以后不再问。"""
     found = app_settings.get(OFFER_KEY)
     app_settings.set_value(OFFER_KEY, None)
@@ -174,4 +175,4 @@ def decline(log):
         if found["path"] not in declined:
             declined.append(found["path"])
         app_settings.set_value(DECLINED_KEY, declined)
-        log(f"找以前的战绩：玩家不用 {found['path']}，以后不再问这一份")
+        EVO_LOGI("old_data", f"找以前的战绩：玩家不用 {found['path']}，以后不再问这一份")

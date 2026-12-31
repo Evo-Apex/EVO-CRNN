@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import evo_usage
@@ -215,8 +216,8 @@ class MeterRig:
 
     def __init__(self, path):
         self.clock, self.tray_cpu, self.extra, self.system = Clock(), 0.0, {}, (0.0, 0.0)
-        self.logs = []
-        self.meter = evo_usage.MatchMeter(root=10, log=self.logs.append, path=path, clock=self.clock, snap=self.snap,
+        self.logs = evo_log_list()
+        self.meter = evo_usage.MatchMeter(root=10, path=path, clock=self.clock, snap=self.snap,
                                           sys_times=lambda: self.system, now=lambda: datetime(2026, 11, 15, 21, 0),
                                           cpus=16)
 
@@ -283,12 +284,12 @@ def meter_checks(folder):
                              {"cpu": 2.0, "memory": 220, "memory_peak": 250, "system_cpu": None}])
     out["平均：每局一样重，内存最高取最高的，整台电脑的只算有的"] = avg == {
         "n": 2, "cpu": 1.5, "memory": 210, "memory_peak": 250, "system_cpu": 60}
-    logs = []
+    logs = evo_log_list()
 
     def boom():
         raise OSError("读不到进程列表")
 
-    broken = evo_usage.MatchMeter(root=10, log=logs.append, path=folder / "broken.json", snap=boom)
+    broken = evo_usage.MatchMeter(root=10, path=folder / "broken.json", snap=boom)
     broken.tick(True, 0)
     broken.tick(True, 0)
     broken.finish(1)

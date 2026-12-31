@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from _bootstrap import capture_evo_logs
 from test_ui_calibration_lobby import MarkerOCR, NO_BARS
 
 import cv2
@@ -19,6 +20,7 @@ from ui_calibration import HUD_FIELDS, ProfileStore, RoiResolver, official_hud_b
 from ui_calibration.geometry import base_to_image
 from ui_calibration.hud_calibrate import auto_calibrate_hud
 from ui_calibration.live_auto import LiveCalibrationManager
+from ui_calibration.page_validator import read_page_fields
 
 
 def paste_template(frame, piece, roi, base, anchor, ratio):
@@ -64,7 +66,8 @@ class HudCalibrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             resolver = RoiResolver(ProfileStore(folder))
             resolver.store.save(result.profile)
-            rois = resolver.resolve_hud(self.size, aspect=16 / 9).field_rois
+            self.assertFalse(resolver.resolve_hud(self.size, aspect=16 / 9).active)
+            rois = resolver.resolve_hud(self.size, aspect=self.ratio).field_rois
             hud = Hud(self.engine, field_rois=rois)
             self.assertIsNotNone(hud.own_legend(self.frame))
             self.assertEqual(hud.read_top(hud.top_snip(self.frame))[0]["squads_left"], 13)
@@ -106,7 +109,7 @@ class HudCalibrationTests(unittest.TestCase):
                   patch("ui_calibration.hud_calibrate.auto_calibrate_hud",
                         side_effect=AssertionError("对局中拟合 HUD"))):
                 def buffer(frame, tick, **opts):
-                    return manager.buffer_hud_frame(frame, hud=hud, now_ts=tick, aspect=16 / 9, **opts)
+                    return manager.buffer_hud_frame(frame, hud=hud, now_ts=tick, aspect=self.ratio, **opts)
 
                 self.assertFalse(buffer(self.frame, 0, in_match=False))
                 self.assertFalse(buffer(self.spectate, 0, in_match=True))
@@ -140,7 +143,7 @@ class HudCalibrationTests(unittest.TestCase):
             def replay(frame, *, field_rois):
                 np.testing.assert_array_equal(frame, manager._hud_last_frame.restore())
                 self.assertTrue(store.list_profiles("hud")[0].verified)
-                self.assertEqual(field_rois, manager.resolver.resolve_hud(self.size, aspect=16 / 9).field_rois)
+                self.assertEqual(field_rois, manager.resolver.resolve_hud(self.size, aspect=self.ratio).field_rois)
                 self.assertIsNotNone(hud.own_legend(frame, field_rois=field_rois))
                 self.assertEqual(hud.read_top(hud.top_snip(frame, field_rois))[0]["squads_left"], 8)
 
@@ -167,15 +170,55 @@ class HudCalibrationTests(unittest.TestCase):
             hud = Hud(self.engine)
             manager.buffer_hud_frame(self.frame, hud=hud, in_match=True, now_ts=0)
             with (patch("ui_calibration.hud_calibrate.auto_calibrate_hud", side_effect=OSError("校准失败")),
-                  patch.object(manager, "log") as log):
+                  capture_evo_logs() as logs):
                 self.assertIsNone(manager.maybe_calibrate_buffered_hud())
-                log.assert_called_once()
+                self.assertEqual(len(logs), 1)
+                self.assertIn("校准失败", logs[0])
             self.assertEqual(manager._hud_frames, [])
             self.assertIsNone(manager._hud_last_frame)
             manager.buffer_hud_frame(self.frame, hud=hud, in_match=True, now_ts=10)
             manager.discard_hud_frames_if_size_changed((1280, 720))
             self.assertEqual(manager._hud_frames, [])
             self.assertIsNone(manager._hud_last_frame)
+
+    def test_calibrated_mate_name_pixel_roi_skips_default_left_range(self):
+        mates = self.hud_cfg["teammates"]
+        name_left = mates["name_left"]
+        mate_face = cv2.resize(self.piece, (0, 0), fx=mates["scale"], fy=mates["scale"])
+        th, tw = mate_face.shape[:2]
+        cases = (
+            ("tight", (62, 772, 66, 70), (130, 784, 188, 28), 132),
+            ("shifted", (122, 772, 66, 70), (190, 784, 188, 28), 192),
+        )
+        for label, face_roi, name_roi, text_x in cases:
+            with self.subTest(case=label):
+                frame = np.full((1080, 1920, 3), 32, np.uint8)
+                fx, fy, _, _ = face_roi
+                frame[fy + 2:fy + 2 + th, fx + 2:fx + 2 + tw] = mate_face[..., None]
+                engine = MarkerOCR()
+                engine.mark(frame, {"pixel_roi": (text_x, name_roi[1], name_roi[2], name_roi[3])},
+                            "AlphaMate", left=0.0)
+                hud = Hud(engine)
+                snip = hud.mate_name_snip(frame, 0, {"hud_mate1_name": name_roi})
+                self.assertEqual(hud.read_name(snip, name_left), "AlphaMate")
+                validated = read_page_fields("hud", engine, frame, "zh-CN", 16 / 9, NO_BARS,
+                                             {"hud_mate1_face": face_roi, "hud_mate1_name": name_roi})
+                self.assertEqual(validated["fields"]["hud_mate1_name"]["value"], "AlphaMate")
+                self.assertEqual(validated["fields"]["hud_mate1_name"]["status"], "ok")
+
+    def test_default_uncalibrated_mate_name_still_enforces_left_range(self):
+        name_left = self.hud_cfg["teammates"]["name_left"]
+        clipped = np.full((1080, 1920, 3), 32, np.uint8)
+        clipped_engine = MarkerOCR()
+        clipped_engine.mark(clipped, {"pixel_roi": (116, 784, 202, 28)}, "HalfCut", left=0.0)
+        clipped_hud = Hud(clipped_engine)
+        self.assertIsNone(clipped_hud.read_name(clipped_hud.mate_name_snip(clipped, 0), name_left))
+
+        normal = np.full((1080, 1920, 3), 32, np.uint8)
+        normal_engine = MarkerOCR()
+        normal_engine.mark(normal, {"pixel_roi": (132, 784, 186, 28)}, "AlphaMate", left=0.0)
+        normal_hud = Hud(normal_engine)
+        self.assertEqual(normal_hud.read_name(normal_hud.mate_name_snip(normal, 0), name_left), "AlphaMate")
 
 
 def main():

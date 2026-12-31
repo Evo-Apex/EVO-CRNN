@@ -19,6 +19,7 @@ import mirrorchyan
 import update_check
 import update_download
 import update_install
+from evo_log import EVO_LOGE, EVO_LOGI, EVO_LOGW
 from paths import EXE_DIR, FROZEN
 from storage import APP_VERSION
 from update_common import RestoreError, UpdateError, read_json, version_tuple
@@ -56,7 +57,7 @@ _lock = threading.Lock()
 _job = {}  # 正在进行的下载 / 安装：{"phase", "version", "done", "total", "mirror", "channel", "checking", "error"}；空 = 没有
 _task = None  # 现在这个任务（_Task）：每个任务有自己的取消开关；旧的下载线程收尾时不是这个任务，就不能改 _job
 _task_number = 0
-_hooks = None  # 托盘程序接上（connect）：{"game_running", "quit", "log"}；单独运行面板时没有，不能安装
+_hooks = None  # 托盘程序接上（connect）：{"game_running", "quit"}；单独运行面板时没有，不能安装
 
 __all__ = [
     "APP_VERSION",
@@ -122,15 +123,10 @@ def _next_task():
     return _Task(_task_number)
 
 
-def connect(game_running, quit_app, log=None):
-    """托盘程序（evo_app.py）启动时接上：怎么知道 Apex 在不在运行、怎么让托盘程序退出、下载的经过写进哪个日志。"""
+def connect(game_running, quit_app):
+    """托盘程序（evo_app.py）启动时接上：怎么知道 Apex 在不在运行、怎么让托盘程序退出。"""
     global _hooks
-    _hooks = {"game_running": game_running, "quit": quit_app, "log": log}
-
-
-def _log(message):
-    if _hooks is not None and _hooks.get("log"):
-        _hooks["log"](f"一键更新：{message}")
+    _hooks = {"game_running": game_running, "quit": quit_app}
 
 
 # ---------- 面板显示什么 ----------
@@ -264,7 +260,7 @@ def start_download(latest, channel=None):
         _job.update(phase="downloading", version=version, done=0, total=0, mirror=False, channel=channel,
                     global_ok=global_ok(latest), checking=True)
     if switched_from:
-        _log(f"正在下 {switched_from}，改成下 {version}")
+        EVO_LOGI("updater", f"一键更新：正在下 {switched_from}，改成下 {version}")
     threading.Thread(target=_run, args=(task, version, latest, channel, key),
                      name=f"update-download-{version}-{task.number}", daemon=True).start()
 
@@ -290,7 +286,6 @@ def _run(task, version, latest, channel, key):
                 new_version,
                 key,
                 task,
-                log=_log,
                 set_job=_set_job,
                 end_job=_end_job,
                 check_folder_fn=check_folder,
@@ -311,7 +306,6 @@ def _run(task, version, latest, channel, key):
             new_version,
             info,
             task,
-            log=_log,
             set_job=_set_job,
             end_job=_end_job,
             check_folder_fn=check_folder,
@@ -322,16 +316,16 @@ def _run(task, version, latest, channel, key):
             retry_pause=RETRY_PAUSE,
         )
     except _Cancelled:
-        _log("下载取消了")
+        EVO_LOGI("updater", "一键更新：下载取消了")
         _end_job(task)
     except UpdateError as e:
-        _log(f"没下载好：{e}")
+        EVO_LOGW("updater", f"一键更新：没下载好：{e}")
         _end_job(task, str(e))
     except (OSError, http.client.HTTPException, zipfile.BadZipFile) as e:
-        _log(f"没下载好：{update_download.short_error(e)}")
+        EVO_LOGW("updater", f"一键更新：没下载好：{update_download.short_error(e)}")
         _end_job(task, update_download.describe_error(e))
     except Exception as e:  # noqa: BLE001 下载线程不能带着"正在下载"的状态死掉，面板会一直转圈
-        _log(f"没下载好：{update_download.short_error(e)}")
+        EVO_LOGE("updater", f"一键更新：没下载好：{update_download.short_error(e)}")
         _end_job(task, f"下载出错了（{update_download.short_error(e)}），请重试")
 
 
@@ -340,15 +334,15 @@ def _recheck(version):
     查到的最新版本不比现在装的新（比如新版被撤回了）返回 None。没查到（网络不通等）就按玩家点的那个版本下。"""
     result = update_check.check(attempts=1)
     if not result["ok"]:
-        _log(f"没查到最新版本（{result['error']}），按上次查到的 {version} 下载")
+        EVO_LOGW("updater", f"一键更新：没查到最新版本（{result['error']}），按上次查到的 {version} 下载")
         return {"version": version, "latest": None}
     latest = result["latest"]
     newest = latest["version"]
     if version_tuple(newest) <= version_tuple(APP_VERSION):
-        _log(f"重新查了一下，最新版本是 {newest}，不比现在装的 {APP_VERSION} 新，不下载了")
+        EVO_LOGI("updater", f"一键更新：重新查了一下，最新版本是 {newest}，不比现在装的 {APP_VERSION} 新，不下载了")
         return None
     if newest != version:
-        _log(f"先查了一下，最新版本是 {newest}（上次查到的是 {version}），改下 {newest}")
+        EVO_LOGI("updater", f"一键更新：先查了一下，最新版本是 {newest}（上次查到的是 {version}），改下 {newest}")
     return {"version": newest, "latest": latest}
 
 
@@ -440,13 +434,12 @@ def apply_update(target, wait_pid, from_version):
     )
 
 
-def replace_files(target, new, log=print):
-    update_install.replace_files(target, new, log=log, unlock_wait=UNLOCK_WAIT)
+def replace_files(target, new):
+    update_install.replace_files(target, new, unlock_wait=UNLOCK_WAIT)
 
 
-def after_start(log):
+def after_start():
     return update_install.after_start(
-        log,
         update_dir=UPDATE_DIR,
         app_version=APP_VERSION,
         cleanup_fn=cleanup,

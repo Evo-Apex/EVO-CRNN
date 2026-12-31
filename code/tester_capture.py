@@ -15,6 +15,7 @@ dxcam 用不了时一样换 mss），截到的就是 Evo 看到的样子。
 
 import csv
 import io
+import logging
 import shutil
 import sys
 import time
@@ -521,14 +522,32 @@ class MonitorThumbs:
         self.sct.close()
 
 
-def open_camera(log):
+def open_camera(log=None):
     """和 Evo 的记录程序一样建截屏对象（capture.open_camera：主显示器、BGR；dxcam 用不了时，双显卡的电脑上先把
     本工具设成「节能」（下次打开生效），这次和别的原因一样改用 mss）。
-    返回 (dxcam 模块或 None, 截屏对象或 None, 说明)。说明见 capture.open_camera；连 mss 也建不起来时另有"错误"。"""
+    返回 (dxcam 模块或 None, 截屏对象或 None, 说明)。说明见 capture.open_camera；连 mss 也建不起来时另有"错误"。
+    log 是本工具窗口的显示通道；业务模块仍走 evo logger，由这里临时转发，不向 capture 传日志回调。"""
+    logger = logging.getLogger("evo")
+    old_level = logger.level
+
+    class _Forward(logging.Handler):
+        def emit(self, record):
+            if log is not None:
+                log(record.getMessage())
+
+    handler = _Forward() if log is not None else None
+    if handler is not None:
+        logger.addHandler(handler)
+        if logger.getEffectiveLevel() > logging.INFO:
+            logger.setLevel(logging.INFO)
     try:
-        camera, notes = capture.open_camera(log=log, restart=False)
+        camera, notes = capture.open_camera(restart=False)
     except Exception as e:  # noqa: BLE001 只看进程、存缩略图
         camera, notes = None, {"截法": None, "dxcam": "建不起来", "图形设置": None, "错误": f"{type(e).__name__}: {e}"}
+    finally:
+        if handler is not None:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
     return sys.modules.get("dxcam"), camera, notes
 
 

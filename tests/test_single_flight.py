@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from unittest import mock
 
-from _bootstrap import CODE, ensure_path
+from _bootstrap import CODE, capture_evo_logs, ensure_path
 
 ensure_path(CODE)
 import single_flight  # noqa: E402
@@ -72,11 +72,11 @@ def checks():
     def broken():
         raise RuntimeError("没料到")
 
-    with mock.patch.object(single_flight.log, "exception") as logged:
+    with capture_evo_logs() as logged:
         results, done = crowd(flight, broken)
     out["leader 出了没料到的异常 不往外抛 大家拿同一份失败结果 写进日志"] = (
         done and len(results) == 4 and all(r == {"ok": False, "error": "获取数据失败"} for r in results)
-        and logged.call_count == 1)
+        and logged == ["联网下载时出错"])
 
     def interrupted():
         raise KeyboardInterrupt

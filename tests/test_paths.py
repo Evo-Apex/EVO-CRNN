@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import _TEMP, report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import paths
@@ -77,17 +78,17 @@ def pointer_checks():
     pointer.unlink()
     out["没有这个文件：None"] = paths.read_pointer(pointer) is None
 
-    logs, wrong = [], []
+    logs, wrong = evo_log_list(), []
     for text in ("\\\\?\\C:\\Evo", "\\\\.\\C:\\Evo", "Evo Tracker Data", "D:\\a\\..\\b"):
         pointer.write_text(text, encoding="utf-8")
         logs.clear()
-        if paths.read_pointer(pointer, logs.append) is not None or not (logs and "不是完整的路径" in logs[0]):
+        if paths.read_pointer(pointer) is not None or not (logs and "不是完整的路径" in logs[0]):
             wrong.append((text, logs))
     out[f"写的不是绝对路径（\\\\?\\、\\\\.\\、相对路径、含 ..）：当没写、记一行日志（{wrong}）"] = wrong == []
     # 网络路径放行以后，指路文件写 NAS 也认得（数据放 NAS 的玩家）
     pointer.write_text("\\\\NAS\\Evo Data", encoding="utf-8")
-    logs2 = []
-    got = paths.read_pointer(pointer, logs2.append)
+    logs2 = evo_log_list()
+    got = paths.read_pointer(pointer)
     out[f"指路文件写网络路径（NAS）：照旧认，不当没写（{got}）"] = (
         got is not None and got.as_posix().startswith("//NAS/") and "Evo Data" in got.as_posix() and logs2 == [])
 

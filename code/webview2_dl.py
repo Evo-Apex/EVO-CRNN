@@ -14,7 +14,6 @@ from ctypes import wintypes
 import hashlib
 import http.client
 import json
-import logging
 import os
 from pathlib import Path
 import shutil
@@ -29,6 +28,7 @@ import urllib.request
 import zipfile
 
 import net_route
+from evo_log import EVO_LOGI
 from paths import DATA_DIR, EXE_DIR
 import storage
 
@@ -890,12 +890,10 @@ def _sweep_stale_temp(parent_dir, *, max_age=3600):
 def download_and_install(*, manifest=None, manifest_url=None, exe_dir=None, data_dir=None,
                          allowed_hosts=ALLOWED_HOSTS, workers=DEFAULT_WORKERS,
                          range_min_bytes=RANGE_MIN_BYTES, progress=True, cancel=None,
-                         on_progress=None, log=None, timeout=READ_TIMEOUT,
+                         on_progress=None, timeout=READ_TIMEOUT,
                          speed_window=SPEED_WINDOW_SECONDS, min_speed=MIN_SPEED_BPS,
                          min_free_bytes=MIN_FREE_BYTES, verify_signature=True):
     """下载、校验并原子落盘免安装版 WebView2。返回 (ok, detail, runtime_dir 或 None)。"""
-    logger = log if log is not None else logging.getLogger("evo").info
-
     def _run(progress_cb, cancel_ev):
         effective_cancel = cancel if cancel is not None else cancel_ev
         cb = on_progress if on_progress is not None else progress_cb
@@ -941,7 +939,7 @@ def download_and_install(*, manifest=None, manifest_url=None, exe_dir=None, data
                 installed = _install_atomically(extracted, target)
                 ver = cfg.get("version") or "fixed"
                 detail = f"免安装版 WebView2 已就绪（版本 {ver}，路径 {installed}）"
-                logger(detail)
+                EVO_LOGI("webview2_dl", detail)
                 return True, detail, installed
             except DownloadCancelled:
                 return False, "用户取消了组件下载", None

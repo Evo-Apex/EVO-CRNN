@@ -17,7 +17,6 @@
 """
 
 import json
-import logging
 import re
 import secrets
 import threading
@@ -29,8 +28,8 @@ import app_settings
 import net_route
 import storage
 import telemetry
+from evo_log import EVO_LOGI
 
-log = logging.getLogger("evo")
 
 PATH = "/v1/feedback"
 FID_KEY = "feedback_id"
@@ -180,7 +179,7 @@ def view(force=False):
     try:
         items = posts(force)
     except FeedbackError as e:
-        log.info("反馈版：列表没取到（%s）", e)
+        EVO_LOGI("feedback", "反馈版：列表没取到（%s）", e)
         return {"ok": False, "error": str(e), "offline": e.offline}
     return {"ok": True, "posts": items, **local_state()}
 
@@ -218,12 +217,12 @@ def create(kind, title, body, log_code=None, contact=""):
         if reply.get("ok") is not True or not isinstance(n, int):
             raise FeedbackError("服务器没有收下")
     except FeedbackError as e:
-        log.info("反馈版：没发出去（%s）", e)
+        EVO_LOGI("feedback", "反馈版：没发出去（%s）", e)
         return {"ok": False, "error": str(e), "offline": e.offline}
     _remember(MINE_KEY, n)
     _remember(VOTED_KEY, n)  # 发帖人自己算一票（服务器那边也是）
     forget_cache()
-    log.info("反馈版：发了第 %d 条（%s%s%s）", n, KINDS[kind], "，带了日志" if reply.get("log") else "", "，留了 QQ 号" if contact else "")
+    EVO_LOGI("feedback", "反馈版：发了第 %d 条（%s%s%s）", n, KINDS[kind], "，带了日志" if reply.get("log") else "", "，留了 QQ 号" if contact else "")
     return {"ok": True, "post": n, "log": bool(reply.get("log"))}
 
 
@@ -250,7 +249,7 @@ def report(n):
     """举报：返回 {"ok": True}；没成功 {"ok": False, "error"}。"""
     def done(_reply):
         _remember(REPORTED_KEY, n)
-        log.info("反馈版：举报了第 %d 条", n)
+        EVO_LOGI("feedback", "反馈版：举报了第 %d 条", n)
     return _action("/report", {"post": n}, done)
 
 
@@ -259,7 +258,7 @@ def delete(n):
     def done(_reply):
         _remember(MINE_KEY, n, False)
         _remember(VOTED_KEY, n, False)
-        log.info("反馈版：删了自己发的第 %d 条", n)
+        EVO_LOGI("feedback", "反馈版：删了自己发的第 %d 条", n)
     return _action("/delete", {"post": n}, done)
 
 

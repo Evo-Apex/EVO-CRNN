@@ -2,7 +2,6 @@
 
 import atexit
 import hmac
-import logging
 import math
 import re
 import secrets
@@ -21,8 +20,8 @@ import paths
 import recorder
 import recording_duo_ext
 import recording_share_pack
+from evo_log import EVO_LOGW
 
-log = logging.getLogger("evo")
 
 DUO_PICK_FILTERS = (
     ("MP4 视频与复盘包 (*.mp4;*.zip)", "*.mp4;*.zip"),
@@ -170,7 +169,7 @@ def duo_pick():
                 try:
                     cleanup()
                 except Exception as exc:  # noqa: BLE001 清理异常记日志不阻断错误响应
-                    log.warning("清理复盘包临时目录失败：%s", exc)
+                    EVO_LOGW("panel_duo", "清理复盘包临时目录失败：%s", exc)
     else:
         try:
             info = recording_duo_ext.register(chosen, scope=_duo_scope())

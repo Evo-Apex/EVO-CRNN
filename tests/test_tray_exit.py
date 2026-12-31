@@ -4,13 +4,13 @@
 """
 
 import ctypes
-import logging
 import sys
 import threading
 import unittest
 from ctypes import wintypes
 from unittest import mock
 
+from _bootstrap import capture_evo_logs
 import fake_game  # noqa: F401 先设临时数据目录
 import evo_app
 from pystray import Icon
@@ -20,8 +20,8 @@ from pystray._util import win32
 class TrayExitTests(unittest.TestCase):
     def setUp(self):
         self.icon, self.recorder, self.panel = mock.Mock(), mock.Mock(), mock.Mock()
-        self.wake, self.logger = threading.Event(), mock.Mock()
-        self.shutdown = evo_app.TrayShutdown(self.icon, self.recorder, self.panel, self.wake, self.logger)
+        self.wake = threading.Event()
+        self.shutdown = evo_app.TrayShutdown(self.icon, self.recorder, self.panel, self.wake)
 
     def test_message_loop(self):
         # 真走 Win32 消息循环 第一条消息发起退出 第二条消息放行记录线程
@@ -46,17 +46,18 @@ class TrayExitTests(unittest.TestCase):
         self.recorder.quit.side_effect = save
         icon._message_handlers[win32.WM_USER + 101] = request
         icon._message_handlers[win32.WM_USER + 102] = again
-        with mock.patch.object(icon, "stop", wraps=icon.stop) as stop:
-            try:
-                icon.run(setup=lambda ic: win32.PostMessage(ic._hwnd, win32.WM_USER + 101, 0, 0))
-            finally:
-                self.shutdown.loop_finished()
+        with capture_evo_logs(formatted=True) as logs:
+            with mock.patch.object(icon, "stop", wraps=icon.stop) as stop:
+                try:
+                    icon.run(setup=lambda ic: win32.PostMessage(ic._hwnd, win32.WM_USER + 101, 0, 0))
+                finally:
+                    self.shutdown.loop_finished()
         self.assertTrue(entered.is_set() and self.wake.is_set())
         self.assertEqual(completed, [True])
         self.panel.close.assert_called_once_with()
         stop.assert_called_once_with()
-        self.logger.info.assert_called_once_with("退出")
-        self.logger.warning.assert_not_called()
+        self.assertEqual(sum("[I|evo_app] " in line and line.endswith(" 退出") for line in logs), 1)
+        self.assertFalse(any("[W|evo_app]" in line for line in logs))
 
     def test_concurrent_requests(self):
         stopped = threading.Event()
@@ -67,16 +68,17 @@ class TrayExitTests(unittest.TestCase):
             start.wait()
             self.shutdown.request(reason)
 
-        threads = [threading.Thread(target=request, args=(r,)) for r in ("托盘", "更新", "搬家")]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(3)
-        self.assertTrue(stopped.wait(3))
-        self.shutdown.loop_finished()
+        with capture_evo_logs(formatted=True) as logs:
+            threads = [threading.Thread(target=request, args=(r,)) for r in ("托盘", "更新", "搬家")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(3)
+            self.assertTrue(stopped.wait(3))
+            self.shutdown.loop_finished()
         self.assertTrue(self.shutdown.stopping.is_set())
         self.assertFalse(self.icon.visible)
-        self.logger.info.assert_called_once()
+        self.assertEqual(sum("[I|evo_app]" in line for line in logs), 1)
         self.recorder.quit.assert_called_once_with()
         self.panel.close.assert_called_once_with()
         self.icon.stop.assert_called_once_with()
@@ -85,8 +87,9 @@ class TrayExitTests(unittest.TestCase):
         self.recorder.quit.side_effect = RuntimeError("记录出错")
         self.panel.close.side_effect = RuntimeError("面板出错")
         self.icon.stop.side_effect = RuntimeError("托盘出错")
-        self.shutdown._close("退出")
-        self.assertEqual(self.logger.exception.call_count, 3)
+        with capture_evo_logs(formatted=True) as logs:
+            self.shutdown._close("退出")
+        self.assertEqual(sum("[E|evo_app]" in line for line in logs), 3)
         self.panel.close.assert_called_once_with()
         self.icon.stop.assert_called_once_with()
         self.assertTrue(self.shutdown._can_exit.is_set())
@@ -97,9 +100,10 @@ class TrayExitTests(unittest.TestCase):
         self.shutdown.hotkey = mock.Mock()
         self.shutdown.hotkey.stop.side_effect = lambda: (order.append("hotkey"), 1 / 0)
         self.recorder.quit.side_effect = lambda: order.append("recorder")
-        self.shutdown._close("退出")
+        with capture_evo_logs(formatted=True) as logs:
+            self.shutdown._close("退出")
         self.assertEqual(order, ["hotkey", "recorder"])
-        self.logger.exception.assert_called_once()
+        self.assertEqual(sum("[E|evo_app]" in line for line in logs), 1)
         self.panel.close.assert_called_once_with()
 
     def test_menu_during_exit(self):
@@ -120,41 +124,42 @@ class TrayExitTests(unittest.TestCase):
             self.assertTrue(stopped.wait(3))
 
         self.icon.run.side_effect = run
-        with (
-            mock.patch.object(sys, "argv", ["evo_app.py", "--background"]),
-            mock.patch.object(threading, "excepthook"),
-            mock.patch.object(evo_app, "already_running", return_value=False),
-            mock.patch.object(evo_app, "hold_app_mutex"),
-            mock.patch.object(evo_app, "setup_logging", return_value=self.logger),
-            mock.patch.object(evo_app.autostart, "after_start"),
-            mock.patch.object(evo_app.pystray, "Icon", return_value=self.icon),
-            mock.patch.object(evo_app, "Recorder", return_value=self.recorder),
-            mock.patch.object(evo_app, "PanelServer", return_value=self.panel),
-            mock.patch.object(updater, "connect") as update,
-            mock.patch.object(evo_app.data_move, "connect") as move,
-        ):
-            evo_app.main()
+        with capture_evo_logs(formatted=True) as logs:
+            with (
+                mock.patch.object(sys, "argv", ["evo_app.py", "--background"]),
+                mock.patch.object(threading, "excepthook"),
+                mock.patch.object(evo_app, "already_running", return_value=False),
+                mock.patch.object(evo_app, "hold_app_mutex"),
+                mock.patch.object(evo_app, "setup_logging", return_value=mock.Mock()),
+                mock.patch.object(evo_app.autostart, "after_start"),
+                mock.patch.object(evo_app.pystray, "Icon", return_value=self.icon),
+                mock.patch.object(evo_app, "Recorder", return_value=self.recorder),
+                mock.patch.object(evo_app, "PanelServer", return_value=self.panel),
+                mock.patch.object(updater, "connect") as update,
+                mock.patch.object(evo_app.data_move, "connect") as move,
+            ):
+                evo_app.main()
         self.recorder.toggle_pause.assert_not_called()
         self.panel.open.assert_not_called()
         self.recorder.quit.assert_called_once_with()
         self.panel.close.assert_called_once_with()
         self.icon.stop.assert_called_once_with()
-        # 此处有意为之 main 的 log 经 _make_log 走 logger.log 带级别写入
-        self.logger.log.assert_called_with(logging.INFO, "%s", "Evo 已退出")
+        self.assertTrue(any("[I|evo_app] Evo 已退出" in line for line in logs))
 
     def test_lost_stop_message(self):
         # pystray 已把 _running 清掉 实际消息循环还在 第二次 stop 不会再投递消息
         icon = Icon("EvoLostStopTest")
         self.shutdown.icon = icon
         self.shutdown.STOP_WAIT = 0.2
-        with mock.patch.object(icon, "_stop") as lost:
-            try:
-                icon.run(setup=lambda _ic: self.shutdown.request("退出"))
-            finally:
-                self.shutdown.loop_finished()
+        with capture_evo_logs(formatted=True) as logs:
+            with mock.patch.object(icon, "_stop") as lost:
+                try:
+                    icon.run(setup=lambda _ic: self.shutdown.request("退出"))
+                finally:
+                    self.shutdown.loop_finished()
         lost.assert_called_once_with()
-        self.logger.warning.assert_called_once()
-        self.logger.error.assert_not_called()
+        self.assertEqual(sum("[W|evo_app] 托盘消息循环未退出" in line for line in logs), 1)
+        self.assertFalse(any("[E|evo_app]" in line for line in logs))
 
     def test_nested_loop_consumes_quit(self):
         # 模拟右键菜单的内层消息循环取走 WM_QUIT 外层 GetMessage 还在等
@@ -172,13 +177,14 @@ class TrayExitTests(unittest.TestCase):
                 consumed.set()
 
         icon._message_handlers[win32.WM_USER + 103] = nested
-        try:
-            icon.run(setup=lambda ic: win32.PostMessage(ic._hwnd, win32.WM_USER + 103, 0, 0))
-        finally:
-            self.shutdown.loop_finished()
+        with capture_evo_logs(formatted=True) as logs:
+            try:
+                icon.run(setup=lambda ic: win32.PostMessage(ic._hwnd, win32.WM_USER + 103, 0, 0))
+            finally:
+                self.shutdown.loop_finished()
         self.assertTrue(consumed.is_set())
-        self.logger.warning.assert_called_once()
-        self.logger.error.assert_not_called()
+        self.assertEqual(sum("[W|evo_app] 托盘消息循环未退出" in line for line in logs), 1)
+        self.assertFalse(any("[E|evo_app]" in line for line in logs))
 
     def test_unresponsive_loop(self):
         self.shutdown.CLEANUP_WAIT = self.shutdown.STOP_WAIT = self.shutdown.QUIT_WAIT = 0
@@ -189,7 +195,7 @@ class TrayExitTests(unittest.TestCase):
             system._exit.assert_called_once_with(1)
 
     def test_recording_budget(self):
-        recorder = evo_app.Recorder(self.logger.info)
+        recorder = evo_app.Recorder()
         recorder._loop_thread = mock.Mock()
         recorder.quit()
         self.assertTrue(recorder._quit.is_set() and recorder._wake.is_set())

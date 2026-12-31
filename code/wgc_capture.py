@@ -44,6 +44,7 @@ import time
 import capture
 import game_window
 import obs_capture
+from evo_log import EVO_LOGI
 from recorder import BORDERLESS_BUILD, find_window
 from wgc_winrt import (
     B8G8R8A8,
@@ -129,7 +130,7 @@ class GameCamera:
     记录中途改了设置：每隔 CHECK_SECONDS 看一眼，几秒内换过去（日志写一行）。
     用法和 capture.open_camera 给的一样（width、height、grab、release），外加：
     method（"wgc" / "dxcam" / "mss"）、label（日志里怎么写这种截法）、reset(为什么)、summary()。
-    log：写日志；restart：同 capture.open_camera（第一次截整个屏幕时 dxcam 建不起来、刚设成「节能」→ 抛出 NeedRestart）。
+    restart：同 capture.open_camera（第一次截整个屏幕时 dxcam 建不起来、刚设成「节能」→ 抛出 NeedRestart）。
     prefer、find_window、in_front、clock、build、open_window、open_screen：测试换成假的。"""
 
     CHECK_SECONDS = 5  # 每隔几秒看一眼设置和 Apex 的窗口：截屏方式改了；只抓窗口时窗口换了、没了、出来了
@@ -137,9 +138,9 @@ class GameCamera:
     MAX_FAILURES = 3  # 只抓窗口出错这么多次：这次记录不再用
     SCREEN_ERROR_SECONDS = 5  # 截整个屏幕时 dxcam 这么久每张都出错：先重建一次，还是这样就这次记录改用 mss
 
-    def __init__(self, log, restart=True, prefer=None, find_window=None, in_front=None, clock=time.monotonic,
+    def __init__(self, restart=True, prefer=None, find_window=None, in_front=None, clock=time.monotonic,
                  build=None, open_window=None, open_screen=None, open_mss=None, open_obs=None):
-        self.log, self.restart, self.clock = log, restart, clock
+        self.restart, self.clock = restart, clock
         self.prefer = prefer or choice
         self.find_window = find_window or game_window_handle
         self.in_front = in_front or _game_in_front
@@ -174,10 +175,10 @@ class GameCamera:
             self._find()
             if self.wgc is None and self.screen is None:
                 self._open_screen()
-                self.log(f"截屏：没有只抓 Apex 的窗口（{self.blocked or '还没找到 Apex 的窗口，过几秒再找'}），截整个主显示器")
+                EVO_LOGI("wgc_capture", f"截屏：没有只抓 Apex 的窗口（{self.blocked or '还没找到 Apex 的窗口，过几秒再找'}），截整个主显示器")
         else:
             self._open_screen()
-            self.log(f"截屏：截整个主显示器（{self.screen_method}；设置页的截屏方式是\"截整个屏幕\"）")
+            EVO_LOGI("wgc_capture", f"截屏：截整个主显示器（{self.screen_method}；设置页的截屏方式是\"截整个屏幕\"）")
         self.starting = False
 
     def _ask(self):
@@ -198,12 +199,12 @@ class GameCamera:
             self._close_obs()
             self._close_wgc()
             self._open_screen()
-            self.log(f"截屏：设置页改成了\"截整个屏幕\"，换成截整个主显示器（{self.screen_method}）")
+            EVO_LOGI("wgc_capture", f"截屏：设置页改成了\"截整个屏幕\"，换成截整个主显示器（{self.screen_method}）")
             return True
         if want == OBS:
             self._close_wgc()
             self.obs_retry_logged = False
-            self.log("截屏：设置页改成了\"从 OBS 截屏\"")
+            EVO_LOGI("wgc_capture", "截屏：设置页改成了\"从 OBS 截屏\"")
             self._open_obs(initial=True)
             if self.obs is None and self.screen is None:
                 self._open_screen()
@@ -211,14 +212,14 @@ class GameCamera:
         self._close_obs()
         if self.unsupported:
             self._open_screen()
-            self.log(f"截屏：设置页改成了\"只抓 Apex 的窗口\"，但 {self.unsupported}，照旧截整个主显示器")
+            EVO_LOGI("wgc_capture", f"截屏：设置页改成了\"只抓 Apex 的窗口\"，但 {self.unsupported}，照旧截整个主显示器")
             return True
         self.blocked, self.failures = None, 0  # 玩家自己选的：这次记录里出过错、退回过也再试
-        self.log("截屏：设置页改成了\"只抓 Apex 的窗口\"")
+        EVO_LOGI("wgc_capture", "截屏：设置页改成了\"只抓 Apex 的窗口\"")
         self._find()
         if self.wgc is None and not self.failures:
             self._open_screen()
-            self.log("截屏：还没找到 Apex 的窗口，先照旧截整个主显示器，过几秒再找")
+            EVO_LOGI("wgc_capture", "截屏：还没找到 Apex 的窗口，先照旧截整个主显示器，过几秒再找")
         return True
 
     # ---------- 现在用的是哪种 ----------
@@ -258,7 +259,7 @@ class GameCamera:
             if self.dxcam_broken:  # dxcam 重建过还是一直出错：这次记录截整个屏幕只用 mss
                 self.screen, self.screen_method = self.open_mss(), "mss"
             else:
-                self.screen, notes = self.open_screen(log=self.log, restart=self.restart and self.starting)
+                self.screen, notes = self.open_screen(restart=self.restart and self.starting)
                 self.screen_method = notes["截法"]
         self.used.add(self.screen_method)
 
@@ -281,7 +282,7 @@ class GameCamera:
         self.last_good, self.front_since, self.next_front_check = self.clock(), None, None
         self.used.add("wgc")
         notes = "；".join(getattr(camera, "notes", []))
-        self.log(f"截屏：只抓 Apex 的窗口（Windows Graphics Capture，游戏画面 {camera.width}×{camera.height}"
+        EVO_LOGI("wgc_capture", f"截屏：只抓 Apex 的窗口（Windows Graphics Capture，游戏画面 {camera.width}×{camera.height}"
                  f"{'；' + notes if notes else ''}）")
         self._close_screen()  # 截整个屏幕的那个用不着了，还给系统
 
@@ -300,14 +301,14 @@ class GameCamera:
             if initial or not self.obs_retry_logged:
                 self._open_screen()
                 self.obs_retry_logged = True
-                self.log(f"截屏：暂时连不上 OBS（{e}），先截整个主显示器（{self.screen_method}），过几秒自动重试连接 OBS")
+                EVO_LOGI("wgc_capture", f"截屏：暂时连不上 OBS（{e}），先截整个主显示器（{self.screen_method}），过几秒自动重试连接 OBS")
             return
         self.obs = camera
         self.obs_retry_logged = False
         self.used.add("obs")
         notes = "；".join(getattr(camera, "notes", []))
         src = getattr(camera, "source_name", "?")
-        self.log(f"截屏：从 OBS 截屏（源「{src}」，画面 {camera.width}×{camera.height}"
+        EVO_LOGI("wgc_capture", f"截屏：从 OBS 截屏（源「{src}」，画面 {camera.width}×{camera.height}"
                  f"{'；' + notes if notes else ''}）")
         self._close_screen()
 
@@ -326,7 +327,7 @@ class GameCamera:
             self.obs_fallbacks += 1
         self._open_screen()
         self.obs_retry_logged = True
-        self.log(f"截屏：OBS 截屏{why}，先退回截整个主显示器（{self.screen_method}），过几秒自动重试连接 OBS")
+        EVO_LOGI("wgc_capture", f"截屏：OBS 截屏{why}，先退回截整个主显示器（{self.screen_method}），过几秒自动重试连接 OBS")
 
     def _failed(self, why, give_up=False):
         """只抓窗口不行了：退回截整个屏幕，写日志；出错太多次或 give_up 时这次记录不再用。"""
@@ -339,7 +340,7 @@ class GameCamera:
             self.fallbacks += 1
         self._open_screen()
         more = "，这次记录不再用只抓窗口" if self.blocked else "，过几秒再试"
-        self.log(f"截屏：只抓 Apex 的窗口{why}，改成截整个主显示器（{self.screen_method}）{more}")
+        EVO_LOGI("wgc_capture", f"截屏：只抓 Apex 的窗口{why}，改成截整个主显示器（{self.screen_method}）{more}")
 
     def _find(self):
         """看一眼 Apex 的窗口：没在只抓窗口、窗口出来了 → 换成只抓窗口；窗口换了 → 跟着换；窗口没了 → 截整个屏幕。"""
@@ -355,7 +356,7 @@ class GameCamera:
             self._close_wgc()
             if hwnd is None:
                 self._open_screen()
-                self.log(f"截屏：Apex 的窗口没了，先截整个主显示器（{self.screen_method}），过几秒再找")
+                EVO_LOGI("wgc_capture", f"截屏：Apex 的窗口没了，先截整个主显示器（{self.screen_method}），过几秒再找")
                 return
         if hwnd is not None:
             self._open_wgc(hwnd)
@@ -366,20 +367,20 @@ class GameCamera:
             self._close_obs()
             self._close_screen()
             self.obs_retry_logged = False
-            self.log(f"截屏：{why}，重新连接 OBS 并重新查找 Apex 源")
+            EVO_LOGI("wgc_capture", f"截屏：{why}，重新连接 OBS 并重新查找 Apex 源")
             self._open_obs(initial=True)
             if self.obs is None:
                 self._open_screen()
             return
         if self.wgc is not None:
             self._close_wgc()
-            self.log(f"截屏：{why}，重新找 Apex 的窗口、重新开始只抓窗口")
+            EVO_LOGI("wgc_capture", f"截屏：{why}，重新找 Apex 的窗口、重新开始只抓窗口")
             self._find()
             if self.wgc is None:
                 self._open_screen()
             return
         self._close_screen()
-        self.log(f"截屏：{why}，重新建截屏对象")
+        EVO_LOGI("wgc_capture", f"截屏：{why}，重新建截屏对象")
         if self.want == WINDOW:
             self._find()
         if self.wgc is None:
@@ -415,7 +416,7 @@ class GameCamera:
                     return None
                 if self.failures == failures_before:  # 仅未找到窗口或找窗异常时写退回日志 建连失败已由 _failed 写明
                     self._open_screen()
-                    self.log(f"截屏：Apex 的窗口没了，先截整个主显示器（{self.screen_method}），过几秒再找")
+                    EVO_LOGI("wgc_capture", f"截屏：Apex 的窗口没了，先截整个主显示器（{self.screen_method}），过几秒再找")
             except Exception as e:  # noqa: BLE001 显卡重置等：退回截整个屏幕
                 self._failed(f"出错（{type(e).__name__}: {e}）")
             else:
@@ -462,12 +463,12 @@ class GameCamera:
         self._close_screen()
         if not self.dxcam_rebuilt:
             self.dxcam_rebuilt = True
-            self.log(f"截屏：dxcam 连续 {seconds} 秒每张都出错（{why}），重新建截屏对象")
+            EVO_LOGI("wgc_capture", f"截屏：dxcam 连续 {seconds} 秒每张都出错（{why}），重新建截屏对象")
             self._open_screen()  # dxcam 建不起来时 capture.open_camera 自己换 mss，日志写"dxcam 用不了……改用 mss"
             return
         self.dxcam_broken = why
         self._open_screen()
-        self.log(f"截屏：dxcam 重建以后还是连续 {seconds} 秒每张都出错（{why}），这次记录改用 mss"
+        EVO_LOGI("wgc_capture", f"截屏：dxcam 重建以后还是连续 {seconds} 秒每张都出错（{why}），这次记录改用 mss"
                  "（Windows 自带的截屏，每张多花一点 CPU）")
 
     def _stuck(self, now):

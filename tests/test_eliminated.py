@@ -13,6 +13,7 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from _bootstrap import evo_log_list
 from fake_game import SHOTS, MissingShots, load, report, run_collect, shot  # 要在项目代码之前导入
 
 import cv2
@@ -65,7 +66,7 @@ def collect_checks(images):
     frames = ["开局", "观战", "淘汰17", "淘汰17", "淘汰17", "观战", "淘汰16", "观战", "开局", "观战", "淘汰16", "观战"]
     rows, _, log = run_collect(frames, pictures.get, keep_all=True)
     out["only"] = [(r["placement"], r["needs_review"], r["review_note"], r["mode"], r["map"]) for r in rows]
-    out["only_said"] = [line.split("] ")[1] for line in log if "淘汰画面：" in line or "只认第一次" in line]
+    out["only_said"] = [line for line in log if "淘汰画面：" in line or "只认第一次" in line]
     out["only_saved_shot"] = any("进入淘汰画面，已存截图" in line for line in log)
     out["only_readings"] = [placement_readings(r["match_id"]) for r in rows]
 
@@ -80,8 +81,8 @@ def collect_checks(images):
     return out
 
 
-def post(log):
-    return PostMatch(storage.connect(":memory:"), log=log.append)
+def post():
+    return PostMatch(storage.connect(":memory:"))
 
 
 def summary_match(p, placement, when):
@@ -105,36 +106,36 @@ def rule_checks():
     """归到哪一局的规则（直接测 PostMatch，不用截图）。"""
     t0, out = datetime(2026, 10, 18, 21, 0, 0), {}
 
-    log = []  # 总结页之后 5 分钟又来了淘汰画面：是新的一局（没认出开局画面），上一局先收尾
-    p = post(log)
+    log = evo_log_list()  # 总结页之后 5 分钟又来了淘汰画面：是新的一局（没认出开局画面），上一局先收尾
+    p = post()
     summary_match(p, 6, t0)
     p.on_eliminated(9, 0.99, t0 + timedelta(minutes=5))
     p.finish()
     out["new_round"] = matches(p)
 
-    log = []  # 总结页之后 20 秒又看到淘汰画面（切回"实况"），名次一样：算同一局，核对通过
-    p = post(log)
+    log = evo_log_list()  # 总结页之后 20 秒又看到淘汰画面（切回"实况"），名次一样：算同一局，核对通过
+    p = post()
     summary_match(p, 6, t0)
     p.on_eliminated(6, 0.99, t0 + timedelta(seconds=20))
     p.finish()
     out["late_same"] = (matches(p), [line for line in log if "名次核对" in line])
 
-    log = []  # 只有经验值页（第 2 名），淘汰画面读到第 17：对不上，标待确认，"只有经验值页"的说明还在
-    p = post(log)
+    log = evo_log_list()  # 只有经验值页（第 2 名），淘汰画面读到第 17：对不上，标待确认，"只有经验值页"的说明还在
+    p = post()
     p.on_eliminated(17, 0.99, t0)
     p.on_xp(xp_reading(2), [], Path("xp.png"), t0 + timedelta(seconds=30))
     p.finish()
     out["xp_conflict"] = matches(p)
 
-    log = []  # 只有经验值页，和淘汰画面都是第 2：不标待确认
-    p = post(log)
+    log = evo_log_list()  # 只有经验值页，和淘汰画面都是第 2：不标待确认
+    p = post()
     p.on_eliminated(2, 0.99, t0)
     p.on_xp(xp_reading(2), [], Path("xp.png"), t0 + timedelta(seconds=30))
     p.finish()
     out["xp_agree"] = matches(p)
 
-    log = []  # 一局打完回大厅，在大厅里又打开上一局的经验值页（一次读全、一次只读到一部分）：不再记；
-    p = post(log)  # 之后来了一张读数不一样的经验值页（这一局别的都没看到）：照常记
+    log = evo_log_list()  # 一局打完回大厅，在大厅里又打开上一局的经验值页（一次读全、一次只读到一部分）：不再记；
+    p = post()  # 之后来了一张读数不一样的经验值页（这一局别的都没看到）：照常记
     summary_match(p, 2, t0)
     p.on_xp(xp_reading(2), [], Path("xp.png"), t0 + timedelta(seconds=15))
     p.finish()
@@ -145,10 +146,10 @@ def rule_checks():
     p.finish()
     p.on_xp({**xp_reading(15), "rp_delta": -40, "rank_progress": 54}, [], Path("xp4.png"), t0 + timedelta(minutes=30))
     p.finish()
-    out["xp_reopen"] = (matches(p), [line.split("] ")[1] for line in log if "上一局的经验值页" in line])
+    out["xp_reopen"] = (matches(p), [line for line in log if "上一局的经验值页" in line])
 
-    log = []  # 下一局真的只有经验值页（看到了淘汰画面），读数碰巧和上一局一样：照常记
-    p = post(log)
+    log = evo_log_list()  # 下一局真的只有经验值页（看到了淘汰画面），读数碰巧和上一局一样：照常记
+    p = post()
     summary_match(p, 2, t0)
     p.on_xp(xp_reading(2), [], Path("xp.png"), t0 + timedelta(seconds=15))
     p.finish()
@@ -159,8 +160,8 @@ def rule_checks():
 
     # 只有结束信号时，重开上一局和真正的新局可能只差段内分。两局均加 181 分，94 → 275。
     for key, progress in (("xp_hud_reopen", 94), ("xp_hud_later", 275)):
-        log = []
-        p = post(log)
+        log = evo_log_list()
+        p = post()
         summary_match(p, 2, t0)
         p.on_xp(xp_reading(2), [], Path("xp.png"), t0 + timedelta(seconds=15))
         p.finish()

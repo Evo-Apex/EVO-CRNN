@@ -19,6 +19,7 @@ import threading
 import time
 from urllib.request import urlopen
 
+from _bootstrap import evo_log_list
 from fake_game import report
 
 import app_settings  # noqa: E402
@@ -94,8 +95,9 @@ def pick_test_combo():
 def register_checks(combo):
     """真的问 Windows 注册：注册上了能按；同一个键再注册一次失败；注销以后又能注册上。"""
     out = {}
-    fired, said = [], []
-    key = hotkey.Hotkey(combo, lambda: fired.append(time.time()), log=said.append)
+    fired = []
+    evo_log_list()
+    key = hotkey.Hotkey(combo, lambda: fired.append(time.time()))
     key.start()
     ok = key.wait(5)
     out[f"真的注册 {combo}：注册上了，叫法中写着 {key.text}"] = ok and key.text == combo and key.error is None
@@ -143,13 +145,13 @@ def fallback_checks(combo):
     out["没写快捷键也不抛异常"] = empty.wait(2) is False and isinstance(empty.error, str) and bool(empty.error)
     empty.stop()
 
-    hits, said = [], []
+    hits, said = [], evo_log_list()
 
     def boom():
         hits.append(1)
         raise RuntimeError("打不开窗口")
 
-    key = hotkey.Hotkey(combo, boom, log=said.append)
+    key = hotkey.Hotkey(combo, boom)
     key.start()
     if key.wait(5):
         key.press()
@@ -224,7 +226,7 @@ def combo_env_and_panel_checks(combo):
         entered = threading.Event()
         second_done = threading.Event()
         calls = []
-        async_logs = []
+        evo_log_list()
 
         def slow_show():
             calls.append(threading.get_ident())
@@ -236,8 +238,7 @@ def combo_env_and_panel_checks(combo):
 
         async_key = hotkey.Hotkey(
             combo,
-            evo_app._async_hotkey_action(slow_show, log=async_logs.append),
-            log=async_logs.append,
+            evo_app._async_hotkey_action(slow_show),
         )
         async_key.start()
         async_ready = async_key.wait(5)
@@ -277,21 +278,19 @@ def combo_env_and_panel_checks(combo):
             def wait(self, _timeout):
                 return False
 
-        timeout_logs, timeout_notes, timeout_menus = [], [], []
+        timeout_logs, timeout_notes, timeout_menus = evo_log_list(), [], []
         evo_app._wait_and_report_hotkey(
             _PendingKey(),
             3,
-            timeout_logs.append,
-            lambda b, t: timeout_notes.append((b, t)),
+                        lambda b, t: timeout_notes.append((b, t)),
             lambda: timeout_menus.append(True),
             threading.Event(),
         )
-        fail_logs, fail_notes, fail_menus = [], [], []
+        fail_logs, fail_notes, fail_menus = evo_log_list(), [], []
         evo_app._wait_and_report_hotkey(
             _FailedKey(),
             3,
-            fail_logs.append,
-            lambda b, t: fail_notes.append((b, t)),
+                        lambda b, t: fail_notes.append((b, t)),
             lambda: fail_menus.append(True),
             threading.Event(),
         )
@@ -305,8 +304,8 @@ def combo_env_and_panel_checks(combo):
         )
 
         os.environ[evo_app.HOTKEY_ENV] = combo
-        logs = []
-        panel = evo_app.PanelServer(logs.append)
+        evo_log_list()
+        panel = evo_app.PanelServer()
         opened = threading.Event()
         opened_urls = []
 
@@ -316,8 +315,7 @@ def combo_env_and_panel_checks(combo):
 
         key = hotkey.Hotkey(
             evo_app.hotkey_combo(),
-            evo_app._async_hotkey_action(open_panel, log=logs.append),
-            log=logs.append,
+            evo_app._async_hotkey_action(open_panel),
         )
         key.start()
         reg_ok = key.wait(5)

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
-from _bootstrap import CODE, ensure_path
+from _bootstrap import CODE, capture_evo_logs, ensure_path
 
 ensure_path(CODE)
 
@@ -65,7 +65,7 @@ class PostMatchContractTest(unittest.TestCase):
         summary = {"placement": 4, "kills": 2, "assists": 3, "damage": 900}
         mid = storage.insert_match(conn, {"ended_at": stamp, **summary})
         storage.save_readings(conn, mid, post_match.SOURCE_SUMMARY, summary, stamp)
-        pm = post_match.PostMatch(conn, log=lambda *_: None)
+        pm = post_match.PostMatch(conn)
         pm.on_summary_saved(mid, {"placement": 4}, when)
         edited = {"kills": 7, "assists": 0, "damage": 2301, "placement": 6, "rp_delta": 22}
         storage.update_match(conn, mid, {**edited, "edited": ",".join(edited), "needs_review": 0})
@@ -88,7 +88,7 @@ class PostMatchContractTest(unittest.TestCase):
         stamp = f"{when:{post_match.STAMP}}"
         mid = storage.insert_match(conn, {"ended_at": stamp})
         storage.save_readings(conn, mid, post_match.SOURCE_SUMMARY, {"kills": 4, "damage": 900}, stamp)
-        pm = post_match.PostMatch(conn, log=lambda *_: None)
+        pm = post_match.PostMatch(conn)
         pm.on_summary_saved(mid, {"placement": None}, when)
         cleared = dict.fromkeys(("placement", "damage", "legend", "mode", "player_name", "participation"))
         storage.update_match(conn, mid, {**cleared, "edited": ",".join(cleared)})
@@ -120,7 +120,7 @@ class PostMatchContractTest(unittest.TestCase):
                     return values
 
                 with mock.patch.object(storage, "readings_of", side_effect=edit_after_read):
-                    post_match.settle(conn, mid, log=lambda *_: None)
+                    post_match.settle(conn, mid)
                 row = storage.get_match(panel, mid)
                 self.assertEqual((row["kills"], row["assists"], row["rp_delta"], row["rp_source"]), (0, 2, None, None))
                 self.assertEqual(storage.get_match(panel, other)["kills"], 8)
@@ -134,7 +134,7 @@ class PostMatchContractTest(unittest.TestCase):
         start = datetime(2026, 12, 20, 20)
         end = start + timedelta(minutes=12)
         stamp = end.strftime(post_match.STAMP)
-        pm = post_match.PostMatch(conn, log=lambda _: None)
+        pm = post_match.PostMatch(conn)
         pm.on_match_start({"mode": "custom", "map": "世界尽头", "raw_map": ""}, start)
         mid = storage.insert_match(conn, {"ended_at": stamp})
         values = {"placement": 12, "kills": 0, "assists": 0, "damage": 542}
@@ -157,7 +157,7 @@ class PostMatchContractTest(unittest.TestCase):
     def test_custom_without_summary_can_keep_partially_read_hud(self):
         conn = storage.connect(":memory:")
         self.addCleanup(conn.close)
-        pm = post_match.PostMatch(conn, log=lambda _: None)
+        pm = post_match.PostMatch(conn)
         start = datetime(2026, 12, 20, 20)
         for n, damage in enumerate((300, None, None)):
             when = start + timedelta(minutes=n * 20)
@@ -193,14 +193,14 @@ class PostMatchContractTest(unittest.TestCase):
         for source in (post_match.SOURCE_HUD, post_match.SOURCE_XP, post_match.SOURCE_LOBBY):
             storage.save_readings(conn, mid, source, {"rp_delta": 42}, stamp)
         storage.update_match(conn, mid, {"mode": "custom", "edited": "mode"})
-        post_match.settle(conn, mid, log=lambda _: None)
-        post_match.save_rotation_map(conn, mid, "风暴点", "排位", lambda _: None)
+        post_match.settle(conn, mid)
+        post_match.save_rotation_map(conn, mid, "风暴点", "排位")
         self.assertIsNone(calibration._apply(conn, before_edit, ("钻石", "IV", 484), "延迟补段位", stamp))
         for t in ("20:00:00", "20:20:00"):
             lobby = {"read_at": "2026-12-20 " + t, "player_name": "Tester", "score": 12484,
                      "rank_tier": "钻石", "rank_division": "IV", "rank_progress": 484}
             storage.save_lobby(conn, lobby)
-            calibration.calibrate(conn, lobby, log=lambda _: None)
+            calibration.calibrate(conn, lobby)
         row = storage.get_match(conn, mid)
         for key in ("map", "rp_delta", "rp_source", *post_match.RANK_FIELDS):
             self.assertIsNone(row[key], key)
@@ -220,7 +220,7 @@ class PostMatchContractTest(unittest.TestCase):
                 {"kills": 2, "damage": 410, "rp_at_death": -35, "end_screen": "eliminated"},
                 stamp,
             )
-            post_match.settle(conn, early_death_id, log=lambda *_: None)
+            post_match.settle(conn, early_death_id)
             early_row = storage.get_match(conn, early_death_id)
             self.assertEqual(early_row["mode"], modes.RANKED)
             self.assertIsNone(early_row["rp_delta"])
@@ -233,7 +233,7 @@ class PostMatchContractTest(unittest.TestCase):
                 {"placement": 1, "kills": 5, "damage": 1600, "rp_before_win": 210, "end_screen": "champion"},
                 stamp,
             )
-            post_match.settle(conn, champ_win_id, log=lambda *_: None)
+            post_match.settle(conn, champ_win_id)
             champ_row = storage.get_match(conn, champ_win_id)
             self.assertEqual(champ_row["mode"], modes.RANKED)
             self.assertIsNone(champ_row["rp_delta"])
@@ -246,7 +246,7 @@ class PostMatchContractTest(unittest.TestCase):
                 {"rp_at_death": 0, "end_screen": "eliminated"},
                 stamp,
             )
-            post_match.settle(conn, pubs_id, log=lambda *_: None)
+            post_match.settle(conn, pubs_id)
             self.assertEqual(storage.get_match(conn, pubs_id)["mode"], modes.PUBS)
 
             # 2a. 掉线重连合并：后半局 legend/mode/map 均为 None 时全部回填，前半局被删除
@@ -271,7 +271,7 @@ class PostMatchContractTest(unittest.TestCase):
             t_reconn_start = t_prev_end + timedelta(minutes=2)
             t_reconn_end = t_reconn_start + timedelta(minutes=5)
             reconn_id = storage.insert_match(conn, {"ended_at": f"{t_reconn_end:%Y-%m-%d %H:%M:%S}"})
-            pm = post_match.PostMatch(conn, log=lambda *_: None)
+            pm = post_match.PostMatch(conn)
             pm.hud = _hud_payload(t_reconn_start, t_reconn_end, mates=mates)
             pm._merge_reconnect(reconn_id)
 
@@ -304,7 +304,7 @@ class PostMatchContractTest(unittest.TestCase):
                 "mode": modes.RANKED,
                 "map": None,
             })
-            pm2 = post_match.PostMatch(conn, log=lambda *_: None)
+            pm2 = post_match.PostMatch(conn)
             pm2.hud = _hud_payload(t_reconn2_start, t_reconn2_end, mates=mates)
             pm2._merge_reconnect(reconn2_id)
 
@@ -323,7 +323,7 @@ class PostMatchContractTest(unittest.TestCase):
             t0 = datetime(2026, 12, 18, 21, 0, 0)
 
             # 1. 连续两局同排名淘汰（间隔 12 分钟 > SAME_MATCH_SECONDS）
-            pm_elim = post_match.PostMatch(conn, log=lambda *_: None)
+            pm_elim = post_match.PostMatch(conn)
             pm_elim.on_eliminated(5, 0.95, t0)
             # 同局短间隔重复同排名与异名次：去重/忽略
             pm_elim.on_eliminated(5, 0.96, t0 + timedelta(seconds=3))
@@ -348,7 +348,7 @@ class PostMatchContractTest(unittest.TestCase):
 
             # 2. 连续两局吃鸡（间隔 12 分钟 > SAME_MATCH_SECONDS）
             t_c0 = t0 + timedelta(hours=1)
-            pm_champ = post_match.PostMatch(conn, log=lambda *_: None)
+            pm_champ = post_match.PostMatch(conn)
             pm_champ.on_champion(t_c0, post_match.SOURCE_CHAMPION)
             # 同局短间隔重复冠军横幅：保留首次时间戳
             pm_champ.on_champion(t_c0 + timedelta(seconds=2), post_match.SOURCE_CHAMPION)
@@ -388,7 +388,7 @@ class PostMatchContractTest(unittest.TestCase):
             with self.subTest(returned_to_lobby=lobby):
                 conn = storage.connect(":memory:")
                 self.addCleanup(conn.close)
-                post = post_match.PostMatch(conn, log=lambda _: None)
+                post = post_match.PostMatch(conn)
                 post.on_xp(xp, [], None, datetime(2026, 10, 16, 22, 27, 58))
                 post.finish(returned_to_lobby=lobby)
                 post.finish()  # 回大厅后再停止也不重复存
@@ -406,20 +406,21 @@ class PostMatchContractTest(unittest.TestCase):
 
             # 子场景 A：总结页与无错经验值页均已确认第 3 名后，22 秒时收到他队第 2 名淘汰横幅
             logs_a = []
-            pm_a = post_match.PostMatch(conn, log=logs_a.append)
-            t_sum = t0
-            m_a = storage.insert_match(conn, {"placement": 3, "ended_at": f"{t_sum:%Y-%m-%d %H:%M:%S}"})
-            storage.save_readings(
-                conn, m_a, post_match.SOURCE_SUMMARY, {"placement": 3}, f"{t_sum:%Y-%m-%d %H:%M:%S}",
-            )
-            pm_a.on_summary_saved(m_a, {"placement": 3}, t_sum)
-            xp_a = {
-                "rp_delta": 120, "placement": 3, "kills": 3, "assists": 2,
-                "rank_tier": "钻石", "rank_division": "II", "rank_progress": 340,
-            }
-            pm_a.on_xp(xp_a, [], Path("xp_a.png"), t_sum + timedelta(seconds=10))
+            with capture_evo_logs(target=logs_a):
+                pm_a = post_match.PostMatch(conn)
+                t_sum = t0
+                m_a = storage.insert_match(conn, {"placement": 3, "ended_at": f"{t_sum:%Y-%m-%d %H:%M:%S}"})
+                storage.save_readings(
+                    conn, m_a, post_match.SOURCE_SUMMARY, {"placement": 3}, f"{t_sum:%Y-%m-%d %H:%M:%S}",
+                )
+                pm_a.on_summary_saved(m_a, {"placement": 3}, t_sum)
+                xp_a = {
+                    "rp_delta": 120, "placement": 3, "kills": 3, "assists": 2,
+                    "rank_tier": "钻石", "rank_division": "II", "rank_progress": 340,
+                }
+                pm_a.on_xp(xp_a, [], Path("xp_a.png"), t_sum + timedelta(seconds=10))
 
-            pm_a.on_eliminated(2, 0.92, t_sum + timedelta(seconds=22))
+                pm_a.on_eliminated(2, 0.92, t_sum + timedelta(seconds=22))
             self.assertIsNone(pm_a.elim)
             row_a = storage.get_match(conn, m_a)
             self.assertEqual(row_a["placement"], 3)
@@ -430,7 +431,7 @@ class PostMatchContractTest(unittest.TestCase):
 
             # 子场景 B：仅无错经验值页已确认第 4 名后，20 秒时收到他队第 3 名淘汰横幅再 finish
             t_xp = t0 + timedelta(minutes=30)
-            pm_b = post_match.PostMatch(conn, log=lambda *_: None)
+            pm_b = post_match.PostMatch(conn)
             xp_b = {
                 "rp_delta": 85, "placement": 4, "kills": 2, "assists": 1,
                 "rank_tier": "钻石", "rank_division": "II", "rank_progress": 425,
@@ -462,7 +463,7 @@ class PostMatchContractTest(unittest.TestCase):
             t0 = datetime(2026, 12, 18, 23, 0, 0)
 
             # 子场景 A：总结页已存库但 placement=None，迟到的淘汰画面正常回填名次
-            pm_fill = post_match.PostMatch(conn, log=lambda *_: None)
+            pm_fill = post_match.PostMatch(conn)
             m_fill = storage.insert_match(conn, {"placement": None, "ended_at": f"{t0:%Y-%m-%d %H:%M:%S}"})
             storage.save_readings(
                 conn, m_fill, post_match.SOURCE_SUMMARY, {"placement": None}, f"{t0:%Y-%m-%d %H:%M:%S}",
@@ -477,7 +478,7 @@ class PostMatchContractTest(unittest.TestCase):
 
             # 子场景 B：总结页已确认第 3 名且超过 SAME_MATCH_SECONDS 后收到新局淘汰画面，旧局不变且新局正常记录
             t_prev = t0 + timedelta(minutes=20)
-            pm_split = post_match.PostMatch(conn, log=lambda *_: None)
+            pm_split = post_match.PostMatch(conn)
             m_prev = storage.insert_match(conn, {"placement": 3, "ended_at": f"{t_prev:%Y-%m-%d %H:%M:%S}"})
             storage.save_readings(
                 conn, m_prev, post_match.SOURCE_SUMMARY, {"placement": 3}, f"{t_prev:%Y-%m-%d %H:%M:%S}",
@@ -517,7 +518,7 @@ class PostMatchContractTest(unittest.TestCase):
             }
 
             # 第 1 局经总结页与经验值页正常落库
-            pm = post_match.PostMatch(conn, log=lambda *_: None)
+            pm = post_match.PostMatch(conn)
             m1_id = storage.insert_match(conn, {"placement": 7, "kills": 2, "ended_at": stamp})
             storage.save_readings(conn, m1_id, post_match.SOURCE_SUMMARY, {"placement": 7, "kills": 2}, stamp)
             pm.on_summary_saved(m1_id, {"placement": 7, "kills": 2}, t0)
@@ -565,11 +566,12 @@ class PostMatchContractTest(unittest.TestCase):
         conn = storage.connect(":memory:")
         self.addCleanup(conn.close)
         logs = []
-        pm = post_match.PostMatch(conn, log=logs.append)
+        pm = post_match.PostMatch(conn)
         start = datetime(2026, 12, 20, 21)
-        pm.on_eliminated(15, 0.99, start)
-        pm.on_eliminated(8, 0.99, start + timedelta(minutes=10))
-        pm.finish(returned_to_lobby=True)
+        with capture_evo_logs(target=logs):
+            pm.on_eliminated(15, 0.99, start)
+            pm.on_eliminated(8, 0.99, start + timedelta(minutes=10))
+            pm.finish(returned_to_lobby=True)
         self.assertTrue(any("600 秒" in line and "忽略第 8 名" in line for line in logs))
         pm.on_eliminated(8, 0.99, start + timedelta(minutes=20))
         pm.finish()
@@ -603,7 +605,7 @@ class PostMatchContractTest(unittest.TestCase):
                 conn = storage.connect(":memory:")
                 self.addCleanup(conn.close)
                 logs = []
-                pm = post_match.PostMatch(conn, log=logs.append)
+                pm = post_match.PostMatch(conn)
                 start = opts.get("start", t0)
                 if opts.get("late"):
                     earlier = start - timedelta(minutes=3)
@@ -638,8 +640,8 @@ class PostMatchContractTest(unittest.TestCase):
 
         conn = storage.connect(":memory:")
         self.addCleanup(conn.close)
-        pm = post_match.PostMatch(conn, log=lambda *_: None)
-        watcher = SummaryWatcher(None, {}, conn, pm, storage.DB_PATH.parent, pm.log, 10)
+        pm = post_match.PostMatch(conn)
+        watcher = SummaryWatcher(None, {}, conn, pm, storage.DB_PATH.parent, 10)
         values = dict(placement=None, squad_kills=0, kda=None, damage=0, survival_time=None, revives=0, respawns=0)
         results = {k: {"value": v, "score": 1, "status": "ok"} for k, v in values.items()}
         when = datetime(2026, 12, 20, 21)
@@ -664,60 +666,153 @@ class PostMatchContractTest(unittest.TestCase):
             t0 = datetime(2026, 12, 22, 20, 0, 0)
 
             logs_a = []
-            pm_a = post_match.PostMatch(conn, log=logs_a.append)
-            pm_a.on_hud_final({
-                "started": t0,
-                "ended": t0 + timedelta(minutes=8),
-                "end": "eliminated",
-                "saw_start": True,
-                "own_dead": False,
-                "values": {
-                    "squads_left": None,
-                    "kills": 7,
-                    "assists": None,
-                    "participation": None,
-                    "damage": 0,
-                    "rp_delta": None,
-                },
-                "mates": [],
-                "weapons": [],
-                "legend": None,
-            })
-            pm_a.finish()
+            pm_a = post_match.PostMatch(conn)
+            with capture_evo_logs(target=logs_a):
+                pm_a.on_hud_final({
+                    "started": t0,
+                    "ended": t0 + timedelta(minutes=8),
+                    "end": "eliminated",
+                    "saw_start": True,
+                    "own_dead": False,
+                    "values": {
+                        "squads_left": None,
+                        "kills": 7,
+                        "assists": None,
+                        "participation": None,
+                        "damage": 0,
+                        "rp_delta": None,
+                    },
+                    "mates": [],
+                    "weapons": [],
+                    "legend": None,
+                })
+                pm_a.finish()
             joined_a = "\n".join(logs_a)
             self.assertIn("第 - 名，击杀/助攻 7/-，老板分 -，伤害 0，RP -", joined_a)
             self.assertNotIn("None", joined_a)
 
             t1 = t0 + timedelta(minutes=20)
             logs_b = []
-            pm_b = post_match.PostMatch(conn, log=logs_b.append)
-            pm_b.on_hud_final({
-                "started": t1,
-                "ended": t1 + timedelta(minutes=5),
-                "end": "eliminated",
-                "saw_start": True,
-                "own_dead": False,
-                "values": {
-                    "squads_left": 12,
-                    "kills": 0,
-                    "assists": 0,
-                    "participation": 0,
-                    "damage": None,
-                    "rp_delta": -65,
-                },
-                "mates": [
-                    {"slot": "hud1", "name": "MateA", "legend": "恶灵"},
-                    {"slot": "hud2", "name": "MateB", "legend": "寻血猎犬"},
-                ],
-                "weapons": [],
-                "legend": None,
-            })
-            pm_b.finish()
+            pm_b = post_match.PostMatch(conn)
+            with capture_evo_logs(target=logs_b):
+                pm_b.on_hud_final({
+                    "started": t1,
+                    "ended": t1 + timedelta(minutes=5),
+                    "end": "eliminated",
+                    "saw_start": True,
+                    "own_dead": False,
+                    "values": {
+                        "squads_left": 12,
+                        "kills": 0,
+                        "assists": 0,
+                        "participation": 0,
+                        "damage": None,
+                        "rp_delta": -65,
+                    },
+                    "mates": [
+                        {"slot": "hud1", "name": "MateA", "legend": "恶灵"},
+                        {"slot": "hud2", "name": "MateB", "legend": "寻血猎犬"},
+                    ],
+                    "weapons": [],
+                    "legend": None,
+                })
+                pm_b.finish()
             joined_b = "\n".join(logs_b)
             self.assertIn("第 12 名，击杀/助攻 0/0，老板分 0，伤害 -，RP -65", joined_b)
             self.assertNotIn("None", joined_b)
         finally:
             conn.close()
+
+    def test_deleted_match_xp_reset_does_not_poison_next_match(self):
+        """契约 7：删局后经验值页触发重置不得置位 xp_done，后续对局可正常落库 RP 与段位且不复活已删对局。"""
+        conn = storage.connect(":memory:")
+        self.addCleanup(conn.close)
+        t0 = datetime(2026, 12, 24, 20, 0, 0)
+        stamp1 = f"{t0:{post_match.STAMP}}"
+        pm = post_match.PostMatch(conn)
+
+        # 第 1 局总结页入库后在面板删除 随后第 1 局完整经验值页到达
+        summary1 = {"placement": 6, "kills": 2, "assists": 1, "damage": 780}
+        m1 = storage.insert_match(conn, {"ended_at": stamp1, **summary1})
+        storage.save_readings(conn, m1, post_match.SOURCE_SUMMARY, summary1, stamp1)
+        pm.on_summary_saved(m1, summary1, t0)
+        storage.delete_match(conn, m1)
+
+        xp1 = {
+            "rp_delta": 35,
+            "placement": 6,
+            "kills": 2,
+            "assists": 1,
+            "rank_tier": "钻石",
+            "rank_division": "III",
+            "rank_progress": 420,
+            "raw": {},
+        }
+        pm.on_xp(xp1, [], None, t0 + timedelta(seconds=10))
+        self.assertFalse(pm.xp_done)
+        self.assertIsNone(pm.xp_match_id)
+        self.assertIsNone(storage.get_match(conn, m1))
+        self.assertEqual(storage.readings_of(conn, m1), [])
+
+        # 不经 finish 直接进入第 2 局总结页与经验值页
+        t2 = t0 + timedelta(minutes=15)
+        stamp2 = f"{t2:{post_match.STAMP}}"
+        summary2 = {"placement": 3, "kills": 4, "assists": 2, "damage": 1450}
+        m2 = storage.insert_match(conn, {"ended_at": stamp2, **summary2})
+        storage.save_readings(conn, m2, post_match.SOURCE_SUMMARY, summary2, stamp2)
+        pm.on_summary_saved(m2, summary2, t2)
+        self.assertTrue(pm.xp_pending())
+
+        xp2 = {
+            "rp_delta": 128,
+            "placement": 3,
+            "kills": 4,
+            "assists": 2,
+            "rank_tier": "钻石",
+            "rank_division": "III",
+            "rank_progress": 548,
+            "raw": {},
+        }
+        self.assertTrue(pm.on_xp(xp2, [], None, t2 + timedelta(seconds=8)))
+        self.assertTrue(pm.xp_done)
+        self.assertEqual(pm.xp_match_id, m2)
+
+        row2 = storage.get_match(conn, m2)
+        self.assertEqual(row2["rp_delta"], 128)
+        self.assertEqual(row2["rank_tier"], "钻石")
+        self.assertEqual(row2["rank_division"], "III")
+        self.assertEqual(row2["rank_progress"], 548)
+
+        pm.finish(returned_to_lobby=True)
+        self.assertIsNone(storage.get_match(conn, m1))
+        self.assertEqual(storage.readings_of(conn, m1), [])
+        self.assertEqual([r["match_id"] for r in storage.all_matches(conn)], [m2])
+
+        # 删局后经验值页到达并立即调用 finish 同样不会复活已删对局
+        t3 = t2 + timedelta(minutes=20)
+        stamp3 = f"{t3:{post_match.STAMP}}"
+        summary3 = {"placement": 9, "kills": 1, "assists": 0, "damage": 320}
+        m3 = storage.insert_match(conn, {"ended_at": stamp3, **summary3})
+        storage.save_readings(conn, m3, post_match.SOURCE_SUMMARY, summary3, stamp3)
+        pm.on_summary_saved(m3, summary3, t3)
+        storage.delete_match(conn, m3)
+        xp3 = {
+            "rp_delta": -20,
+            "placement": 9,
+            "kills": 1,
+            "assists": 0,
+            "rank_tier": "钻石",
+            "rank_division": "III",
+            "rank_progress": 528,
+            "raw": {},
+        }
+        pm.on_xp(xp3, [], None, t3 + timedelta(seconds=6))
+        self.assertFalse(pm.xp_done)
+        self.assertIsNone(pm.xp_match_id)
+        pm.finish(returned_to_lobby=True)
+        self.assertIsNone(storage.get_match(conn, m3))
+        self.assertEqual(storage.readings_of(conn, m3), [])
+        self.assertEqual([r["match_id"] for r in storage.all_matches(conn)], [m2])
 
 
 def main() -> bool:

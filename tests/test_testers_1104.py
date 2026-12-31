@@ -64,8 +64,7 @@ def text_checks():
 
 def merge_checks():
     """不用截图：对局中和总结页的队友名字，一边被截短了也对得上，记长的那个（名字是编的）。"""
-    log = []
-    p = PostMatch(storage.connect(":memory:"), log=log.append)
+    p = PostMatch(storage.connect(":memory:"))
     match_id = storage.insert_match(p.conn, {"placement": 5, "ended_at": "2026-11-04 16:38:39"})
     storage.save_teammates(p.conn, match_id, [{"slot": "left", "name": "Abcdefg"}, {"slot": "right", "name": "测试名字"}])
     p.hud = {"mates": [{"slot": "hud1", "name": "测试名字很长", "legend": "亡灵"},  # 总结页上被游戏截短了
@@ -79,7 +78,7 @@ def merge_checks():
 def own_name_checks():
     """不用截图：自己的名字在总结页卡片上被游戏截短（名字是编的）。"""
     when = datetime(2026, 11, 4, 22, 33, 47)
-    p = PostMatch(storage.connect(":memory:"), log=lambda line: None)
+    p = PostMatch(storage.connect(":memory:"))
     p.on_player_name("Abcdef[ghijkl", when, "总结页")  # 截短的先读到
     first = storage.insert_match(p.conn, {"placement": 15, "ended_at": "2026-11-04 22:33:47", "player_name": p.player_name})
     p._wait_for_name(first)
@@ -87,7 +86,7 @@ def own_name_checks():
     renamed = storage.get_match(p.conn, first)["player_name"]
     p.on_player_name("Abcdef[ghijkl", when, "总结页")  # 再读到截短的
     after = p.player_name
-    q = PostMatch(storage.connect(":memory:"), log=lambda line: None)
+    q = PostMatch(storage.connect(":memory:"))
     q.on_player_name("Bob", when, "大厅")
     q.on_player_name("Bobby", when, "大厅")
     return {
@@ -118,7 +117,7 @@ def mate_name_checks(engine):
     want = [hud.read_name(hud.mate_name_snip(full, s), left) for s in range(2)]
     half = reveal(hud, full, 50)  # 只露出前三四个字（Evo 当时的日志就是这样）
     early = [hud.read_name(hud.mate_name_snip(half, s), left) for s in range(2)]
-    watcher = InMatchWatcher(hud, None, lambda *_: None, load_config("player_name.json"))
+    watcher = InMatchWatcher(hud, None, load_config("player_name.json"))
     t0 = datetime(2026, 11, 4, 16, 24, 43)
     seen = []
     times = [timedelta(seconds=0.3 * k) for k in range(7)] + [

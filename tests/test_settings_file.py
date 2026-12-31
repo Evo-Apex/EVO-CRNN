@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import capture_evo_logs
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings
@@ -103,8 +104,7 @@ def checks():
 
         # 文件坏了：改名成 .bad 留着，并记一行日志（以后好查）
         path.write_text("{ 这不是 JSON", encoding="utf-8")
-        logged = []
-        with mock.patch.object(app_settings, "log", mock.Mock(warning=logged.append)):
+        with capture_evo_logs() as logged:
             broken = app_settings.load()
         out["文件坏了：当作空设置，但把坏文件改名成 .bad 留着，不删"] = (
             broken == {} and (tmp / "settings.json.bad").is_file() and not path.exists())

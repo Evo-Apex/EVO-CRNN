@@ -74,7 +74,8 @@ class LobbyCalibrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             resolver = RoiResolver(ProfileStore(root))
             resolver.store.save(result.profile)
-            resolved = resolver.resolve_lobby(size, lang, 16 / 9)
+            self.assertFalse(resolver.resolve_lobby(size, lang, 16 / 9).active)
+            resolved = resolver.resolve_lobby(size, lang, ratio)
             self.assertEqual(resolved.field_rois["lobby_name"], chosen["pixel_roi"])
             detector = ScreenDetector(engine, lang=lang, roi_overrides=resolved.field_rois)
             self.assertEqual(detector.detect(frame), "lobby")

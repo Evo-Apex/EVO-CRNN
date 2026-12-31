@@ -1,11 +1,22 @@
 {
   "schema_version": 1,
-  "base_resolution": [1920, 1080],
+  "base_resolution": [
+    1920,
+    1080
+  ],
   "notes": "Verified across 16:9, 16:10, 16:11, 21:9, 4:3-stretch, 4:3-bars via ScreenMapping with <= 2px median error.",
   "regions": {
     "minimap": {
-      "anchor": ["top", "left"],
-      "roi": [49, 48, 244, 242],
+      "anchor": [
+        "top",
+        "left"
+      ],
+      "roi": [
+        49,
+        48,
+        244,
+        242
+      ],
       "unsqueeze_to_square": true,
       "vo_eval_size": 96,
       "vo_inner_mask_radius": 13,
@@ -16,35 +27,89 @@
       }
     },
     "ring_closing_bar": {
-      "anchor": ["top", "left"],
-      "roi": [49, 314, 244, 16],
+      "anchor": [
+        "top",
+        "left"
+      ],
+      "roi": [
+        49,
+        314,
+        244,
+        16
+      ],
       "border_continuity_min": 0.68,
       "warm_run_ratio_min": 0.18
     },
     "ring_clock_wait": {
-      "anchor": ["top", "left"],
-      "roi": [144, 308, 114, 36],
+      "anchor": [
+        "top",
+        "left"
+      ],
+      "roi": [
+        144,
+        308,
+        114,
+        36
+      ],
       "unsqueeze_to_base_aspect": true,
       "field_kind": "ring_clock",
       "format": "MM:SS"
     },
     "ring_clock_close": {
-      "anchor": ["top", "left"],
-      "roi": [208, 330, 88, 30],
+      "anchor": [
+        "top",
+        "left"
+      ],
+      "roi": [
+        208,
+        330,
+        88,
+        30
+      ],
       "unsqueeze_to_base_aspect": true,
       "field_kind": "ring_clock",
       "format": "M:SS_or_S.CC_under_10s"
     },
+    "ring_phase_badge": {
+      "anchor": [
+        "top",
+        "left"
+      ],
+      "roi": [
+        92,
+        302,
+        48,
+        48
+      ],
+      "unsqueeze_to_base_aspect": true,
+      "matcher": "inner_core_6_templates"
+    },
     "compass_strip": {
-      "anchor": ["top", "center"],
-      "roi": [660, 48, 600, 36],
+      "anchor": [
+        "top",
+        "center"
+      ],
+      "roi": [
+        660,
+        48,
+        600,
+        36
+      ],
       "phase_corr_fft_len": 256,
       "cardinals_all_langs_english": true
     },
     "compass_heading": {
-      "anchor": ["top", "center"],
-      "roi": [934, 87, 52, 32],
-      "unsqueeze_to_base_aspect": false,
+      "anchor": [
+        "top",
+        "center"
+      ],
+      "roi": [
+        934,
+        87,
+        52,
+        32
+      ],
+      "unsqueeze_to_base_aspect": true,
       "field_kind": "compass_heading",
       "min_fg_inner_span": 20.0
     }

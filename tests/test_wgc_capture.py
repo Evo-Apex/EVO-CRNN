@@ -30,6 +30,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import _TEMP, report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import numpy as np  # noqa: E402
@@ -92,16 +93,16 @@ class FakeScreen:
 def make(window, build=26200, frames=None, front=lambda: True, screen_error=None, prefer=wgc_capture.WINDOW):
     """建一个用假东西的 GameCamera。window：list，window[0] 是现在 Apex 的窗口句柄（None = 没有）。
     prefer：设置页的截屏方式（字符串，或者每次问都调用一下的函数；None = 真的读设置）。"""
-    logs, clock, screens = [], Clock(), []
+    logs, clock, screens = evo_log_list(), Clock(), []
 
-    def open_screen(log, restart):
+    def open_screen(restart):
         if screen_error is not None:
             raise screen_error
         screens.append((FakeScreen(), restart))
         return screens[-1][0], {"截法": "dxcam"}
 
     ask = prefer if prefer is None or callable(prefer) else (lambda: prefer)
-    cam = wgc_capture.GameCamera(logs.append, prefer=ask, find_window=lambda: window[0], in_front=front, clock=clock,
+    cam = wgc_capture.GameCamera(prefer=ask, find_window=lambda: window[0], in_front=front, clock=clock,
                                  build=build, open_window=lambda hwnd: FakeWindowCamera(hwnd, frames),
                                  open_screen=open_screen)
     return cam, logs, clock, screens
@@ -374,9 +375,9 @@ def screen_error_checks():
 
     def make_screen(screens, mss_frames=None):
         """screens：每次建截整个屏幕的对象时依次给的 (对象, 截法)。返回 (cam, logs, clock, 建过的, 建过的 mss)。"""
-        logs, clock, built, msses = [], Clock(), [], []
+        logs, clock, built, msses = evo_log_list(), Clock(), [], []
 
-        def open_screen(log, restart):
+        def open_screen(restart):
             screen, method = screens.pop(0)
             built.append(screen)
             return screen, {"截法": method}
@@ -385,7 +386,7 @@ def screen_error_checks():
             msses.append(FakeScreen("mss"))
             return msses[-1]
 
-        cam = wgc_capture.GameCamera(logs.append, prefer=lambda: wgc_capture.SCREEN, find_window=lambda: None,
+        cam = wgc_capture.GameCamera(prefer=lambda: wgc_capture.SCREEN, find_window=lambda: None,
                                      in_front=lambda: True, clock=clock, build=26200, open_screen=open_screen,
                                      open_mss=open_mss)
         return cam, logs, clock, built, msses
@@ -457,13 +458,13 @@ def screen_error_checks():
 def no_game_checks():
     out = {}
     t0 = datetime(2026, 11, 30, 14, 28, 23)
-    logs, asked = [], []
+    logs, asked = evo_log_list(), []
 
     def front():
         asked.append(1)
         return True
 
-    watch = live_collect.NoGameWatch(logs.append, in_front=front)
+    watch = live_collect.NoGameWatch(in_front=front)
     got = [watch.update(True, True, 0, t0)]
     got += [watch.update(False, True, s, t0, label="只抓 Apex 的窗口") for s in range(1, 179)]
     early = [g for g in got if g]
@@ -478,27 +479,27 @@ def no_game_checks():
     again = [watch.update(False, True, s, t0) for s in range(401, 600)]
     out["又看到游戏以后从头算（回到 reset）"] = again.count("reset") == 1 and again.count("restart") == 0
 
-    logs = []
-    watch = live_collect.NoGameWatch(logs.append, in_front=lambda: True)
+    logs = evo_log_list()
+    watch = live_collect.NoGameWatch(in_front=lambda: True)
     watch.update(True, True, 0, t0, losses=1)
     got = [watch.update(False, True, s, t0, losses=3, label="dxcam") for s in range(1, 200)]
     out[f"这中间 dxcam 访问丢失过：要求新开记录程序（{logs}）"] = (
         got.count("restart") == 1 and "这中间截屏访问丢失过" in logs[0])
 
     asked = []
-    watch = live_collect.NoGameWatch(logs.append, in_front=lambda: asked.append(1) or False)
+    watch = live_collect.NoGameWatch(in_front=lambda: asked.append(1) or False)
     watch.update(True, True, 0, t0)
     got = [watch.update(False, True, s / 10, t0) for s in range(10, 3000)]  # 每 0.1 秒一张，到 300 秒
     out[f"切出去了（不在前台）：不管，最多每 30 秒问一次（问了 {len(asked)} 次）"] = not any(got) and len(asked) == 4
 
-    watch = live_collect.NoGameWatch(logs.append, in_front=lambda: True)
+    watch = live_collect.NoGameWatch(in_front=lambda: True)
     watch.update(True, False, 0, t0)
     got = [watch.update(False, False, s, t0) for s in range(1, 400)]
     out["不在对局中（大厅里逛商店等）：不管"] = not any(got)
 
     # 2026-12-02 日志 EU8PH6：认出开局画面的那一张，上一局收尾拖了 5 分钟，卡完只看了半分钟
-    logs = []
-    watch = live_collect.NoGameWatch(logs.append, in_front=lambda: True)
+    logs = evo_log_list()
+    watch = live_collect.NoGameWatch(in_front=lambda: True)
     watch.update(True, True, 0, t0)
     got = [watch.update(False, True, 285 + s, t0, label="只抓 Apex 的窗口") for s in range(0, 31)]
     calm = not any(got)
@@ -507,7 +508,7 @@ def no_game_checks():
         calm and got.count("reset") == 1 and got.index("reset") >= 140 and len(logs) == 1
         and "对局中已经 3 分钟没看到游戏" in logs[0] and "没在看画面的 5 分钟没算进去" in logs[0])
 
-    watch = live_collect.NoGameWatch(logs.append, in_front=lambda: True)
+    watch = live_collect.NoGameWatch(in_front=lambda: True)
     watch.update(True, True, 0, t0)
     got = [watch.update(False, True, s * 6, t0) for s in range(1, 60)]  # 一直很慢：每 6 秒才处理完一张
     out["一直很慢（每 6 秒一张）：每张最多算 5 秒，照样会重建"] = got.count("reset") == 1 and got.index("reset") == 35
@@ -516,8 +517,8 @@ def no_game_checks():
 
 def slow_frame_checks():
     out = {}
-    clock, cpu, logs = [100.0], [5.0], []
-    slow = live_collect.SlowFrames(logs.append, clock=lambda: clock[0], cpu=lambda: cpu[0])
+    clock, cpu, logs = [100.0], [5.0], evo_log_list()
+    slow = live_collect.SlowFrames(clock=lambda: clock[0], cpu=lambda: cpu[0])
 
     def step(name, seconds, used=0.0):
         clock[0] += seconds
@@ -547,8 +548,8 @@ def slow_frame_checks():
     slow.finish()
     out[f"一直在算（CPU 跟时间差不多）：不说在等（{logs}）"] = len(logs) == 1 and "其余时间在等" not in logs[0]
 
-    logs = []
-    usage = live_collect.Usage(logs.append)
+    logs = evo_log_list()
+    usage = live_collect.Usage()
     usage.tick(10, True, took=0.3)
     usage.tick(11, True, took=285.4)
     usage.mark = (live_collect.perf_counter() - 420, live_collect.process_time())
@@ -563,8 +564,8 @@ def slow_frame_checks():
 
 
 def dxcam_log_checks():
-    logs, clock = [], [100.0]
-    handler = capture.DxcamWarnings.attach(logs.append, clock=lambda: clock[0])
+    logs = evo_log_list()
+    handler = capture.DxcamWarnings.attach()
     try:
         logging.getLogger("dxcam.core.dxgi_duplicator").warning(
             "Desktop duplication access loss/system transition detected (HRESULT=0x%08X). "
@@ -633,7 +634,7 @@ def collect_threads_checks():
     class StopBeforeCapture(Exception):
         pass
 
-    def open_camera(log):
+    def open_camera():
         checks[f"从 {start_threads} 个线程启动记录，建截屏对象前 OpenCV 已限制为单线程"] = cv2.getNumThreads() == 1
         raise StopBeforeCapture
 
@@ -642,7 +643,7 @@ def collect_threads_checks():
             cv2.setNumThreads(start_threads)
             with mock.patch.object(wgc_capture, "GameCamera", side_effect=open_camera):
                 try:
-                    live_collect.collect(log=lambda text: None)
+                    live_collect.collect()
                 except StopBeforeCapture:
                     pass
         # 和玩家同尺寸的帧：线程数变化不能改变交给识别的像素。
@@ -722,11 +723,11 @@ def switch_single_find_contract_checks():
     """契约测试：SCREEN 切 WINDOW 同轮只查一次窗口且只建连一次，瞬时失败保留 3 次间隔（10 秒）容错。"""
     out = {}
 
-    def open_screen_stub(log, restart):
+    def open_screen_stub(restart):
         return FakeScreen(), {"截法": "dxcam"}
 
     # 路径一：切到 WINDOW 时 open_window 瞬时失败
-    logs, clock = [], Clock()
+    logs, clock = evo_log_list(), Clock()
     want = [wgc_capture.SCREEN]
     find_calls, open_calls = [], []
 
@@ -738,9 +739,7 @@ def switch_single_find_contract_checks():
         open_calls.append((clock(), hwnd))
         raise OSError("测试：WGC 瞬时建连失败")
 
-    cam = wgc_capture.GameCamera(
-        logs.append,
-        prefer=lambda: want[0],
+    cam = wgc_capture.GameCamera(prefer=lambda: want[0],
         find_window=find_window_fail,
         in_front=lambda: True,
         clock=clock,
@@ -771,7 +770,7 @@ def switch_single_find_contract_checks():
     )
 
     # 路径二：切到 WINDOW 时 open_window 正常成功
-    logs, clock = [], Clock()
+    logs, clock = evo_log_list(), Clock()
     want = [wgc_capture.SCREEN]
     find_calls, open_calls = [], []
 
@@ -783,9 +782,7 @@ def switch_single_find_contract_checks():
         open_calls.append((clock(), hwnd))
         return FakeWindowCamera(hwnd, [GOOD])
 
-    cam = wgc_capture.GameCamera(
-        logs.append,
-        prefer=lambda: want[0],
+    cam = wgc_capture.GameCamera(prefer=lambda: want[0],
         find_window=find_window_ok,
         in_front=lambda: True,
         clock=clock,
@@ -810,11 +807,11 @@ def window_gone_log_contract_checks():
     """契约测试：WindowGone 后找到窗口但重连失败不输出窗口没了矛盾日志，窗口真消失时照旧输出。"""
     out = {}
 
-    def open_screen_stub(log, restart):
+    def open_screen_stub(restart):
         return FakeScreen(), {"截法": "dxcam"}
 
     # 路径一：WindowGone 后找到窗口但重连失败（未触顶）
-    logs, clock = [], Clock()
+    logs, clock = evo_log_list(), Clock()
     attempts = [0]
 
     def open_once_then_fail(hwnd):
@@ -823,9 +820,7 @@ def window_gone_log_contract_checks():
             return FakeWindowCamera(hwnd, [GOOD, "gone"])
         raise OSError("测试：WindowGone 重连失败")
 
-    cam = wgc_capture.GameCamera(
-        logs.append,
-        prefer=lambda: wgc_capture.WINDOW,
+    cam = wgc_capture.GameCamera(prefer=lambda: wgc_capture.WINDOW,
         find_window=lambda: 111,
         in_front=lambda: True,
         clock=clock,
@@ -848,7 +843,7 @@ def window_gone_log_contract_checks():
     )
 
     # 路径二：WindowGone 后重连失败并触达 MAX_FAILURES 永久停用 WGC
-    logs, clock = [], Clock()
+    logs, clock = evo_log_list(), Clock()
     seq = [
         lambda hwnd: FakeWindowCamera(hwnd, ["error"]),
         lambda hwnd: FakeWindowCamera(hwnd, ["error"]),
@@ -856,9 +851,7 @@ def window_gone_log_contract_checks():
         lambda hwnd: (_ for _ in ()).throw(OSError("测试：WindowGone 重连触顶")),
     ]
 
-    cam = wgc_capture.GameCamera(
-        logs.append,
-        prefer=lambda: wgc_capture.WINDOW,
+    cam = wgc_capture.GameCamera(prefer=lambda: wgc_capture.WINDOW,
         find_window=lambda: 111,
         in_front=lambda: True,
         clock=clock,
@@ -1116,9 +1109,10 @@ def zero_size_frame_guard_contract_checks():
     cam4._take = lambda: queued.pop(0) if queued else None
     cam4._close = closed.append
     cam4.release = lambda: None
-    logs, clock, screens = [], Clock(), []
+    clock, screens = Clock(), []
+    evo_log_list()
 
-    def _open_screen(_log, _restart):
+    def _open_screen(_restart):
         screens.append(FakeScreen())
         return screens[-1], {"截法": "dxcam"}
 
@@ -1128,9 +1122,7 @@ def zero_size_frame_guard_contract_checks():
         mock.patch.object(wgc_winrt, "POINTER", side_effect=lambda _cls: _FakePtr),
         mock.patch.object(wgc_winrt, "byref", side_effect=lambda obj: obj),
     ):
-        game_cam = wgc_capture.GameCamera(
-            logs.append,
-            prefer=lambda: wgc_capture.WINDOW,
+        game_cam = wgc_capture.GameCamera(prefer=lambda: wgc_capture.WINDOW,
             find_window=lambda: 111,
             in_front=lambda: True,
             clock=clock,

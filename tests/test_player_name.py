@@ -69,7 +69,7 @@ def collect_checks():
 def rule_checks():
     """不用截图，直接检查 PostMatch 对名字的判断。返回每一局最后记在谁名下。"""
     conn = storage.connect(":memory:")
-    post = PostMatch(conn, log=lambda line: None)
+    post = PostMatch(conn)
     when = datetime(2026, 10, 17, 20, 0)
     names = [None, "Imperial Hzd", "lmperialHzd", "Yukinoshita"]  # 没读到、多了空格、I 读成 l、另一个账号
     ids = []

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import logging
 import math
 import re
 import socket
@@ -15,8 +14,8 @@ from pathlib import Path
 from typing import Callable
 
 import recording_share_pack
+from evo_log import EVO_LOGW
 
-log = logging.getLogger("evo")
 
 INVITE_PREFIX = "evo-duo-lan"
 INVITE_VERSION = "1"
@@ -502,4 +501,4 @@ def _run_cleanup_safely(cb: Callable[[], None] | None) -> None:
     try:
         cb()
     except Exception as exc:  # noqa: BLE001 清理异常记日志不阻断关闭流程
-        log.warning("清理直连资源失败：%s", exc)
+        EVO_LOGW("recording_duo_vlan_net", "清理直连资源失败：%s", exc)

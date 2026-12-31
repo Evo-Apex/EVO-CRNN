@@ -17,7 +17,6 @@ import ctypes
 import functools
 import itertools
 import json
-import logging
 import os
 import re
 import sqlite3
@@ -32,8 +31,8 @@ import modes
 import pack_storage
 import paths
 from paths import DB_PATH
+from evo_log import EVO_LOGI, EVO_LOGW
 
-log = logging.getLogger("evo")
 
 APP_VERSION = "0.8.7"
 SCHEMA_VERSION = 14  # 数据库表结构版本。以后加列或改表时加 1，并在下面 MIGRATIONS 里写升级步骤
@@ -303,11 +302,11 @@ def _backup_before_v12(conn, db_path, version):
         backup_db(conn, part)
         if not target.exists():
             os.replace(part, target)
-            log.info("升级数据库到 v%d 前已自动备份原库至 %s", SCHEMA_VERSION, target.name)
+            EVO_LOGI("storage", "升级数据库到 v%d 前已自动备份原库至 %s", SCHEMA_VERSION, target.name)
         else:
             part.unlink(missing_ok=True)
     except (OSError, sqlite3.Error) as err:
-        log.warning("升级数据库前自动备份失败（继续升级）：%s", err)
+        EVO_LOGW("storage", "升级数据库前自动备份失败（继续升级）：%s", err)
         try:
             part.unlink(missing_ok=True)
         except OSError:
@@ -1339,7 +1338,7 @@ def sync_names(conn):
                     cur = conn.execute("INSERT OR IGNORE INTO player_names (name_key, account_id, confirmed) VALUES (?, ?, ?)",
                                        (key, equivalent[0], equivalent[1]))
                     if not cur.rowcount:
-                        log.warning("sync_names 写入等价名 %s 时检测到并发已登记，已跳过", key)
+                        EVO_LOGW("storage", "sync_names 写入等价名 %s 时检测到并发已登记，已跳过", key)
                     continue
                 confirmed_flag = int(not have_confirmed)
                 acct_id = game_accounts.allocate_account_id(conn, confirmed=confirmed_flag)
@@ -1349,7 +1348,7 @@ def sync_names(conn):
                     matched[name_match_key(key)] = (acct_id, confirmed_flag)
                     have_confirmed = True
                 else:
-                    log.warning("sync_names 写入新名字 %s 时检测到并发已登记，已跳过", key)
+                    EVO_LOGW("storage", "sync_names 写入新名字 %s 时检测到并发已登记，已跳过", key)
     game_accounts.invalidate_cache()
 
 

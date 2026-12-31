@@ -113,8 +113,9 @@ TESTS = {"总结页停留": "test_summary_page", "轻量（按需加载模型）
          "网友 11-26 征集的截图（16:9 简体、繁体，16:10：外卡横幅、繁体'擊倒'、繁体剩余小队数，每张认对画面）": "test_adapt_1126",
          "训练小模型的素材和网页（分堆、考卷、训练用哪些答案、小模型读数、核对和成绩网页）": "test_train_data",
          "设置页「发送日志」/「导出日志」（打包、用户名换掉、发出去、出错、导出到桌面、按钮和接口）": "test_send_logs",
-         "导出日志排版（倒序、毫秒、异常栈、原生崩溃块和分析工具兼容）": "test_log_export",
-         "日志底座（三档级别、子进程转发、环境指纹、写盘限频与新旧解析兼容）": "test_log_foundation",
+         "导出日志读取（正序、旧倒序兼容、毫秒、异常栈和原生崩溃块）": "test_log_export",
+         "统一日志宏（EVO_LOG*、调用位置限频、毫秒前缀和文件模块）": "test_evo_log",
+         "日志底座（单调/毫秒前缀、文件模块、子进程转发、写盘限频与新旧解析兼容）": "test_log_foundation",
          "日志降噪与提密（多行父子块、状态/大厅/OCR 降噪、局号关联与开箱线索）": "test_log_density",
          "倒地防抖与录像短时误判撤回（连续帧确认、武器不中断、物理扶起下限与后台回填竞态）": "test_knocked_debounce",
          "反馈版（反馈编号、页面和入口、列表和缓存、发帖、顶 / 举报 / 删、连不上）": "test_feedback",
@@ -164,7 +165,7 @@ CORE_MODEL_MODULES = frozenset({
     "game_lang", "screens", "summary_page", "teammates", "xp_page", "eliminated", "match_start",
     "lobby", "player_name", "in_match", "hud", "legends", "weapons", "post_match",
     "calibration", "ranks", "seasons", "screenshots", "modes", "season_stats", "season_rules",
-    "season_import", "ocr", "status_log",
+    "season_import", "ocr",
     "pack_ocr", "pack_heirloom", "pack_icons", "pack_vision", "pack_rewards", "pack_counter", "pack_watcher",
     "game_accounts", "platform_account",  # 账号识别和落库归属
     "ui_calibration",  # 包括 page_calibrate 和大厅、经验值页、对局界面的校准模块

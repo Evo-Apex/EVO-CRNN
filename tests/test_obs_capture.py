@@ -6,6 +6,7 @@
 import base64
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import _TEMP, report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import cv2  # noqa: E402
@@ -199,11 +200,11 @@ def camera_behavior_checks():
 
 def game_camera_integration_checks():
     out = {}
-    logs, clock = [], Clock()
+    logs, clock = evo_log_list(), Clock()
     screens = []
     obs_state = {"online": False, "cam": None}
 
-    def open_screen(log, restart):
+    def open_screen(restart):
         sc = FakeScreen()
         screens.append(sc)
         return sc, {"截法": "dxcam"}
@@ -216,7 +217,7 @@ def game_camera_integration_checks():
 
     # Windows 10 (build=19045) 选 CAPTURE_OBS：未开 OBS 时退回 dxcam，不刷屏，OBS 上线后自动切换
     cam = wgc_capture.GameCamera(
-        logs.append, prefer=lambda: wgc_capture.OBS, find_window=lambda: None,
+        prefer=lambda: wgc_capture.OBS, find_window=lambda: None,
         clock=clock, build=19045, open_screen=open_screen, open_obs=open_obs,
     )
     out["Win10 选 OBS 且 OBS 未开时退回 dxcam"] = cam.method == "dxcam" and len(screens) == 1
@@ -242,9 +243,9 @@ def game_camera_integration_checks():
 
     # 中途从 OBS 切回 SCREEN，再切回 OBS
     mode = [wgc_capture.OBS]
-    logs2, clock2 = [], Clock()
+    logs2, clock2 = evo_log_list(), Clock()
     cam2 = wgc_capture.GameCamera(
-        logs2.append, prefer=lambda: mode[0], find_window=lambda: None,
+        prefer=lambda: mode[0], find_window=lambda: None,
         clock=clock2, build=19045, open_screen=open_screen, open_obs=lambda: FakeObsCam(),
     )
     out["Win10 启动直连 OBS 不受黄框限制"] = cam2.method == "obs"
@@ -331,11 +332,11 @@ def panel_settings_checks():
 
     db_path = _TEMP / "live_obs.db"
     storage.connect(db_path).close()
-    logs = []
+    logs = evo_log_list()
     with mock.patch.object(live_collect.wgc_capture, "GameCamera", _FakeObsLiveCam), \
          mock.patch.object(live_collect.game_window, "ScreenForegroundGate", _FakeGate), \
          mock.patch.object(live_collect.time, "sleep"):
-        live_collect.collect(db_path=db_path, interval=0.0, match_interval=0.0, log=logs.append)
+        live_collect.collect(db_path=db_path, interval=0.0, match_interval=0.0)
     out["live_collect：OBS 模式豁免整屏前台守卫（不误暂停、正常抓帧）"] = (
         len(fg_checked) == 0 and len(grabbed) >= 3 and any("OBS 游戏源" in line for line in logs)
     )
@@ -359,13 +360,13 @@ def panel_settings_checks():
         def update(self, *args, **kwargs):
             return "restart"
 
-    logs2 = []
+    logs2 = evo_log_list()
     raised_restart = False
     with mock.patch.object(live_collect.wgc_capture, "GameCamera", _FakeObsWatchCam), \
          mock.patch.object(live_collect, "NoGameWatch", _FakeRestartWatch), \
          mock.patch.object(live_collect.time, "sleep"):
         try:
-            live_collect.collect(db_path=db_path, interval=0.0, match_interval=0.0, log=logs2.append)
+            live_collect.collect(db_path=db_path, interval=0.0, match_interval=0.0)
         except live_collect.capture.NeedRestart:
             raised_restart = True
     out["live_collect：OBS 模式 NoGameWatch 升级时重建连接而非抛 NeedRestart"] = (

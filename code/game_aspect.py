@@ -54,6 +54,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import layout
+from evo_log import EVO_LOGI, EVO_LOGW
 import win_folders
 
 SETTING_KEY = "game_aspect"
@@ -340,9 +341,9 @@ class AspectWatcher:
     record：截图文件夹里记下用的比例的文件（见 screenshots.ASPECT_RECORD）；None = 不记。now：记的时刻（datetime）。
     memory：记住看游戏画面认出、换成的比例的文件（数据库旁边的 MEMORY_NAME）；None = 不记（只在这次记录里记着）。"""
 
-    def __init__(self, log, clock=time.monotonic, path=None, fixed=None, guess=None, bars="default",
+    def __init__(self, clock=time.monotonic, path=None, fixed=None, guess=None, bars="default",
                  record=None, now=datetime.now, memory=None):
-        self.log, self.clock, self.path, self.fixed, self.guess = log, clock, path, fixed, guess
+        self.clock, self.path, self.fixed, self.guess = clock, path, fixed, guess
         self.bars = BarWatch() if bars == "default" else bars
         self.record, self.now, self.changes = record, now, []
         self.memory = memory
@@ -383,7 +384,7 @@ class AspectWatcher:
                 self._restart()  # 黑边里面的比例变了：下一个画面重新看一眼
                 text = (f"游戏画面：{bars_text(self.bars.bars, frame.shape)}，只认里面那一块" if self.bars.bars
                         else f"游戏画面：没有黑边了（截图 {w}×{h}）")
-                self.log(text)
+                EVO_LOGI("game_aspect", text)
                 self._write(text)
         if self.guessing is not None and (self.next_guess is None or now >= self.next_guess):
             self.next_guess = now + GUESS_SECONDS
@@ -391,7 +392,7 @@ class AspectWatcher:
 
     def _say(self, text):
         if text != self.announced:
-            self.log(text)
+            EVO_LOGI("game_aspect", text)
             self.announced = text
             self._write(text)
 
@@ -527,7 +528,7 @@ class AspectWatcher:
             self._count(found, where)
         if self.streak is not None and self.checks >= CHECK_LIMIT:
             w, h = self.shot
-            self.log(f"游戏画面比例：核对了 {self.checks} 次没定下来，先照旧用 {name(layout.game_aspect() or w / h)}")
+            EVO_LOGI("game_aspect", f"游戏画面比例：核对了 {self.checks} 次没定下来，先照旧用 {name(layout.game_aspect() or w / h)}")
             self.streak, self.checks = None, 0
 
     def _count(self, found, where):
@@ -553,7 +554,7 @@ class AspectWatcher:
         if self.manual:
             if not self.warned:
                 self.warned = True
-                self.log(f"⚠ 游戏画面比例：设置页手动选的是 {name(using)}，可游戏画面看着是 {name(found)}"
+                EVO_LOGW("game_aspect", f"⚠ 游戏画面比例：设置页手动选的是 {name(using)}，可游戏画面看着是 {name(found)}"
                          f"（{seen}连续 {len(wheres)} 次认出）。认不出画面的话，把设置页的「游戏画面比例」改成自动检测或 {name(found)}")
             return
         if self.guessed is not None and self.guessed[0] == (w, h):

@@ -22,7 +22,7 @@ import threading
 import time
 
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
-from _bootstrap import track_inflight_waiters
+from _bootstrap import evo_log_list, track_inflight_waiters
 
 import app_settings
 import map_rotation
@@ -481,13 +481,13 @@ def fill_checks(out, client):
     map_rotation.fetch()
     path = panel_app.app.config["DB"]
     conn = storage.connect(path)
-    logs = []
+    logs = evo_log_list()
 
     def finish(mode, ended=-60, started=None, **extra):
         """存下一局再收尾：ended / started 是离现在多少秒（started：第一次看到自己界面的时间，None = 不知道）。"""
         match_id = storage.insert_match(conn, {"ended_at": f"{datetime.fromtimestamp(real + ended):%Y-%m-%d %H:%M:%S}",
                                                "player_name": "Me", "mode": mode, "placement": 5, **extra})
-        post = post_match.PostMatch(conn, log=logs.append)
+        post = post_match.PostMatch(conn)
         post.match_id = match_id
         if started is not None:
             post.hud = {"started": datetime.fromtimestamp(real + started), "values": {}, "mates": [], "end": "summary",
@@ -539,7 +539,7 @@ def fill_checks(out, client):
     out["下载来的也没覆盖到：地图空着，日志写明"] = (
         stale["map"] is None and len(Handler.requests) == 1 and any("下载的轮换也没覆盖到" in line for line in logs))
     edited_id = storage.insert_match(conn, {"ended_at": "2026-12-05 20:00:00", "mode": "ranked", "edited": "placement,map"})
-    post_match.save_rotation_map(conn, edited_id, "风暴点", "排位", logs.append)
+    post_match.save_rotation_map(conn, edited_id, "风暴点", "排位")
     out["晚点下载完时玩家已经手动选过地图：不覆盖"] = storage.get_match(conn, edited_id)["map"] is None
 
     # ---- 战绩页：表里和认出来的一样；详情里写一句 ----

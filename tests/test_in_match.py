@@ -25,6 +25,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 import fake_game
 from fake_game import MissingShots, load, report, run_collect, shot  # 要在项目代码之前导入
 
@@ -253,7 +254,7 @@ def rule_checks():
     """直接测规则（不用截图）。"""
     out = {}
     conn = storage.connect(":memory:")
-    log = []
+    log = evo_log_list()
     t = datetime(2026, 10, 18, 21, 0)
 
     def stamp(minutes):
@@ -267,7 +268,7 @@ def rule_checks():
         reading = {"read_at": stamp(minutes), "player_name": name, "rank_tier": tier, "rank_division": division,
                    "rank_progress": progress, "score": score(tier, division, progress)}
         storage.save_lobby(conn, reading)
-        calibration.calibrate(conn, reading, log.append)
+        calibration.calibrate(conn, reading)
 
     # 只缺一局的 RP：用差值补上
     lobby(0, 900)
@@ -322,7 +323,7 @@ def rule_checks():
         match_id = storage.insert_match(conn, {"ended_at": stamp(200), "review_note": note, "needs_review": int(bool(note))})
         for source, values in readings.items():
             storage.save_readings(conn, match_id, source, values, stamp(200))
-        settle(conn, match_id, log.append)
+        settle(conn, match_id)
         return storage.get_match(conn, match_id)
 
     row = match_with({SOURCE_SUMMARY: {"placement": 5, "kills": 3, "assists": 1, "damage": 900},
@@ -481,7 +482,7 @@ def rp_fix_checks():
     def stamp(minutes):
         return f"{t + timedelta(minutes=minutes):%Y-%m-%d %H:%M:%S}"
 
-    def setup(conn, x2_rp=None, log=None):
+    def setup(conn, x2_rp=None, with_calibration=False):
         def game(minutes, rp=None, rank=None, source="经验值页", mode="ranked", edited=None):
             fields = {"ended_at": stamp(minutes), "rp_delta": rp, "rp_source": source if rp is not None else None,
                       "mode": mode, "player_name": "Me", "edited": edited}
@@ -492,8 +493,8 @@ def rp_fix_checks():
             reading = {"read_at": stamp(minutes), "player_name": "Me", "rank_tier": "黄金", "rank_division": "III",
                        "rank_progress": progress, "score": score("黄金", "III", progress)}
             storage.save_lobby(conn, reading)
-            if log is not None:
-                calibration.calibrate(conn, reading, log.append)
+            if with_calibration:
+                calibration.calibrate(conn, reading)
 
         lobby(0, 500)  # 6750
         ids = {"x1": game(5, -32, ("黄金", "III", 468)),  # 6718
@@ -502,15 +503,15 @@ def rp_fix_checks():
                "x4": game(20, 24, source="对局中"),  # 按前后的段位是 0
                "x5": game(25, 212, ("黄金", "III", 604))}  # 6854
         lobby(30, 604)  # 两次大厅之差 +104，读到的 RP 加起来 +166
-        if log is None:  # 补以前的局：用户改过 RP 的不动；模式没读出的局不给它补 RP
+        if not with_calibration:  # 补以前的局：用户改过 RP 的不动；模式没读出的局不给它补 RP
             ids["y1"] = game(35, -50, source="大厅校准", edited="rp_delta")  # 按前后算是 -46
             ids["y2"] = game(40, -38, ("黄金", "III", 520))  # 6770
             ids["z1"] = game(45, mode=None)  # 按前后算是 0，可能是匹配
             ids["z2"] = game(50, -20, ("黄金", "III", 500))
         return ids
 
-    live, log = storage.connect(":memory:"), []
-    ids = setup(live, log=log)
+    live, log = storage.connect(":memory:"), evo_log_list()
+    ids = setup(live, with_calibration=True)
     x2 = pick(storage.get_match(live, ids["x2"]), "rp_delta", "rp_source")
     rows = [(c["read_at"], c["delta"]) for c in
             calibration.adjustments(storage.lobby_readings(live), storage.all_matches(live))]
@@ -545,11 +546,11 @@ def quit_squad_checks():
     def stamp(minutes):
         return f"{at(minutes):%Y-%m-%d %H:%M:%S}"
 
-    def lobby(conn, minutes, tier, division, progress, log):
+    def lobby(conn, minutes, tier, division, progress):
         reading = {"read_at": stamp(minutes), "player_name": "Me", "rank_tier": tier, "rank_division": division,
                    "rank_progress": progress, "score": score(tier, division, progress)}
         storage.save_lobby(conn, reading)
-        calibration.calibrate(conn, reading, log.append)
+        calibration.calibrate(conn, reading)
 
     def hud(start, end_min, end, rp, mates, squads=16, kills=0, damage=0, own_dead=False, weapons=None):
         return {"started": at(start), "ended": at(end_min), "end": end, "saw_start": True, "own_dead": own_dead,
@@ -558,8 +559,8 @@ def quit_squad_checks():
                 "mates": [{"slot": f"hud{i + 1}", "name": n, "legend": "探路者"} for i, n in enumerate(mates)],
                 "modes": set(), "legend": "班加罗尔", "weapons": weapons or []}
 
-    def play(conn, log, h, lobby_after=False, elim=None):
-        post = PostMatch(conn, log=log.append)
+    def play(conn, h, lobby_after=False, elim=None):
+        post = PostMatch(conn)
         post.player_name = "Me"
         post.on_match_start({"mode": "ranked", "map": "风暴点", "raw_map": "风暴点"}, h["started"] - timedelta(minutes=2))
         if elim is not None:
@@ -576,10 +577,10 @@ def quit_squad_checks():
 
     out = {}
     # #88 编号 42：开局十几秒就退出（对局中只认出 1 名队友），右上角 -65、剩余 16 队；一秒后回大厅，总分没变
-    conn, log = storage.connect(":memory:"), []
-    lobby(conn, 0, "钻石", "IV", 228, log)
-    q = play(conn, log, hud(3, 3.2, "lobby", -65, ["A"]), lobby_after=True)
-    lobby(conn, 3.3, "钻石", "IV", 228, log)
+    conn, log = storage.connect(":memory:"), evo_log_list()
+    lobby(conn, 0, "钻石", "IV", 228)
+    q = play(conn, hud(3, 3.2, "lobby", -65, ["A"]), lobby_after=True)
+    lobby(conn, 3.3, "钻石", "IV", 228)
     row = storage.get_match(conn, q)
     rows = [(c["delta"]) for c in calibration.adjustments(storage.lobby_readings(conn), storage.all_matches(conn))]
     out[f"自己开局就退出：右上角的 -65 不用，下一秒的大厅补成 0；名次不记退出时的剩余小队数；没有校准行"
@@ -592,30 +593,30 @@ def quit_squad_checks():
     out["  日志写为什么不用右上角的 RP"] = any("自己中途回了大厅：右上角的 RP -65 不是最终的" in line for line in log)
 
     # #88 编号 45：退出前后的大厅之间还有两局经验值页读到的（+162、-17），总分 +145
-    conn, log = storage.connect(":memory:"), []
-    lobby(conn, 0, "钻石", "IV", 228, log)
+    conn, log = storage.connect(":memory:"), evo_log_list()
+    lobby(conn, 0, "钻石", "IV", 228)
     game(conn, 10, 162, SOURCE_XP)
     game(conn, 20, -17, SOURCE_XP)
-    q = play(conn, log, hud(22, 22.3, "lobby", -65, ["A"], squads=20), lobby_after=True)
-    lobby(conn, 22.4, "钻石", "IV", 373, log)
+    q = play(conn, hud(22, 22.3, "lobby", -65, ["A"], squads=20), lobby_after=True)
+    lobby(conn, 22.4, "钻石", "IV", 373)
     out[f"  前后大厅之间还有两局：照样补成 0（{pick(storage.get_match(conn, q), 'rp_delta', 'rp_source')}）"] = \
         pick(storage.get_match(conn, q), "rp_delta", "rp_source") == (0, "大厅校准")
 
     # 中途退出、打出过数据（有击杀、伤害）：RP 照样等大厅，但算一局
-    conn, log = storage.connect(":memory:"), []
-    q = play(conn, log, hud(0, 6, "lobby", -20, ["A", "B"], kills=2, damage=300), lobby_after=True)
+    conn, log = storage.connect(":memory:"), evo_log_list()
+    q = play(conn, hud(0, 6, "lobby", -20, ["A", "B"], kills=2, damage=300), lobby_after=True)
     row = storage.get_match(conn, q)
     out[f"中途退出、打出过数据：RP 不用右上角的，照样算一局（{pick(row, 'rp_delta', 'kills', 'damage')}）"] = \
         pick(row, "rp_delta", "kills", "damage") == (None, 2, 300) and LEFT_EARLY_NOTE in row["review_note"] and in_stats(row)
 
     # #31 编号 1–3：缺一人打完、小队被淘汰（右上角 -43），下一局先成盒（成盒时 +63）、经验值页没读全，再下一局 -14；
     # 大厅 +49。以前把 -43 当真、把下一局补成 +106；现在两局都空着，校准行 +63
-    conn, log = storage.connect(":memory:"), []
-    lobby(conn, 0, "白金", "IV", 294, log)
-    m1 = play(conn, log, hud(3, 5, "squad_out", -43, ["A"], squads=14, damage=135), elim=14)
-    m2 = play(conn, log, hud(10, 30, "squad_out", 63, ["B", "C"], squads=4, own_dead=True))
-    m3 = play(conn, log, hud(35, 45, "squad_out", -14, ["D", "E"], squads=7))
-    lobby(conn, 46, "白金", "IV", 343, log)
+    conn, log = storage.connect(":memory:"), evo_log_list()
+    lobby(conn, 0, "白金", "IV", 294)
+    m1 = play(conn, hud(3, 5, "squad_out", -43, ["A"], squads=14, damage=135), elim=14)
+    m2 = play(conn, hud(10, 30, "squad_out", 63, ["B", "C"], squads=4, own_dead=True))
+    m3 = play(conn, hud(35, 45, "squad_out", -14, ["D", "E"], squads=7))
+    lobby(conn, 46, "白金", "IV", 343)
     got = [pick(storage.get_match(conn, m), "rp_delta", "rp_source") for m in (m1, m2, m3)]
     rows = [c["delta"] for c in calibration.adjustments(storage.lobby_readings(conn), storage.all_matches(conn))]
     note1 = storage.get_match(conn, m1)["review_note"] or ""
@@ -631,7 +632,7 @@ def quit_squad_checks():
         storage.save_teammates(conn, m, [{"slot": f"hud{i + 1}", "name": f"M{i}"} for i in range(mates)])
         for source, values in readings.items():
             storage.save_readings(conn, m, source, values, stamp(100))
-        settle(conn, m, log.append)
+        settle(conn, m)
         return storage.get_match(conn, m)
 
     hud_short = {"rp_delta": -32, "end_screen": "squad_out", "kills": 0, "assists": 0, "damage": 40}
@@ -684,12 +685,12 @@ def quit_squad_checks():
 
     # 掉线重连（#88 12-01 19:55）：游戏关了时还活着（停止记录），2 分钟后重连回同一局，队友还是那两个 → 合成一局
     def reconnect(between_lobby=False, mates2=("A", "B")):
-        conn, log = storage.connect(":memory:"), []
-        first = play(conn, log, hud(0, 4.5, "stop", -43, ["A", "B"], squads=14, weapons=[("r301", 0.0, 30.0)]))
+        conn, log = storage.connect(":memory:"), evo_log_list()
+        first = play(conn, hud(0, 4.5, "stop", -43, ["A", "B"], squads=14, weapons=[("r301", 0.0, 30.0)]))
         if between_lobby:
             storage.save_lobby(conn, {"read_at": stamp(5.5), "player_name": "Me", "rank_tier": "白金", "rank_division": "I",
                                       "rank_progress": 298, "score": score("白金", "I", 298)})
-        second = play(conn, log, hud(6.5, 10, "eliminated", -38, list(mates2), squads=10,
+        second = play(conn, hud(6.5, 10, "eliminated", -38, list(mates2), squads=10,
                                      weapons=[("car_smg", 0.0, 20.0)]), elim=10)
         return conn, log, first, second
 
@@ -716,12 +717,12 @@ def misread_rank_checks():
     def at(minutes):
         return t + timedelta(minutes=minutes)
 
-    def lobby(conn, minutes, tier, division, progress, log=None):
+    def lobby(conn, minutes, tier, division, progress, with_calibration=False):
         reading = {"read_at": f"{at(minutes):%Y-%m-%d %H:%M:%S}", "player_name": "Me", "rank_tier": tier,
                    "rank_division": division, "rank_progress": progress, "score": score(tier, division, progress)}
         storage.save_lobby(conn, reading)
-        if log is not None:
-            calibration.calibrate(conn, reading, log.append)
+        if with_calibration:
+            calibration.calibrate(conn, reading)
 
     def xp(rp, placement, division, progress, kills=0, assists=0, misread=False):
         """经验值页的读数。division：Evo 由"下一段位"推出来的当前段；misread：下一段位的"Ⅱ"读成了"ⅡI"（推成了 IV）。"""
@@ -746,8 +747,8 @@ def misread_rank_checks():
 
     out = {}
     # A. 一晚上：先回过大厅（白银 IV 280），之后白银 III 的局经验值页都读成 IV
-    conn, logs = storage.connect(":memory:"), []
-    pm = PostMatch(conn, log=logs.append)
+    conn, logs = storage.connect(":memory:"), evo_log_list()
+    pm = PostMatch(conn)
     pm.player_name = "Me"
     lobby(conn, 0, "白银", "IV", 280)  # 3280
     ids = [play(pm, 10, 4, xp(45, 4, "IV", 325)), play(pm, 25, 7, xp(28, 7, "IV", 353)),
@@ -757,7 +758,7 @@ def misread_rank_checks():
     m7 = play(pm, 95, 17, xp(None, 17, None, None), problems=["RP：明细没读全（可能动画还没播完）"])  # 实际 -20
     m8 = play(pm, 115, 1, xp(250, 1, "IV", 405, misread=True))  # 3905，中间缺一局 RP：记录程序推不了，等回大厅
     live = [rank(conn, m) for m in (*ids, m5, m6, m8)]
-    lobby(conn, 117, "白银", "III", 405, logs)  # 大厅读到的是对的
+    lobby(conn, 117, "白银", "III", 405, with_calibration=True)  # 大厅读到的是对的
     m9 = play(pm, 130, 18, xp(-11, 18, "IV", 394, misread=True))  # 3894：前一个参照点是大厅
     m10 = play(pm, 150, 1, xp(287, 1, "II", 181))  # 4181 = 白银 II 181：读对了的，核对过
     fixed_live = [l for l in logs if "段数读错了" in l and "经验值页的段位读成了" in l]
@@ -777,8 +778,8 @@ def misread_rank_checks():
     out[f"A. 再核对一遍什么都不改（{again}）"] = again == []
 
     # B. 上一局没核对过（这次记录还没回过大厅）：读对了的下一局不能照它改错
-    conn, logs = storage.connect(":memory:"), []
-    pm = PostMatch(conn, log=logs.append)
+    conn, logs = storage.connect(":memory:"), evo_log_list()
+    pm = PostMatch(conn)
     pm.player_name = "Me"
     a = play(pm, 10, 9, xp(20, 9, "IV", 461, misread=True))  # 实际白银 III 461（3961），读成了 IV 461，没有参照点
     b = play(pm, 30, 8, xp(83, 8, "II", 44))  # 4044 = 白银 II 44，读对了
@@ -786,19 +787,19 @@ def misread_rank_checks():
         rank(conn, a) == ("IV", 461) and rank(conn, b) == ("II", 44) and not any("段数读错了" in l for l in logs))
 
     # C. 这次记录先打了两局才回大厅：回大厅时往前推，两局都改
-    conn, logs = storage.connect(":memory:"), []
-    pm = PostMatch(conn, log=logs.append)
+    conn, logs = storage.connect(":memory:"), evo_log_list()
+    pm = PostMatch(conn)
     pm.player_name = "Me"
     c1 = play(pm, 10, 9, xp(10, 9, "IV", 100, misread=True))  # 3600 读成 IV 100
     c2 = play(pm, 30, 8, xp(50, 8, "IV", 150, misread=True))  # 3650 读成 IV 150
-    lobby(conn, 32, "白银", "III", 150, logs)
+    lobby(conn, 32, "白银", "III", 150, with_calibration=True)
     lines = [l.strip() for l in logs if "段数读错了" in l]
     out[f"C. 回大厅时往前推（大厅 → 一路减各局 RP），读错的两局都改成 III（{rank(conn, c1)}、{rank(conn, c2)}；{lines}）"] = (
         rank(conn, c1) == ("III", 100) and rank(conn, c2) == ("III", 150) and len(lines) == 2)
 
     # D. 中间缺一局 RP、照读到的和差一段都说得通：分不清，不改
-    conn, logs = storage.connect(":memory:"), []
-    pm = PostMatch(conn, log=logs.append)
+    conn, logs = storage.connect(":memory:"), evo_log_list()
+    pm = PostMatch(conn)
     pm.player_name = "Me"
     lobby(conn, 0, "白银", "III", 100)  # 3600
     play(pm, 10, 12, xp(None, 12, None, None), problems=["RP：明细没读全（可能动画还没播完）"])
@@ -807,15 +808,15 @@ def misread_rank_checks():
     out[f"D. 缺一局 RP、两种都说得通：分不清，不改（{rank(conn, d2)}，{found}）"] = rank(conn, d2) == ("III", 490) and not found
 
     # E. 关了游戏再开，在大厅里打开上一局的经验值页（反馈版 #37：同一局记成了两条）
-    conn, logs = storage.connect(":memory:"), []
-    pm = PostMatch(conn, log=logs.append)
+    conn, logs = storage.connect(":memory:"), evo_log_list()
+    pm = PostMatch(conn)
     pm.player_name = "Me"
     lobby(conn, 0, "白银", "II", 202)  # 4202
     last = play(pm, 20, 3, None, kda=(3, 8, 5))  # 没进经验值页就回了大厅：没有 RP
     reopen = xp(231, 3, "II", 433, kills=3, assists=8)
 
     def new_process(reading):
-        p = PostMatch(conn, log=logs.append)  # 新的记录程序：不记得上一次用过的经验值页，玩家名也还没认出
+        p = PostMatch(conn)  # 新的记录程序：不记得上一次用过的经验值页，玩家名也还没认出
         p.on_xp(reading, [], "xp.png", at(25))
         p.finish(returned_to_lobby=True)
         return p
@@ -831,8 +832,8 @@ def misread_rank_checks():
     out[f"E. 再开一次：认出是上一局的，不重复记（{count} 局）"] = (
         count == 1 and any(f"回到了上一局（编号 {last}）的经验值页" in l for l in logs))
 
-    conn, logs = storage.connect(":memory:"), []
-    pm = PostMatch(conn, log=logs.append)
+    conn, logs = storage.connect(":memory:"), evo_log_list()
+    pm = PostMatch(conn)
     pm.player_name = "Me"
     edited = play(pm, 20, 3, None, kda=(3, 8, 5))
     storage.update_match(conn, edited, {"rp_delta": 230, "edited": "rp_delta"})  # 玩家在战绩页手动补的
@@ -841,8 +842,8 @@ def misread_rank_checks():
         conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0] == 1
         and pick(storage.get_match(conn, edited), "rp_delta") == (230,))
 
-    conn, logs = storage.connect(":memory:"), []
-    pm = PostMatch(conn, log=logs.append)
+    conn, logs = storage.connect(":memory:"), evo_log_list()
+    pm = PostMatch(conn)
     pm.player_name = "Me"
     play(pm, 20, 5, None, kda=(1, 0, 1))
     new_process(reopen)  # 名次对不上（第 5 和第 3）：不是那一局，照旧单独记一局
@@ -892,13 +893,13 @@ def lobby_misread_checks():
     }
 
     # B：前后两次一样、中间没打排位，夹在中间不一样的删掉（回大厅时）
-    conn, log = storage.connect(":memory:"), []
+    conn, log = storage.connect(":memory:"), evo_log_list()
 
     def lobby(when, tier, division, progress=412):
         reading = {"read_at": when, "player_name": "Me", "rank_tier": tier, "rank_division": division,
                    "rank_progress": progress, "score": score(tier, division, progress)}
         storage.save_lobby(conn, reading)
-        calibration.calibrate(conn, reading, log.append)
+        calibration.calibrate(conn, reading)
 
     lobby("2026-10-22 19:11:23", "钻石", "I")
     storage.insert_match(conn, {"ended_at": "2026-10-22 19:11:50", "mode": "pubs", "player_name": "Me"})  # 匹配局不算
@@ -1030,8 +1031,8 @@ def hud_mode_checks():
     conn = storage.connect(":memory:")
     try:
         now = datetime(2026, 11, 26, 12, 0)
-        log = []
-        post = PostMatch(conn, log=log.append)
+        log = evo_log_list()
+        post = PostMatch(conn)
         cases = [
             ("pubs", {"pubs"}, {}, "pubs", "匹配圆标与本局模式一致"),
             ("ranked", {"ranked"}, {}, "ranked", "排位 RP与本局模式一致"),
@@ -1098,7 +1099,7 @@ def spectator_ownership_checks():
 
     for respawn in (False, True):
         post.reset_mock()
-        watcher = InMatchWatcher(hud, post, lambda line: None, names, weapons=weapons)
+        watcher = InMatchWatcher(hud, post, names, weapons=weapons)
         watcher.weapons = mock.Mock()
         watcher.weapons.result.return_value = []
         watcher.mate_votes = [{"bloodhound": 2}, {}]  # 队友与自己同传奇也不能绕过观战检查
@@ -1136,7 +1137,7 @@ def spectator_ownership_checks():
             )
 
     # 观战中启动：不能凭被观战者的头像创建自己的对局。
-    watcher = InMatchWatcher(hud, post, lambda line: None, names, weapons=weapons)
+    watcher = InMatchWatcher(hud, post, names, weapons=weapons)
     watcher.weapons = mock.Mock()
     watcher.update(None, spectating, now)
     checks["观战中启动不创建自己的 HUD 记录"] = watcher.started is None and not watcher.tops
@@ -1160,10 +1161,10 @@ def next_match_checks():
 
     def play(gap_seconds):
         """开局 → 对局中 → 淘汰画面（第 6 名）→ 过 gap_seconds 秒又看到自己的界面。返回 (那时之前几局, 之后几局, conn, watcher, 日志)。"""
-        conn, log = storage.connect(":memory:"), []
-        post = PostMatch(conn, log=log.append)
+        conn, log = storage.connect(":memory:"), evo_log_list()
+        post = PostMatch(conn)
         post.player_name = "Me"
-        watcher = InMatchWatcher(hud, post, log.append, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
+        watcher = InMatchWatcher(hud, post, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
         watcher.weapons = mock.Mock()
         watcher.weapons.result.return_value = []
 
@@ -1195,7 +1196,7 @@ def next_match_checks():
         return before, after, conn, watcher, log
 
     out = {}
-    before, after, conn, watcher, log = play(72)  # 日志里是 13:19:27 结束、13:20:41 看到下一局自己的界面
+    before, after, conn, watcher, log = play(72)  # 对局 13:19:27 结束，13:20:41 看到下一局自己的界面
     def fields(match_id, *keys):
         row = storage.get_match(conn, match_id)
         return pick(row, *keys) if row else None
@@ -1277,9 +1278,9 @@ def own_legend_checks():
         and real_hud.own_legend(frame_a, field_rois={}) == key)
 
     conn = storage.connect(":memory:")
-    post = PostMatch(conn, log=lambda *_: None)
+    post = PostMatch(conn)
     post.player_name = "Me"
-    watcher = InMatchWatcher(real_hud, post, lambda *_: None, load_config("player_name.json"),
+    watcher = InMatchWatcher(real_hud, post, load_config("player_name.json"),
                              weapons=mock.Mock(cfg={"gap_seconds": 1}))
     watcher.weapons = mock.Mock()
     watcher.weapons.result.return_value = []
@@ -1325,7 +1326,7 @@ def fill_last_rank_mode_checks():
 
     def run_case(mode, rp_delta):
         conn = storage.connect(":memory:")
-        log = []
+        log = evo_log_list()
         mid = storage.insert_match(conn, {
             "ended_at": f"{t:%Y-%m-%d %H:%M:%S}",
             "mode": mode,
@@ -1341,7 +1342,7 @@ def fill_last_rank_mode_checks():
             "score": score("黄金", "IV", 250),
         }
         storage.save_lobby(conn, reading)
-        calibration.calibrate(conn, reading, log.append)
+        calibration.calibrate(conn, reading)
         rank = pick(storage.get_match(conn, mid), "rank_tier", "rank_division", "rank_progress")
         conn.close()
         return rank, any("没有段位：补上" in line for line in log)
@@ -1482,8 +1483,8 @@ def hud_language_outline_compat_checks():
 
 def deleted_match_guard_checks():
     """删局空值保护契约 存局删除后交接 HUD 及调用 settle 不抛异常 不复活且不写孤儿表"""
-    conn, log = storage.connect(":memory:"), []
-    post = PostMatch(conn, log=log.append)
+    conn = storage.connect(":memory:")
+    post = PostMatch(conn)
     t0 = datetime(2026, 12, 10, 20, 0, 0)
     mid = storage.insert_match(conn, {
         "ended_at": f"{t0:%Y-%m-%d %H:%M:%S}", "mode": "ranked",
@@ -1523,7 +1524,7 @@ def deleted_match_guard_checks():
     except Exception as e:
         later_err = repr(e)
     try:
-        settle(conn, mid, log=log.append)
+        settle(conn, mid)
     except Exception as e:
         settle_err = repr(e)
 
@@ -1545,8 +1546,8 @@ def stale_hud_handover_checks():
     out = {}
 
     # 场景 a1 存新局后 25 分钟前旧局 HUD 被拒并 新局零污染且 post.hud 为 None
-    conn_a, log_a = storage.connect(":memory:"), []
-    post_a = PostMatch(conn_a, log=log_a.append)
+    conn_a = storage.connect(":memory:")
+    post_a = PostMatch(conn_a)
     t_new = datetime(2026, 12, 10, 21, 0, 0)
     new_mid = storage.insert_match(conn_a, {
         "ended_at": f"{t_new:%Y-%m-%d %H:%M:%S}", "mode": "ranked",
@@ -1584,7 +1585,7 @@ def stale_hud_handover_checks():
 
     # 场景 a2 同局总结页 2s 后出现 经验值页 180s 后出现时 仍正常并入 HUD
     conn_a2 = storage.connect(":memory:")
-    post_a2 = PostMatch(conn_a2, log=lambda *_: None)
+    post_a2 = PostMatch(conn_a2)
     t_end2 = datetime(2026, 12, 10, 22, 0, 0)
     t_sum2 = t_end2 + timedelta(seconds=2)
     t_xp2 = t_end2 + timedelta(seconds=180)
@@ -1622,7 +1623,7 @@ def stale_hud_handover_checks():
 
     # 场景 a3 同局淘汰后停留 150s 再进总结页 仍正常并入 HUD 不误丢
     conn_a3 = storage.connect(":memory:")
-    post_a3 = PostMatch(conn_a3, log=lambda *_: None)
+    post_a3 = PostMatch(conn_a3)
     t_end3 = datetime(2026, 12, 10, 22, 30, 0)
     t_sum3 = t_end3 + timedelta(seconds=150)
     m3 = storage.insert_match(conn_a3, {
@@ -1655,7 +1656,7 @@ def stale_hud_handover_checks():
 
     # 场景 b 旧局无总结页先 on_hud_final 25 分钟后新局 on_summary_saved 先收尾旧局不污染新局
     conn_b = storage.connect(":memory:")
-    post_b = PostMatch(conn_b, log=lambda *_: None)
+    post_b = PostMatch(conn_b)
     t_old_b = datetime(2026, 12, 10, 23, 0, 0)
     old_hud_b = {
         "started": t_old_b - timedelta(minutes=8),
@@ -1708,9 +1709,9 @@ def stale_hud_handover_checks():
     top = ({"squads_left": 10, "kills": 1, "assists": 0, "participation": 0, "damage": 150, "rp_delta": -20}, {},
            {"kills", "assists", "participation"})
     conn_c = storage.connect(":memory:")
-    post_c = PostMatch(conn_c, log=lambda *_: None)
+    post_c = PostMatch(conn_c)
     post_c.player_name = "Me"
-    watcher = InMatchWatcher(hud, post_c, lambda *_: None, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
+    watcher = InMatchWatcher(hud, post_c, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
     watcher.weapons = mock.Mock()
     watcher.weapons.result.return_value = []
     t0_c = datetime(2026, 12, 11, 10, 0, 0)
@@ -1788,7 +1789,7 @@ def mate_slot_skip_and_backoff_checks():
     slot_calls[:] = [0, 0]
     post = mock.Mock(player_name="Me")
     names = {"places": {"hud": {"roi": [0, 0, 1, 1]}}, "max_hud_reads": 0}
-    watcher = InMatchWatcher(hud, post, lambda *_: None, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
+    watcher = InMatchWatcher(hud, post, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
     watcher.weapons = mock.Mock()
     watcher.weapons.result.return_value = []
     t0 = datetime(2026, 12, 18, 20, 0, 0)
@@ -1811,7 +1812,7 @@ def mate_slot_skip_and_backoff_checks():
     # 模拟中局第 10 分钟队友重连：slot 1 命中后立即清零退避并在 3 秒内完成 2 票确认与 3 块名字采集
     slot_calls[:] = [0, 0]
     slot_state[1] = None
-    watcher2 = InMatchWatcher(hud, post, lambda *_: None, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
+    watcher2 = InMatchWatcher(hud, post, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
     watcher2.weapons = mock.Mock()
     watcher2.weapons.result.return_value = []
     with mock.patch.object(hud, "spectating", return_value=False), \
@@ -1850,7 +1851,7 @@ def mate_name_sampling_and_fallback_checks():
         handed = []
         post = mock.Mock(player_name="Me")
         post.on_hud_final.side_effect = lambda payload: handed.append(payload)
-        w = InMatchWatcher(hud, post, lambda *_: None, names_cfg, weapons=mock.Mock(cfg={"gap_seconds": 1}))
+        w = InMatchWatcher(hud, post, names_cfg, weapons=mock.Mock(cfg={"gap_seconds": 1}))
         w.weapons = mock.Mock()
         w.weapons.result.return_value = []
         return w, handed
@@ -1942,7 +1943,7 @@ def mode_badge_backoff_and_converge_checks():
     t0 = datetime(2026, 12, 18, 21, 0, 0)
 
     def make_watcher():
-        w = InMatchWatcher(hud, post, lambda *_: None, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
+        w = InMatchWatcher(hud, post, names, weapons=mock.Mock(cfg={"gap_seconds": 1}))
         w.weapons = mock.Mock()
         w.weapons.result.return_value = []
         return w
@@ -2117,6 +2118,123 @@ def hud_kp_right_edge_and_crop_bounds_checks():
     return out
 
 
+def aborted_match_start_saw_start_reset_checks():
+    """未进局即离开开局阶段重置 saw_start 拦截后续靶场并保护正常对局交接契约"""
+    out = {}
+    legends = mock.Mock()
+    legends.scaled.return_value = {}
+    legends.identify.return_value = "wraith"
+    legends.name.side_effect = lambda key: {"wraith": "恶灵"}.get(key, key)
+    hud = Hud(None, legends=legends)
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    names_cfg = {"places": {"hud": {"roi": [0, 0, 1, 1]}}, "max_hud_reads": 0}
+    top_values = {"squads_left": 18, "kills": 1, "assists": 0, "participation": 0, "damage": 420, "rp_delta": None}
+    t0 = datetime(2026, 12, 29, 12, 0, 0)
+
+    def make_pair():
+        conn = storage.connect(":memory:")
+        logs = evo_log_list()
+        post = PostMatch(conn)
+        post.player_name = "Me"
+        w = InMatchWatcher(hud, post, names_cfg, weapons=mock.Mock(cfg={"gap_seconds": 1}))
+        w.weapons = mock.Mock()
+        w.weapons.result.return_value = []
+        return conn, post, w, logs
+
+    def run_hud_frames(w, start_t, count=3):
+        for i in range(count):
+            w.update(None, frame, start_t + timedelta(seconds=i * 0.3), player_view=("wraith", False))
+
+    with mock.patch.object(hud, "knocked", return_value=False), \
+            mock.patch.object(hud, "mate_legend", return_value=None), \
+            mock.patch.object(hud, "mode_badge", return_value=None), \
+            mock.patch.object(hud, "top_snip", side_effect=lambda _f: f"top_{id(_f)}"), \
+            mock.patch.object(hud, "changed", return_value=True), \
+            mock.patch.object(hud, "read_top", return_value=(top_values, {}, {"squads_left", "kills", "damage"})):
+        # 契约测试 1a：match_start 未见 HUD 直接回 lobby 后再进靶场退 lobby，必须清零 saw_start 且 0 条入库
+        conn1, post1, w1, logs1 = make_pair()
+        w1.update("match_start", frame, t0)
+        w1.update("lobby", frame, t0 + timedelta(seconds=5))
+        post1.finish(returned_to_lobby=True)
+        saw_after_lobby = w1.saw_start
+        run_hud_frames(w1, t0 + timedelta(minutes=5))
+        w1.update("lobby", frame, t0 + timedelta(minutes=6))
+        post1.finish(returned_to_lobby=True)
+        rows1 = len(storage.all_matches(conn1))
+        dropped1 = any("可能是靶场" in line for line in logs1)
+        conn1.close()
+
+        # 契约测试 1b：match_start 未见 HUD 进入 END_SCREENS 与 stop() 分支同样清零 saw_start
+        conn2, post2, w2, logs2 = make_pair()
+        w2.update("match_start", frame, t0)
+        w2.update("summary", frame, t0 + timedelta(seconds=5))
+        saw_after_end = w2.saw_start
+        run_hud_frames(w2, t0 + timedelta(minutes=5))
+        w2.update("lobby", frame, t0 + timedelta(minutes=6))
+        post2.finish(returned_to_lobby=True)
+        rows2 = len(storage.all_matches(conn2))
+        dropped2 = any("可能是靶场" in line for line in logs2)
+        w2.update("match_start", frame, t0 + timedelta(minutes=10))
+        w2.stop(t0 + timedelta(minutes=10, seconds=5))
+        saw_after_stop = w2.saw_start
+        conn2.close()
+
+        # 契约测试 1c：上一局正常交接完毕后新开局未见 HUD 回 lobby，同样清零 saw_start 并拦截后续靶场
+        conn3, post3, w3, _ = make_pair()
+        w3.update("match_start", frame, t0)
+        run_hud_frames(w3, t0 + timedelta(seconds=10))
+        w3.update("summary", frame, t0 + timedelta(minutes=3))
+        w3.update("lobby", frame, t0 + timedelta(minutes=3, seconds=5))
+        post3.finish(returned_to_lobby=True)
+        w3.update("match_start", frame, t0 + timedelta(minutes=5))
+        w3.update("lobby", frame, t0 + timedelta(minutes=5, seconds=5))
+        post3.finish(returned_to_lobby=True)
+        saw_after_reabort = w3.saw_start
+        run_hud_frames(w3, t0 + timedelta(minutes=8))
+        w3.update("lobby", frame, t0 + timedelta(minutes=9))
+        post3.finish(returned_to_lobby=True)
+        rows3 = len(storage.all_matches(conn3))
+        conn3.close()
+
+        state_abort = (saw_after_lobby, rows1, dropped1, saw_after_end, rows2, dropped2, saw_after_stop, saw_after_reabort, rows3)
+        out[f"开局未见 HUD 返回大厅/结算页/停止记录立即清零 saw_start 并拦截后续靶场（{state_abort}）"] = (
+            state_abort == (False, 0, True, False, 0, True, False, False, 1)
+        )
+
+        # 契约测试 2：正常对局经 END_SCREENS 延迟交接至 lobby 及中途直接退 lobby 均保留 saw_start 并正常入库
+        conn4, post4, w4, _ = make_pair()
+        w4.update("match_start", frame, t0)
+        run_hud_frames(w4, t0 + timedelta(seconds=10))
+        w4.update("summary", frame, t0 + timedelta(minutes=3))
+        saw_before_delay_handover = w4.saw_start
+        w4.update("lobby", frame, t0 + timedelta(minutes=3, seconds=10))
+        post4.finish(returned_to_lobby=True)
+        rows4 = len(storage.all_matches(conn4))
+        conn4.close()
+
+        conn5, post5, w5, _ = make_pair()
+        seen_saw_on_handover = []
+        orig_on_hud_final = post5.on_hud_final
+
+        def capture_final(payload):
+            seen_saw_on_handover.append(payload.get("saw_start"))
+            return orig_on_hud_final(payload)
+
+        post5.on_hud_final = capture_final
+        w5.update("match_start", frame, t0)
+        run_hud_frames(w5, t0 + timedelta(seconds=10))
+        w5.update("lobby", frame, t0 + timedelta(minutes=1))
+        post5.finish(returned_to_lobby=True)
+        rows5 = len(storage.all_matches(conn5))
+        conn5.close()
+
+        state_normal = (saw_before_delay_handover, rows4, seen_saw_on_handover, rows5)
+        out[f"正常对局延迟交接与中途退大厅保留 saw_start 并正常写入 PostMatch（{state_normal}）"] = (
+            state_normal == (True, 1, [True], 1)
+        )
+    return out
+
+
 def main():
     print("0.3.0 新流程：对局中、一局结束、冠军、大厅校准、各来源的优先级")
     try:
@@ -2132,6 +2250,7 @@ def main():
         **hud_outline_cache_checks(),
         **hud_language_outline_compat_checks(),
         **hud_kp_right_edge_and_crop_bounds_checks(),
+        **aborted_match_start_saw_start_reset_checks(),
         **spectator_ownership_checks(),
         **next_match_checks(),
         **deleted_match_guard_checks(),

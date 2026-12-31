@@ -12,6 +12,7 @@
 运行：python tests/test_webview2.py
 """
 
+from _bootstrap import evo_log_list
 import os
 import queue
 import shutil
@@ -220,8 +221,8 @@ def tray_checks():
     import app_shell
 
     def watch(messages, has_later=False):
-        logs, browser, closed = [], [], []
-        panel = evo_app.PanelServer(logs.append, on_window_closed=lambda: closed.append(True))
+        logs, browser, closed = evo_log_list(), [], []
+        panel = evo_app.PanelServer(on_window_closed=lambda: closed.append(True))
         q = queue.Queue()
         for m in messages:
             q.put(m)
@@ -243,7 +244,7 @@ def tray_checks():
     later = watch([("no-webview2", "用户选了先不装")], has_later=True)[3]
     ok_logs, ok_browser, ok_closed, ok_again = watch([("installed", "WebView2 装好了（版本 155）")])
     err_logs, err_browser, _, _ = watch([("error", "Traceback ...")])
-    panel = evo_app.PanelServer(lambda _msg: None)
+    panel = evo_app.PanelServer()
     panel._window = mock.Mock(pid=123)
     panel._window.is_alive.return_value = True
     panel._focus = mock.Mock()
@@ -253,7 +254,7 @@ def tray_checks():
          mock.patch.object(evo_app, "_user32", calls):
         restored = panel.open()
     changes = []
-    rec = evo_app.Recorder(lambda _msg: None, on_change=lambda: changes.append(rec.state))
+    rec = evo_app.Recorder(on_change=lambda: changes.append(rec.state))
     rec._set_state("waiting")
     rec._set_state("recording")
     rec._set_state("recording")
@@ -283,8 +284,8 @@ def panel_port_checks():
             raise PermissionError(13, "测试：端口被 Windows 保留", None, 10013)
         original_bind(server)
 
-    logs = []
-    panel = evo_app.PanelServer(logs.append)
+    logs = evo_log_list()
+    panel = evo_app.PanelServer()
     try:
         with mock.patch.object(evo_app, "port_free", return_value=True), \
              mock.patch.object(BaseWSGIServer, "server_bind", bind):
@@ -370,19 +371,19 @@ def unblock_checks():
         for path in files + [other]:
             mark(path)
         before = load_runtime(files[0])
-        logs = []
-        removed = webview2.unblock(logs.append, root)
+        logs = evo_log_list()
+        removed = webview2.unblock(root)
         after = load_runtime(files[0])
         unchanged = files[0].read_bytes() == runtime.read_bytes() and files[1].read_bytes() == b"dll"
         left = marked(other) and not marked(clean)
-        again = []
-        removed_again = webview2.unblock(again.append, root)
+        again = evo_log_list()
+        removed_again = webview2.unblock(root)
 
         for path in files:
             mark(path)
-        stuck = []
+        stuck = evo_log_list()
         with mock.patch.object(webview2.os, "remove", side_effect=PermissionError("拒绝访问")):
-            webview2.unblock(stuck.append, root)
+            webview2.unblock(root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     return {
@@ -465,8 +466,9 @@ def blackscreen_and_shell_checks():
                 pass
 
         shell_inst = FakeShell()
-        logs, browser_opens = [], []
-        panel = evo_app.PanelServer(logs.append)
+        evo_log_list()
+        browser_opens = []
+        panel = evo_app.PanelServer()
         q2 = queue.Queue()
         q2.put(("no-webview2", "注册表残留"))
         with mock.patch.object(app_shell, "launch_app_window", lambda url, profile_dir, **kw: launched.append((url, profile_dir)) or shell_inst), \
@@ -478,8 +480,9 @@ def blackscreen_and_shell_checks():
                 panel.open()
         shell_dedupe_ok = len(launched) == 1 and focused == [True] and browser_opens == []
 
-        retry_logs, retry_spawns, retry_shells = [], [], []
-        retry_panel = evo_app.PanelServer(retry_logs.append)
+        evo_log_list()
+        retry_spawns, retry_shells = [], []
+        retry_panel = evo_app.PanelServer()
         cache_dir = root / "webview"
         cache_dir.mkdir(parents=True)
         (cache_dir / "EBWebView.tmp").write_bytes(b"corrupt")
@@ -512,8 +515,9 @@ def blackscreen_and_shell_checks():
         to_cache = to_root / "webview"
         to_cache.mkdir(parents=True)
         (to_cache / "Cookies").write_bytes(b"login")
-        to_logs, to_spawns, to_shells = [], [], []
-        to_panel = evo_app.PanelServer(to_logs.append)
+        evo_log_list()
+        to_spawns, to_shells = [], []
+        to_panel = evo_app.PanelServer()
         q_timeout = queue.Queue()
         q_timeout.put(("webview2-timeout", "超过 25 秒未就绪"))
         with mock.patch.object(evo_app, "DATA_DIR", to_root), \
@@ -533,7 +537,7 @@ def blackscreen_and_shell_checks():
         for old_name in ("broken-20260101-000001", "broken-20260102-000001", "broken-20260103-000001"):
             (prune_dir / old_name).mkdir()
         (prune_dir / "EBWebView.dat").write_bytes(b"x")
-        evo_app._quarantine_webview_cache(prune_dir, lambda _m: None)
+        evo_app._quarantine_webview_cache(prune_dir)
         remaining_broken = sorted(p.name for p in prune_dir.iterdir() if p.is_dir() and p.name.startswith("broken-"))
         broken_capped_ok = len(remaining_broken) == evo_app.MAX_BROKEN_BACKUPS and "broken-20260101-000001" not in remaining_broken
 
@@ -792,7 +796,7 @@ def portable_download_checks():
             (q_cache / "runtime").mkdir(parents=True)
             (q_cache / "runtime" / "msedgewebview2.exe").write_bytes(b"mz")
             (q_cache / "EBWebView.tmp").write_bytes(b"corrupt")
-            evo_app._quarantine_webview_cache(q_cache, lambda _m: None)
+            evo_app._quarantine_webview_cache(q_cache)
             runtime_preserved_ok = (
                 (q_cache / "runtime" / "msedgewebview2.exe").is_file()
                 and not (q_cache / "EBWebView.tmp").exists()

@@ -173,6 +173,64 @@ def delete_account():
     return redirect(url_for("account.page"))
 
 
+@bp.post("/accounts/delete-name")
+def delete_player_name():
+    """删除单个游戏昵称 支持归并改名到同账号主昵称或连同对局彻底删除"""
+    account_id = request.form.get("account_id", type=int)
+    raw_key = (request.form.get("name_key") or "").strip()
+    mode = (request.form.get("mode") or "delete").strip()
+    target_name = (request.form.get("target_name") or "").strip()
+    if account_id is None or not raw_key or mode not in ("delete", "absorb"):
+        flash("没有删除：请求参数不完整", "error")
+        return redirect(url_for("account.page"))
+    if mode == "absorb" and not target_name:
+        flash("没有删除：请选择要归并到的目标昵称", "error")
+        return redirect(url_for("account.page"))
+
+    # 先查原始展示写法用于提示 避免去空格后可读性变差
+    norm_key = storage.name_key(raw_key)
+    display_label = raw_key
+    for acct in storage.accounts(db()):
+        if acct["id"] == account_id:
+            for one in acct["name_stats"]:
+                if storage.name_key(one["name"]) == norm_key:
+                    display_label = one["name"]
+                    break
+            break
+
+    res = game_accounts.remove_player_name(
+        db(), account_id, raw_key,
+        absorb_into=(target_name if mode == "absorb" else None),
+        db_path=db_path(),
+    )
+    if not res["ok"]:
+        flash(res["error"], "error")
+        return redirect(url_for("account.page"))
+
+    counts = res["counts"]
+    panel_recordings.stop_duo_alignment(reason="account_changed")
+    if res["mode"] == "absorb":
+        flash(
+            f"已将 {display_label} 的 {counts['matches']} 局归并到 {res['absorb_into']} 并移除旧昵称，下次同步时小程序也会更新",
+            "ok",
+        )
+    else:
+        shots = sum(screenshots.discard(db(), row, removing=True) for row in res["matches"])
+        shots += sum(
+            screenshots.discard(db(), {"match_id": -1, "evidence_path": row["evidence_path"]}, removing=True)
+            for row in res["deleted_rows"]
+        )
+        also = f"、{counts['lobby']} 次大厅段位" if counts["lobby"] else ""
+        shot_note = "和相关截图" if shots else ""
+        backup = res.get("backup")
+        backup_note = f"。删除前的数据备份在 {backup.name}" if backup else ""
+        flash(
+            f"已删除游戏昵称 {display_label}（含 {counts['matches']} 局对局{also}{shot_note}），下次同步时小程序也会更新{backup_note}",
+            "ok",
+        )
+    return redirect(url_for("account.page"))
+
+
 @bp.post("/accounts/merge")
 def merge_accounts():
     """把两个游戏账号档案合并为一个 支持 Steam 与 EA 跨端手动合二为一"""

@@ -504,7 +504,7 @@ def main():
         def abort(self):
             pass
 
-    mr = match_recording.MatchRecorder(log=lambda _m: None, account=lambda: snap_state[0])
+    mr = match_recording.MatchRecorder( account=lambda: snap_state[0])
     mr._background = lambda fn, _name: fn()
     mr.rec = _FakeRec()
     mr.genuine = True
@@ -592,7 +592,6 @@ def main():
     # MatchRecorder._finish 绝不将不同平台短摘要的 latest 合并进开录快照
     saved_mismatch = []
     mr2 = match_recording.MatchRecorder(
-        log=lambda _m: None,
         account=lambda: {"id": 9, "platform": "ea", "identity_short": "bbbbbbbbbbbb", "evo_db": "evo.db"},
     )
     mr2._background = lambda fn, _name: fn()

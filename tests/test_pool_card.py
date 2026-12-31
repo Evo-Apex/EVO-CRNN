@@ -11,6 +11,7 @@
 
 import re
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings
@@ -56,8 +57,8 @@ def leftover_checks():
     keep.write_text("别的文件", encoding="utf-8")
     app_settings.set_value("pool_test_keep", "留着")
 
-    logs = []
-    pool_leftovers.clean(logs.append)
+    logs = evo_log_list()
+    pool_leftovers.clean()
     out["没开过素材池：什么都不删，不写日志"] = not logs and app_settings.get("pool_test_keep") == "留着" and keep.exists()
 
     queue.mkdir(parents=True, exist_ok=True)
@@ -73,14 +74,14 @@ def leftover_checks():
 
     held = open(queue / "20261207_20000.jpg", "rb")  # 别的程序占着一个文件：这次删不完
     try:
-        logs = []
-        pool_leftovers.clean(logs.append)
+        logs = evo_log_list()
+        pool_leftovers.clean()
         out[f"有文件被占着：不报错，写一行下次再删（{logs}）"] = len(logs) == 1 and "下次启动再删" in logs[0]
     finally:
         held.close()
 
-    logs = []
-    found = pool_leftovers.clean(logs.append)
+    logs = evo_log_list()
+    found = pool_leftovers.clean()
     out[f"删掉没传的截图：pool_queue 整个没了，日志写了几张（{logs}）"] = (
         not queue.exists() and len(logs) == 1 and f"{found} 张" in logs[0] and 1 <= found <= 4)
     settings = app_settings.load()
@@ -89,8 +90,8 @@ def leftover_checks():
     out["别的文件、别的设置不碰"] = keep.exists() and settings.get("pool_test_keep") == "留着"
 
     before = app_settings.SETTINGS_PATH.stat().st_mtime_ns
-    logs = []
-    pool_leftovers.clean(logs.append)
+    logs = evo_log_list()
+    pool_leftovers.clean()
     out["删过以后再跑：什么都不做，不写日志、不写 settings.json"] = (
         not logs and app_settings.SETTINGS_PATH.stat().st_mtime_ns == before)
     keep.unlink()

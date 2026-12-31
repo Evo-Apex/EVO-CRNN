@@ -134,7 +134,7 @@ def today_refresh_checks():
         lobby("2026-12-03 05:00:00", 100)
         match_id = storage.insert_match(conn, {**previous_day, "ended_at": "2026-12-03 05:02:00", "rp_delta": None})
         check("今日 RP 刷新：新局入库、RP 缺失时只更新局数", 1, "—")
-        calibration.calibrate(conn, lobby("2026-12-03 05:03:00", 135), lambda _line: None)
+        calibration.calibrate(conn, lobby("2026-12-03 05:03:00", 135))
         check("今日 RP 刷新：同一局在回大厅补分后更新 RP", 1, "+35")
         storage.update_match(conn, match_id, {"rp_delta": 0})
         check("今日 RP 刷新：已读到的 0 RP 保留为数字", 1, "+0")

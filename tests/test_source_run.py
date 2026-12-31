@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import evo_app  # noqa: E402
@@ -115,11 +116,11 @@ def backup_checks(folder):
     older = [db.with_name(f"evo.db.bak-source-20200101-00000{i}") for i in range(6)]
     for path in older:
         path.write_bytes(b"old")
-    logs = []
+    logs = evo_log_list()
     with mock.patch.object(evo_app, "DB_PATH", db):
-        backup = evo_app.backup_before_source_run(logs.append)
+        backup = evo_app.backup_before_source_run()
     with mock.patch.object(evo_app, "DB_PATH", folder / "nothing" / "evo.db"):
-        nothing = evo_app.backup_before_source_run(logs.append)
+        nothing = evo_app.backup_before_source_run()
     left = sorted(db.parent.glob("evo.db.bak-source-*"))
     copy = sqlite3.connect(backup)
     try:

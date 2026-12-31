@@ -10,15 +10,17 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
+from _bootstrap import evo_log_list
 import fake_game  # 先设临时数据目录
 from fake_game import BLACK, load, report
 
+import layout
 import ocr
 import paths
 import storage
 from pack_heirloom import has_heirloom
-from pack_ocr import LineReader, Screen, compact_text, load_packs_config
-from pack_rewards import read_reward_currency, reward_lines
+from pack_ocr import LineReader, Screen, compact_text, load_packs_config, normalize_hdr_frame
+from pack_rewards import GRID_SEARCH, read_reward_currency, reward_grid, reward_lines
 from pack_vision import PackScreenDetector, find_button
 from pack_watcher import PackWatcher
 from ui_calibration.geometry import image_to_normalized, normalized_to_image
@@ -322,7 +324,7 @@ def saved_title_checks(out, folder):
     blank = BLACK[:1080, :1920]
     now = datetime(2026, 12, 11, 12)
     with closing(storage.connect(":memory:")) as conn:
-        watcher = PackWatcher(engine, conn, Mock(), folder=folder, log_path=folder / "saved-title.log", roi_resolver=resolver)
+        watcher = PackWatcher(engine, conn, folder=folder, log_path=folder / "saved-title.log", roi_resolver=resolver)
         for width, height in ((215, 1), (216, 1), (441, 2), (200, 4)):
             frame = blank.copy()
             frame[80:80 + height, 75:75 + width] = 255
@@ -497,9 +499,9 @@ def real_video_checks(out, folder):
             fps = cap.get(cv2.CAP_PROP_FPS)
             root = folder / name
             engine = ocr.LazyEngine(ocr.SMALL_CROP_PARAMS)
-            logs = []
+            logs = evo_log_list()
             with closing(storage.connect(root / "evo.db")) as conn:
-                watcher = PackWatcher(engine, conn, logs.append, folder=root / "receipts",
+                watcher = PackWatcher(engine, conn, folder=root / "receipts",
                                       log_path=root / "packs.log")
                 frame_number, due = 0, 0.0
                 while cap.grab():
@@ -547,9 +549,9 @@ def thin_crop_safety_checks(out, folder):
     # 模拟坏帧之后，后续正常选择页与奖励页仍能入库确认。
     now = datetime(2026, 12, 11, 18, 16)
     frame = BLACK[::4, ::4].copy()
-    logs = []
+    logs = evo_log_list()
     with closing(storage.connect(folder / "thin-safety.db")) as conn:
-        watcher = PackWatcher(engine, conn, logs.append, folder=folder / "thin-receipts",
+        watcher = PackWatcher(engine, conn, folder=folder / "thin-receipts",
                               log_path=folder / "thin-packs.log")
         watcher.detector.reader.read_suffixes("probe", np.full((1, 216, 3), 255, dtype=np.uint8))
         sequence = (
@@ -568,6 +570,281 @@ def thin_crop_safety_checks(out, folder):
         rows == [(1, "稀有", "confirmed")] and not logs)
 
 
+def hdr_and_six_row_checks(out):
+    # 3440×1440 真实分布未映射 HDR 发灰帧 含左侧暗角 p1=1 抬升暗底 p5=52 与 85~115 中灰背景及零星 255 光标亮点
+    hdr = np.full((1440, 3440, 3), 52, dtype=np.uint8)
+    hdr[:1000, :100] = 1
+    mid_gray = np.linspace(85, 115, 1600, dtype=np.uint8)[None, :, None]
+    hdr[400:1440, 1200:2800] = mid_gray
+    hdr[700:712, 1700:1712] = 255
+    for x in range(90, 420, 12):
+        hdr[76:124, x:x + 4] = (179, 179, 179)
+    hdr[1200:1204, 1712:2180] = (62, 92, 152)
+    hdr[1316:1320, 1740:2152] = (75, 80, 118)
+    hdr[1242:1272, 1910:2070] = (179, 179, 179)
+    hdr[1116:1132, 1870:2020] = (179, 179, 179)
+    blue_hdr = (118, 90, 65)
+    hdr[1078:1098, 1890:2010] = blue_hdr
+
+    # 带中灰背景 暗角 p1=1 与零星 255 光标的 HDR 长按帧和未悬停选择帧均能命中按钮且背景不泛白
+    hdr_mapped = normalize_hdr_frame(hdr)
+    hdr_btn = find_button(hdr)
+    unhovered = hdr.copy()
+    unhovered[1200:1204, 1712:2180] = (179, 179, 179)
+    unhovered[1316:1320, 1740:2152] = (179, 179, 179)
+    unhovered_btn = find_button(unhovered)
+    out["含暗角与中灰背景及光标亮点的未映射 HDR 帧触发归一化且不泛白并恢复橙边按钮"] = (
+        hdr_mapped is not hdr
+        and int(hdr_mapped[900, 2790, 0]) < load_packs_config()["button"]["white"]
+        and hdr_btn is not None and hdr_btn.orange
+        and abs(hdr_btn.top - 1200) <= 2 and abs(hdr_btn.bottom - 1316) <= 2
+        and unhovered_btn is not None and not unhovered_btn.orange
+        and abs(unhovered_btn.top - 1200) <= 2 and abs(unhovered_btn.bottom - 1316) <= 2)
+
+    # 21:9 带鱼屏左右各 440 px 纯黑黑边（像素值 0）时，有效画面区仍触发 HDR 归一化且黑边保持为 0
+    pillarboxed = hdr.copy()
+    pillarboxed[:, :440] = 0
+    pillarboxed[:, -440:] = 0
+    pillarboxed_mapped = normalize_hdr_frame(pillarboxed)
+    pillarboxed_btn = find_button(pillarboxed)
+    pillarboxed_bars_btn = find_button(pillarboxed, bars=(440 / 3440, 0.0, 440 / 3440, 0.0))
+    out["21:9 左右纯黑黑边的未映射 HDR 帧仍触发归一化并恢复橙边按钮"] = (
+        pillarboxed_mapped is not pillarboxed
+        and int(pillarboxed_mapped[1250, 1950, 0]) >= 250
+        and int(pillarboxed_mapped[720, 100].max()) == 0
+        and normalize_hdr_frame(pillarboxed_mapped) is pillarboxed_mapped
+        and pillarboxed_btn is not None and pillarboxed_btn.orange
+        and abs(pillarboxed_btn.top - 1200) <= 2 and abs(pillarboxed_btn.bottom - 1316) <= 2
+        and pillarboxed_bars_btn is not None and pillarboxed_bars_btn.orange
+        and abs(pillarboxed_bars_btn.top - 1200) <= 2 and abs(pillarboxed_bars_btn.bottom - 1316) <= 2)
+
+    detector = PackScreenDetector(Mock())
+    ocr_map = {
+        "open-button": "",
+        "hold-button": "按住打开",
+        "upgrade": "升级10个",
+        "type": "稀有",
+    }
+    with (patch.object(detector.reader, "read_suffixes", return_value=["开启组合包"]),
+          patch.object(detector.reader, "read", side_effect=lambda name, *_a, **_kw: ocr_map.get(name, ""))):
+        detected = detector.read(hdr)
+        btn_roi = detector.last_discovered_rois.get("pack_button")
+        type_roi = detector.last_discovered_rois.get("pack_type")
+        cal_btn_ok = btn_roi is not None and detector.verify_calibration_roi(hdr, "pack_button", btn_roi, detected)
+        cal_type_ok = type_roi is not None and detector.read_calibration_roi(hdr, "pack_type", type_roi) == "稀有"
+    out["未映射 HDR 发灰帧经 PackScreenDetector.read 与自动校准验框同步恢复标题、蓝箱型、长按橙边与数量"] = (
+        detected == Screen("chooser", 10, "稀有", holding=True)
+        and "pack_title" in detector.last_discovered_rois
+        and "pack_type" in detector.last_discovered_rois
+        and cal_btn_ok and cal_type_ok)
+
+    # 校验 HDR LUT 映射后纯白、蓝/金/红箱型颜色全部落回既有 SDR 阈值
+    cfg_colors = load_packs_config()["colors"]
+    gold_hdr = tuple(int(round(52 + ((c / 255.0) ** 2.2) * (179 - 52))) for c in (30, 185, 225))
+    red_hdr = tuple(int(round(52 + ((c / 255.0) ** 2.2) * (179 - 52))) for c in (45, 50, 215))
+    palette = np.full((600, 800, 3), 52, dtype=np.uint8)
+    palette[20:120, 20:120] = (179, 179, 179)
+    palette[20:120, 140:240] = blue_hdr
+    palette[20:120, 260:360] = gold_hdr
+    palette[20:120, 380:480] = red_hdr
+    mapped_palette = normalize_hdr_frame(palette)
+    hsv_palette = cv2.cvtColor(mapped_palette, cv2.COLOR_BGR2HSV)
+    out["HDR 归一化后纯白恢复至 >=250 且蓝/金/红箱型全部落入既有 HSV 阈值"] = (
+        hdr_mapped is not hdr
+        and int(mapped_palette[50, 50, 0]) >= 250
+        and cv2.inRange(hsv_palette[50:60, 170:180], tuple(cfg_colors["blue_purple"][0]),
+                        tuple(cfg_colors["blue_purple"][1])).all()
+        and cv2.inRange(hsv_palette[50:60, 290:300], tuple(cfg_colors["gold"][0]),
+                        tuple(cfg_colors["gold"][1])).all()
+        and cv2.inRange(hsv_palette[50:60, 410:420], tuple(cfg_colors["red"][0]),
+                        tuple(cfg_colors["red"][1])).all())
+
+    # 正常 SDR、极暗黑屏、高亮 SDR 与纯灰帧必须零拷贝原样透传
+    sdr_normal = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    sdr_normal[:540, :] = 12
+    sdr_normal[540:, :960] = 120
+    sdr_normal[540:, 960:] = 248
+    dark_cutscene = np.full((1080, 1920, 3), 12, dtype=np.uint8)
+    dark_cutscene[:100, :100] = 40
+    bright_sdr = np.full((1080, 1920, 3), 48, dtype=np.uint8)
+    bright_sdr[:200, :] = 245
+    flat_gray = np.full((1080, 1920, 3), 60, dtype=np.uint8)
+    out["正常 SDR 帧、暗场黑屏帧与纯灰帧经 HDR 门控直接零拷贝原样返回"] = (
+        normalize_hdr_frame(sdr_normal) is sdr_normal
+        and normalize_hdr_frame(dark_cutscene) is dark_cutscene
+        and normalize_hdr_frame(bright_sdr) is bright_sdr
+        and normalize_hdr_frame(flat_gray) is flat_gray
+        and normalize_hdr_frame(hdr_mapped) is hdr_mapped)
+
+    # 10 连开 6 行 30 格批量奖励合成帧（1920×1080）：第 6 行底边约 y=816，货币行位于其下方 y=828~900
+    six_row = BLACK[:1080, :1920].copy()
+    for row_idx in range(6):
+        y = 160 + row_idx * 112
+        for col_idx in range(5):
+            x = 60 + col_idx * 115
+            cv2.rectangle(six_row, (x, y), (x + 98, y + 96), (255, 255, 255), 2)
+    search_top = round(GRID_SEARCH[1] * 1080)
+    search_bottom = round(GRID_SEARCH[3] * 1080)
+    grid_area = six_row[search_top:search_bottom, :960]
+    found_grid = reward_grid(grid_area)
+    grid_bottom = search_top + found_grid[1] + found_grid[3] if found_grid is not None else 0
+    out["10 连开 6 行 30 格奖励图由 reward_grid 完整框出全部 6 行"] = (
+        found_grid is not None and grid_bottom >= 810 and found_grid[3] >= 640)
+
+    batch_detector = PackScreenDetector(Mock())
+    currency_called_y = []
+
+    def fake_currency(area, _reader, *_a, **_kw):
+        return 15 if area.size else None
+
+    with (patch.object(batch_detector, "scores", return_value={"batch": 0}),
+          patch.object(batch_detector, "_title", return_value="other"),
+          patch("pack_vision.read_reward_currency", side_effect=fake_currency)):
+        rois = batch_detector._batch_layout(six_row, (0, 0, 1920, 1080))
+        if "pack_reward_currency" in rois:
+            currency_called_y.append(rois["pack_reward_currency"][1])
+    out["6 行批量奖励经 _batch_layout 将货币框落在第 6 行下方货币区"] = (
+        "pack_reward_grid" in rois and "pack_reward_currency" in rois
+        and rois["pack_reward_grid"][1] + rois["pack_reward_grid"][3] >= 812
+        and bool(currency_called_y) and 812 <= currency_called_y[0] <= 845)
+
+
+def line_reader_cache_checks(out):
+    def render_line(text, width=260, height=38, color=(235, 235, 235)):
+        canvas = np.zeros((height, width, 3), dtype=np.uint8)
+        cv2.putText(canvas, text, (8, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2, cv2.LINE_AA)
+        return canvas
+
+    rem_19 = render_line("19 REMAINING", color=(40, 100, 220))
+    rem_18 = render_line("18 REMAINING", color=(40, 100, 220))
+    engine = Mock(side_effect=[
+        SimpleNamespace(txts=("19 REMAINING",), scores=(0.99,)),
+        SimpleNamespace(txts=("18 REMAINING",), scores=(0.99,)),
+    ])
+    reader = LineReader(engine)
+    first = reader.read("remaining", rem_19, keep_spaces=True)
+    second = reader.read("remaining", rem_18, keep_spaces=True)
+    out["单数字变化 19 REMAINING -> 18 REMAINING 打破缓存并重新调用 OCR"] = (
+        (first, second) == ("19 REMAINING", "18 REMAINING") and engine.call_count == 2)
+
+    open_18 = render_line("OPEN 18 PACKS")
+    open_19 = render_line("OPEN 19 PACKS")
+    engine = Mock(side_effect=[
+        SimpleNamespace(txts=("OPEN 18 PACKS",), scores=(0.99,)),
+        SimpleNamespace(txts=("OPEN 19 PACKS",), scores=(0.99,)),
+    ])
+    reader = LineReader(engine)
+    first = reader.read("open-button", open_18, keep_spaces=True)
+    second = reader.read("open-button", open_19, keep_spaces=True)
+    out["单数字变化 OPEN 18 PACKS -> OPEN 19 PACKS 打破缓存并重新调用 OCR"] = (
+        (first, second) == ("OPEN 18 PACKS", "OPEN 19 PACKS") and engine.call_count == 2)
+
+    # 静止帧与低幅噪点帧仍命中缓存 宽度变化时重跑 OCR
+    noisy = np.clip(open_19.astype(np.int16) + 12, 0, 255).astype(np.uint8)
+    wider = render_line("OPEN 19 PACKS", width=300)
+    engine = Mock(return_value=SimpleNamespace(txts=("OPEN 19 PACKS",), scores=(0.99,)))
+    reader = LineReader(engine)
+    initial = reader.read("open-button", open_19, keep_spaces=True)
+    same = reader.read("open-button", open_19.copy(), keep_spaces=True)
+    jitter = reader.read("open-button", noisy, keep_spaces=True)
+    hits_before_resize = engine.call_count
+    resized = reader.read("open-button", wider, keep_spaces=True)
+    out["完全静止帧与低幅噪点帧命中缓存不重复调用 OCR，宽度变化时失效缓存"] = (
+        initial == same == jitter == resized == "OPEN 19 PACKS"
+        and hits_before_resize == 1 and engine.call_count == 2)
+
+
+def ultrawide_layout_mapping_checks(out):
+    """验证带鱼屏（拉伸、左右黑边、原生 32:9）经 layout.Mapping 后的开箱识别与坐标回映。"""
+    # 1. 16:9 全屏拉伸至 32:9（5120×1440，2.0× 横向拉伸）与 21:9（3440×1440）
+    base_16x9 = BLACK.copy()
+    base_16x9[1200:1204, 1272:1740] = (225, 225, 225)
+    base_16x9[1316:1320, 1300:1712] = (138, 136, 152)
+    base_16x9[1090:1110, 1420:1540] = (200, 80, 70)
+    stretched_32x9 = cv2.resize(base_16x9, (5120, 1440), interpolation=cv2.INTER_LINEAR)
+    raw_btn = find_button(stretched_32x9)
+    mapped_btn = find_button(stretched_32x9, aspect=16 / 9)
+    detector = PackScreenDetector(Mock())
+    texts = {"open-button": "开启2个", "type": "稀有"}
+    with patch.object(detector.reader, "read", side_effect=lambda name, *_a, **_kw: texts.get(name, "")):
+        chosen = detector.read(stretched_32x9, aspect=16 / 9)
+        btn_roi = detector.last_discovered_rois.get("pack_button")
+    out["16:9 拉伸至 32:9（2.0×）按 layout.Mapping 找回开启按钮并映射回原图坐标"] = (
+        (raw_btn is None or raw_btn.right < 3200) and mapped_btn is not None
+        and abs(mapped_btn.left - 2544) <= 6 and abs(mapped_btn.right - 3480) <= 6
+        and abs(mapped_btn.top - 1200) <= 2 and abs(mapped_btn.bottom - 1316) <= 2
+        and chosen == Screen("chooser", 2, "稀有")
+        and btn_roi is not None and abs(btn_roi[0] - 2544) <= 6 and abs(btn_roi[2] - 936) <= 12)
+
+    # 2. 4:3 全屏拉伸至 21:9（3440×1440，1.79× 横向拉伸，超出旧搜索区右界）
+    base_4x3 = np.zeros((1440, 1920, 3), dtype=np.uint8)
+    base_4x3[1200:1204, 952:1360] = (225, 225, 225)
+    base_4x3[1316:1320, 976:1336] = (138, 136, 152)
+    stretched_4x3 = cv2.resize(base_4x3, (3440, 1440), interpolation=cv2.INTER_LINEAR)
+    raw_4x3 = find_button(stretched_4x3)
+    btn_4x3 = find_button(stretched_4x3, aspect=4 / 3)
+    out["4:3 拉伸至 21:9（1.79×）按 game_aspect 还原后正常定位开启按钮"] = (
+        (raw_4x3 is None or raw_4x3.right < 2300) and btn_4x3 is not None
+        and abs(btn_4x3.left - round(952 * 3440 / 1920)) <= 6
+        and abs(btn_4x3.right - round(1360 * 3440 / 1920)) <= 6)
+
+    # 3. 21:9 显示器左右黑边（3440×1440 中间 2560×1440 16:9）+ 全局 layout 透传 + 几何变化失效缓存
+    single_16x9 = BLACK.copy()
+    for top, count, color in ((1240, 9, (240, 240, 240)), (1265, 7, (40, 100, 220))):
+        for start in range(1270, 1270 + count * 18, 18):
+            single_16x9[top:top + 15, start:start + 11] = color
+    cv2.putText(single_16x9, "5", (1195, 1282), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 4)
+    pillarboxed = cv2.copyMakeBorder(single_16x9, 0, 0, 440, 440, cv2.BORDER_CONSTANT)
+    bars_21x9 = (440 / 3440, 0.0, 440 / 3440, 0.0)
+    detector = PackScreenDetector(Mock())
+    single_texts = {"remaining": "剩余数", "apex": "APEX组合包", "single-remaining": "5"}
+    old_bars, old_aspect = layout.bars(), layout.game_aspect()
+    try:
+        layout.set_bars(bars_21x9)
+        layout.set_game_aspect(None)
+        with patch.object(detector.reader, "read", side_effect=lambda name, *_a, **_kw: single_texts.get(name, "")):
+            found_single = detector.read(pillarboxed)
+            anchor_roi = detector.last_discovered_rois.get("pack_single_anchor")
+            cached_anchor = detector._last_single_anchor
+        # 切换黑边几何后必须清空旧单包锚点缓存
+        layout.set_bars(None)
+        detector.read(np.zeros_like(pillarboxed))
+        cleared_after_bars_change = detector._last_single_anchor is None
+    finally:
+        layout.set_bars(old_bars)
+        layout.set_game_aspect(old_aspect)
+    out["21:9 左右黑边在无校准器时仍吃全局 layout.bars，单包识别与原图坐标回映及缓存失效正常"] = (
+        found_single == Screen("single", remaining=5, single_label="APEX组合包")
+        and anchor_roi is not None and anchor_roi[0] >= 440 + 1260
+        and cached_anchor == anchor_roi and cleared_after_bars_change)
+
+    # 4. 原生 32:9（5120×1440）：单包默认锚点居中、批量 5 列格子不被 32:9 稀释、右侧传家宝横幅可识别
+    frame_32x9 = np.zeros((1440, 5120, 3), dtype=np.uint8)
+    detector = PackScreenDetector(Mock())
+    anchor_32 = detector._single_anchor(frame_32x9, None)
+    # 在居中 16:9 安全区（x0=1280, w=2560）左侧摆出 5 列等距奖励格与底部货币行
+    grid_32x9 = frame_32x9.copy()
+    for row in range(2):
+        for col in range(5):
+            x = 1280 + 110 + col * 190
+            y = 260 + row * 190
+            cv2.rectangle(grid_32x9, (x, y), (x + 150, y + 150), (220, 220, 220), 2)
+    with patch.object(detector, "_read_calibration_roi_in_view",
+                      side_effect=lambda _f, name, _r: "100" if name == "pack_reward_currency" else None):
+        layout_32 = detector._batch_layout(grid_32x9, (0, 0, 5120, 1440))
+    heirloom_32x9 = frame_32x9.copy()
+    heirloom_32x9[1253:1382, 4460:5060] = (50, 35, 185)
+    cv2.putText(heirloom_32x9, "HEIRLOOM SHARDS", (4540, 1325), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 3)
+    reader = Mock()
+    reader.read.return_value = "传家宝碎片"
+    out["原生 32:9 单包锚点居中安全区，批量五列格子与右侧神话横幅不被整屏宽度稀释"] = (
+        anchor_32 == (2506, 1234, 179, 61)
+        and "pack_reward_grid" in layout_32 and "pack_reward_currency" in layout_32
+        and 1280 <= layout_32["pack_reward_grid"][0] <= 1450
+        and has_heirloom(heirloom_32x9, "batch", reader, load_packs_config())
+        and reader.read.call_args.args[0][:3] == ("heirloom", "batch", "edge"))
+
+
 def main():
     print("开箱视觉、单行 OCR 和传家宝识别")
     out = {}
@@ -579,6 +856,9 @@ def main():
     currency_checks(out)
     reward_calibration_checks(out)
     thin_crop_safety_checks(out, folder)
+    hdr_and_six_row_checks(out)
+    line_reader_cache_checks(out)
+    ultrawide_layout_mapping_checks(out)
     real_sample_checks(out)
     real_reward_checks(out)
     real_video_checks(out, folder)

@@ -28,7 +28,7 @@ from datetime import date
 from pathlib import Path
 
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
-from _bootstrap import join_thread, wait_until
+from _bootstrap import evo_log_list, join_thread, wait_until
 
 import app_settings
 import evo_app
@@ -407,7 +407,7 @@ def changelog_checks(out):
 
 def window_checks(out):
     """托盘新开窗口时让第一页弹公告卡片；只待在托盘、窗口已经开着（调到前面）时不弹。不真的开窗口。"""
-    server = evo_app.PanelServer(lambda *_: None)
+    server = evo_app.PanelServer()
     server._start_server = lambda: "http://127.0.0.1:1/"
     saved, opened = (evo_app.webview2.available, evo_app.webbrowser.open, evo_app.app_shell.launch_app_window), []
     notice_center.take_open_request()
@@ -441,11 +441,11 @@ def tray_checks(out, base):
                 one(nid="t-seen", level="important", text="卡片里看过了")])
     saved = evo_app.NOTICE_EVERY, evo_app.NOTICE_AGAIN, evo_app.NOTICE_GAME_WAIT
     evo_app.NOTICE_EVERY, evo_app.NOTICE_AGAIN, evo_app.NOTICE_GAME_WAIT = 30, 2.5, 0.2
-    notes, logs, playing, stop = [], [], [True], threading.Event()
+    notes, logs, playing, stop = [], evo_log_list(), [True], threading.Event()
     Handler.requests.clear()
     notice_check.wake.clear()
     try:
-        evo_app.start_notice_checker(logs.append, lambda text, title: notes.append((title, text)), stop,
+        evo_app.start_notice_checker(lambda text, title: notes.append((title, text)), stop,
                                      lambda: playing[0], first_delay=0)
         wait_until(lambda: len(Handler.requests) >= 1 and len(logs) >= 1, timeout=5.0)
         time.sleep(0.25)
@@ -492,7 +492,7 @@ def tray_error_checks(out):
     serve("/cos/notice.json", [one(nid="t-imp2", level="important", text="重要：写不进设置")])
     saved, real = evo_app.NOTICE_ERROR_WAIT, notice_check.mark_notified
     evo_app.NOTICE_ERROR_WAIT = 0.1
-    notes, logs, stop = [], [], threading.Event()
+    notes, logs, stop = [], evo_log_list(), threading.Event()
 
     def refuse(nid):
         raise PermissionError(13, "拒绝访问。", "settings.json")
@@ -500,7 +500,7 @@ def tray_error_checks(out):
     notice_check.mark_notified = refuse
     notice_check.wake.clear()
     try:
-        evo_app.start_notice_checker(logs.append, lambda text, title: notes.append((title, text)), stop,
+        evo_app.start_notice_checker(lambda text, title: notes.append((title, text)), stop,
                                      lambda: False, first_delay=0)
         wait_until(lambda: len(notes) >= 1 and any(line.startswith("公告：检查时出错") for line in logs), timeout=5.0)
         time.sleep(0.35)

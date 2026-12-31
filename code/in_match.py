@@ -24,6 +24,7 @@ from collections import deque
 from datetime import timedelta
 
 import modes
+from evo_log import EVO_LOGI, EVO_LOGW
 from hud import TOP_FIELDS, TOP_LABELS
 from post_match import HUD_STALE_SECONDS
 from storage import name_key
@@ -53,14 +54,14 @@ BADGE_BACKOFF_STEPS = (2.0, 4.0, 8.0, 16.0, 30.0, 60.0)  # 模式圆标持续未
 class InMatchWatcher:
     VOTES = 2  # 同一个传奇认出这么多次才算数
 
-    def __init__(self, hud, post, log, name_cfg, save=None, keep_all=lambda: False, weapons=None,
+    def __init__(self, hud, post, name_cfg, save=None, keep_all=lambda: False, weapons=None,
                  before_hand_over=None, before_next_match=None):
         """save(截图, 文件名)：存一张截图（记录程序的截图文件夹）；keep_all()：现在是不是"保留全部截图"。
         保留全部截图时（用源码运行时永远是），一局结束时存下最后一张自己的界面（hud_时间_last.png），用来校准对局中的区域。
         weapons：武器识别（weapons.WeaponDetector，不给就新建一个：读 config/weapons.json 和参照图）。
         before_hand_over()：把数据交给 PostMatch 之前先调用（记录程序用它读总结页上先留着的队友，好和对局中认出的对上）。
         before_next_match()：确认前一局结束、下一局启用前调用，用于清理或校准上一局的 HUD 缓冲。"""
-        self.hud, self.post, self.log = hud, post, log
+        self.hud, self.post = hud, post
         self.before_hand_over = before_hand_over
         self.before_next_match = before_next_match
         self.weapons = WeaponTimer(weapons or WeaponDetector())
@@ -158,6 +159,9 @@ class InMatchWatcher:
             if stale_end and screen != "lobby":
                 # 此处有意为之 仅在旧局超窗交接后推进 done_at 避免新局结算页期间偶发误认 HUD 立即触发 finish
                 self.done_at = now
+            if not self.done:
+                # 未进局即离开开局阶段时清零开局标记 避免后续靶场误判为正式对局
+                self.saw_start = False
             self.active = self.spectator_view = False
             return
         if screen is not None:
@@ -207,7 +211,7 @@ class InMatchWatcher:
                         if (prev_ending == "eliminated" and elim is not None and prev_done_at is not None
                                 and prev_done_at - timedelta(seconds=2) <= elim[2] <= now):
                             self.post.elim = None
-                        self.log(f"[{now:%H:%M:%S}] 对局中：连续看到自己界面，撤销误判的对局结束，恢复记录")
+                        EVO_LOGI("in_match", "对局中：连续看到自己界面，撤销误判的对局结束，恢复记录")
                     else:
                         return
                 else:
@@ -227,7 +231,7 @@ class InMatchWatcher:
             # 战绩和录像共用本局开局横幅对应的区域。没看到开局时不继承上一局。
             self.hud.match_mode = getattr(self.post, "info", {}).get("mode") if self.saw_start else None
             self.started = now
-            self.log(f"[{now:%H:%M:%S}] 对局中：看到自己的界面，开始记录右上角")
+            EVO_LOGI("in_match", "对局中：看到自己的界面，开始记录右上角")
         self.active = True
         checked_weapon = self.hud.knocked(frame)
         if checked_weapon:
@@ -241,7 +245,7 @@ class InMatchWatcher:
             if target == STATE_KNOCKED:
                 self._knocks += 1
             self.state, self.state_at = target, now
-            self.log(f"[{now:%H:%M:%S}] 对局中：成盒 → {target}（被复活了，继续记录）")
+            EVO_LOGI("in_match", f"对局中：成盒 → {target}（被复活了，继续记录）")
         elif self.state in (STATE_ALIVE, STATE_KNOCKED) and target != self.state:
             # 此处有意为之 仅对存活与倒地互切要求连续帧确认 首帧立判且成盒复活不延迟
             if self._pending_state == target:
@@ -289,6 +293,8 @@ class InMatchWatcher:
         if self.pending:
             self._end(now, "stop")
         self._hand_over(now)
+        if not self.done:
+            self.saw_start = False
         self.active = False
 
     def _set_state(self, state, now):
@@ -312,10 +318,10 @@ class InMatchWatcher:
                     extra = ""
                     if dur is not None:
                         extra = f"（持续 {dur:.1f} 秒）" if dur < 10 else f"（持续 {dur:.0f} 秒）"
-                    self.log(f"[{now:%H:%M:%S}] 对局中：{prev or '开始'} → {state}{extra}")
+                    EVO_LOGI("in_match", f"对局中：{prev or '开始'} → {state}{extra}")
                     if short_flap and len(self._short_knock_times) >= KNOCK_FLAP_LIMIT:
                         self._knock_muted = True
-                        self.log(f"[{now:%H:%M:%S}] ⚠ 对局中：倒地判定异常抖动（{KNOCK_FLAP_WINDOW / 60:.0f} 分钟内 "
+                        EVO_LOGW("in_match", f"⚠ 对局中：倒地判定异常抖动（{KNOCK_FLAP_WINDOW / 60:.0f} 分钟内 "
                                  f"{len(self._short_knock_times)} 次不足 {SHORT_KNOCK_SECONDS:g} 秒的倒地/起身，"
                                  "多为左下角偏红误判，本局后续存活↔倒地改为局末汇总）")
             self.state, self.state_at = state, now
@@ -473,7 +479,7 @@ class InMatchWatcher:
         ended, end = self.done_at, self.ending
         self.ending = None
         if not self.saw_start and end not in END_SCREENS:
-            self.log(f"[{ended:%H:%M:%S}] 对局中的数据不记：没看到开局画面，也没看到结算画面（可能是靶场）")
+            EVO_LOGI("in_match", "对局中的数据不记：没看到开局画面，也没看到结算画面（可能是靶场）")
             self._hud_replay = None
             return
         if self.post.player_name is None:
@@ -505,14 +511,14 @@ class InMatchWatcher:
             stat_bits.append(f"折叠抖动日志 {self._knock_suppressed} 条")
         state_extra = f"（{'、'.join(stat_bits)}）" if stat_bits else ""
         summary_lines = [
-            f"[{now:%H:%M:%S}] 对局中的数据（{ended:%H:%M:%S} 结束，{_END_TEXT.get(end, end)}）："
+            f"对局中的数据（{_END_TEXT.get(end, end)}）："
             f"右上角最后读到 {top}｜自己最后是{self.state or '-'}{state_extra}｜"
             f"队友 {mate_text}｜武器 {self._weapon_text(weapons)}"
         ]
         if last_one:
             watched = "、".join(self.hud.legends.name(k) for k in self.spectated)
             summary_lines.append(f"           成盒以后观战的是 {watched}，不是队友：自己是小队最后一个被淘汰的，右上角最后的名次、RP 就是最终的")
-        self.log("\n".join(summary_lines))
+        EVO_LOGI("in_match", "\n".join(summary_lines))
         hud_modes = set()
         if self.badge_votes >= self.VOTES:
             hud_modes.add(self.badge_mode)
@@ -526,12 +532,12 @@ class InMatchWatcher:
             "weapons": weapons,
         })
         if self._hud_replay is not None:
-            self.log("已用刚保存的对局界面校准重读首局末帧数据并补录本局战绩")
+            EVO_LOGI("in_match", "已用刚保存的对局界面校准重读首局末帧数据并补录本局战绩")
             self._hud_replay = None
         if self.last_frame is not None:
             name = f"hud_{ended:%H%M%S}_last.png"
             self.save(self.last_frame, name)
-            self.log(f"           保留全部截图：存下最后一张自己的界面（{name}），用来核对右上角、队友的区域")
+            EVO_LOGI("in_match", f"           保留全部截图：存下最后一张自己的界面（{name}），用来核对右上角、队友的区域")
         self.tops.clear()  # 读完就放掉，省内存
         self.own_names, self.mate_names, self.mate_early, self.last_frame = [], [[], []], [[], []], None
 

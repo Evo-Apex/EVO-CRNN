@@ -9,7 +9,8 @@ import numpy as np
 from pack_ocr import compact_text, trim_line, white_pixels
 
 # 奖励页探测范围以有效画面为基准，格子用边框和等距排列定位。
-GRID_SEARCH = (0.0, 0.125, 0.5, 0.52)
+GRID_SEARCH = (0.0, 0.125, 0.5, 0.80)
+_MAX_GRID_ROWS = 6
 ITEM_SEARCH = (0.65, 0.82, 0.985, 0.977)
 CURRENCY_LABELS = ("奖励货币", "獎勵貨幣", "REWARDCURRENCY")
 _CURRENCY_AMOUNT = r"[：:+×X]*(\d{1,3}(?:,\d{3})+|\d+)"
@@ -54,17 +55,27 @@ def reward_grid(area):
         x, y, w, h = row[0]
         height_pitch = pitch * h / w
         aligned = {0: row}
-        for offset in (-2, -1, 1, 2):
-            matches = [min((box for box in tiles if abs(box[0] - left) <= w * 0.13
-                            and abs(box[1] - y - offset * height_pitch) <= h * 0.22
-                            and abs(box[2] - w) <= w * 0.19 and abs(box[3] - h) <= h * 0.19),
-                           key=lambda box: abs(box[1] - y - offset * height_pitch), default=None)
-                       for left, *_ in row]
-            found = tuple(box for box in matches if box is not None)
-            if len(found) >= 3 or (offset > 0 and matches[0] is not None):
+        for direction in (-1, 1):
+            prev_y = y
+            step_y = height_pitch
+            for step in range(1, _MAX_GRID_ROWS):
+                offset = direction * step
+                target_y = prev_y + direction * step_y
+                matches = [min((box for box in tiles if abs(box[0] - left) <= w * 0.13
+                                and abs(box[1] - target_y) <= h * 0.22
+                                and abs(box[2] - w) <= w * 0.19 and abs(box[3] - h) <= h * 0.19),
+                               key=lambda box: abs(box[1] - target_y), default=None)
+                           for left, *_ in row]
+                found = tuple(box for box in matches if box is not None)
+                if len(found) < 3 and not (offset > 0 and matches[0] is not None):
+                    break
                 aligned[offset] = found
-        for start in (-2, -1, 0):
-            for end in range(0, start + 3):
+                found_y = median(box[1] for box in found)
+                # 此处有意为之 逐行更新纵向行距 消除 6 行累计偏移
+                step_y = abs(found_y - prev_y)
+                prev_y = found_y
+        for start in range(-(_MAX_GRID_ROWS - 1), 1):
+            for end in range(0, start + _MAX_GRID_ROWS):
                 if not all(offset in aligned for offset in range(start, end + 1)):
                     continue
                 candidate = tuple(box for offset in range(start, end + 1) for box in aligned[offset])

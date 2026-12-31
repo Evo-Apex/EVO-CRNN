@@ -22,6 +22,7 @@ import net_route
 import update_check
 import update_patch
 from update_common import UpdateError, write_json
+from evo_log import EVO_LOGI
 
 CHUNK = 256 * 1024
 READ_TIMEOUT = 20  # 秒：下载时这么久收不到数据就算这条线路断了（有别的线路时换过去）
@@ -69,7 +70,7 @@ def kept_path(update_dir, info, version):
     return update_dir / f"{KEPT_PREFIX}{version}-{info['sha256'][:16]}.zip"
 
 
-def reuse_kept(update_dir, info, path, version, log):
+def reuse_kept(update_dir, info, path, version):
     """有留着的那份、大小和 SHA-256 都对：挪成 path（这次的下载文件）返回 True。对不上就删掉；挪不动就照常下载。"""
     kept = kept_path(update_dir, info, version)
     if not kept.is_file():
@@ -79,9 +80,9 @@ def reuse_kept(update_dir, info, path, version, log):
             os.replace(kept, path)
             return True
         kept.unlink()
-        log(f"留着的 {kept.name} 对不上，删掉、重新下载")
+        EVO_LOGI("update_download", f"留着的 {kept.name} 对不上，删掉、重新下载")
     except OSError as e:
-        log(f"留着的 {kept.name} 用不了（{short_error(e)}），重新下载")
+        EVO_LOGI("update_download", f"留着的 {kept.name} 用不了（{short_error(e)}），重新下载")
     return False
 
 
@@ -137,19 +138,19 @@ def extract(zip_path, target, version):
         raise
 
 
-def unpack(update_dir, build, part, info, version, log):
+def unpack(update_dir, build, part, info, version):
     """解压 / 拼出新版本（build()）。写文件时出错：留着下载好、核对过的包（part），玩家点"重试"只重新解压；
     被占着（多半是杀毒软件在检查刚解压的文件）时给玩家看的原因写清楚（LOCKED_TEXT）。"""
     try:
         return build()
     except OSError as e:
-        log(f"解压没成：{short_error(e)}")
+        EVO_LOGI("update_download", f"解压没成：{short_error(e)}")
         kept = kept_path(update_dir, info, version)
         try:
             os.replace(part, kept)
-            log(f"下载好的包留着（{kept.name}），重试时不用重新下载")
+            EVO_LOGI("update_download", f"下载好的包留着（{kept.name}），重试时不用重新下载")
         except OSError as keep_error:
-            log(f"下载好的包没能留下（{short_error(keep_error)}），重试时要重新下载")
+            EVO_LOGI("update_download", f"下载好的包没能留下（{short_error(keep_error)}），重试时要重新下载")
         if isinstance(e, PermissionError):
             raise UpdateError(LOCKED_TEXT) from e
         raise
@@ -222,7 +223,7 @@ def next_line(lines, current):
     return current if any(line is current for line in left) else None
 
 
-def check_response(line, response, part, log):
+def check_response(line, response, part):
     """服务器回的是不是要的那一段：接着下时应该是 206、从 part.done 开始；回 200 就是整个文件（从头下）。
     文件的总大小要和 latest.json 写的一样。"""
     wrong_size = "下载服务器上的安装包大小不对，请稍后再试，或者去官网下载"
@@ -235,7 +236,7 @@ def check_response(line, response, part, log):
         if length.isdigit() and int(length) != part.size:
             raise _LineFailed(wrong_size)
         if part.done:
-            log(f"{line['host']} 不支持接着下，从头下")
+            EVO_LOGI("update_download", f"{line['host']} 不支持接着下，从头下")
             part.restart()
     else:
         raise _LineFailed(f"下载服务器的回应不对（HTTP {response.status}），请稍后再试，或者去官网下载")
@@ -275,7 +276,6 @@ def pull(
     can_switch,
     *,
     app_version,
-    log,
     speed_window=SPEED_WINDOW,
     min_speed=MIN_SPEED,
     check_redirect=None,
@@ -287,7 +287,7 @@ def pull(
     request = urllib.request.Request(line["url"], headers=headers)
     guard = check_redirect or update_check.safe_redirect
     with net_route.urlopen(request, timeout=READ_TIMEOUT, check_redirect=guard) as response:  # 此处有意为之 补丁与安装包不在 HK_PATHS 只走直连与 IPv4 回退
-        check_response(line, response, part, log)
+        check_response(line, response, part)
         window, got = time.monotonic(), 0
         while block := response.read(CHUNK):
             if part.cancel.is_set():
@@ -309,7 +309,6 @@ def fetch(
     part,
     *,
     app_version,
-    log,
     on_mirror,
     speed_window=SPEED_WINDOW,
     min_speed=MIN_SPEED,
@@ -327,7 +326,7 @@ def fetch(
         if line is not None:
             why = f"太慢（{speed_text(error.speed)}）" if isinstance(error, _TooSlow) else f"出错（{short_error(error)}）"
             where = "等一下再试，接着下" if following is line else f"换到 {following['host']} 接着下"
-            log(f"{line['host']} {why}，已下 {part.done / 2**20:.0f} / {part.size / 2**20:.0f} MB，{where}")
+            EVO_LOGI("update_download", f"{line['host']} {why}，已下 {part.done / 2**20:.0f} / {part.size / 2**20:.0f} MB，{where}")
             if following is line and part.cancel.wait(retry_pause):
                 raise _Cancelled
         line = following
@@ -339,7 +338,6 @@ def fetch(
                 part,
                 lambda: any(other is not line and other["turns"] < MAX_TURNS for other in lines),
                 app_version=app_version,
-                log=log,
                 speed_window=speed_window,
                 min_speed=min_speed,
                 check_redirect=check_redirect,
@@ -364,7 +362,6 @@ def download_file(
     version,
     *,
     app_version,
-    log,
     on_progress,
     on_mirror,
     speed_window=SPEED_WINDOW,
@@ -374,20 +371,19 @@ def download_file(
 ):
     """用各条线路（info 的 mirrors 和 url）把这个文件下载到 path，核对大小和 SHA-256。
     上次下载好了、只是没解压成（_update 里有留着的那份）：核对一遍直接拿来用，不再下载。"""
-    if reuse_kept(update_dir, info, path, version, log):
+    if reuse_kept(update_dir, info, path, version):
         on_progress(info["size"])
-        log(f"{what}上次已经下载好了（只是没解压成），这次直接用，不再重新下载")
+        EVO_LOGI("update_download", f"{what}上次已经下载好了（只是没解压成），这次直接用，不再重新下载")
         return
     started = time.monotonic()
     urls = [*info.get("mirrors", []), info["url"]]  # 先国内线路（COS），再 dl.evotracker.cn
-    log(f"开始下载 {what}（{size_text(info['size'])}），线路：{'、'.join(map(host, urls))}")
+    EVO_LOGI("update_download", f"开始下载 {what}（{size_text(info['size'])}），线路：{'、'.join(map(host, urls))}")
     with open(path, "wb") as f:
         progress = Part(f, info["size"], cancel, on_progress)
         fetch(
             urls,
             progress,
             app_version=app_version,
-            log=log,
             on_mirror=on_mirror,
             speed_window=speed_window,
             min_speed=min_speed,
@@ -397,7 +393,7 @@ def download_file(
     if progress.done != info["size"] or progress.digest.hexdigest() != info["sha256"]:
         raise UpdateError("下载的文件不完整或被改动过（SHA-256 对不上），请重试")
     seconds = max(time.monotonic() - started, 0.001)
-    log(f"{what}下载好了，用时 {seconds:.0f} 秒（平均 {speed_text(info['size'] / seconds)}）")
+    EVO_LOGI("update_download", f"{what}下载好了，用时 {seconds:.0f} 秒（平均 {speed_text(info['size'] / seconds)}）")
 
 
 def patch_update(
@@ -410,7 +406,6 @@ def patch_update(
     full_size,
     task,
     *,
-    log,
     set_job,
     speed_window=SPEED_WINDOW,
     min_speed=MIN_SPEED,
@@ -418,7 +413,7 @@ def patch_update(
 ):
     """用补丁包更新：下载、核对，照补丁包里的清单拼出完整的新版本（_update/<版本号>/Evo/），写 ready.json。
     补丁包用不了（服务器上没有、本机的文件对不上……）时抛出 update_patch.Unusable，什么也不留。"""
-    log(f"有从 {app_version} 升上来的补丁包，只下载变了的文件（完整的安装包是 {size_text(full_size)}）")
+    EVO_LOGI("update_download", f"有从 {app_version} 升上来的补丁包，只下载变了的文件（完整的安装包是 {size_text(full_size)}）")
     try:
         download_file(
             update_dir,
@@ -428,7 +423,6 @@ def patch_update(
             task.cancel,
             version,
             app_version=app_version,
-            log=log,
             on_progress=lambda done: set_job(task, done=done),
             on_mirror=lambda mirror: set_job(task, mirror=mirror),
             speed_window=speed_window,
@@ -446,14 +440,13 @@ def patch_update(
         path,
         patch,
         version,
-        log,
     )
-    log(f"用补丁包拼好了 {version}：补丁包里的 {took} 个文件，加上现在的程序里没变的 {copied} 个，都核对过")
+    EVO_LOGI("update_download", f"用补丁包拼好了 {version}：补丁包里的 {took} 个文件，加上现在的程序里没变的 {copied} 个，都核对过")
 
 
-def mirror_package(version, key, log):
+def mirror_package(version, key):
     """问 Mirror酱 要 version 的下载信息 {"url", "sha256", "size", "update_type"}；问不到抛出 UpdateError（原因给玩家看）。"""
-    log("国内渠道：向 Mirror酱 要下载地址")
+    EVO_LOGI("update_download", "国内渠道：向 Mirror酱 要下载地址")
     try:
         answer = mirrorchyan.latest(key, timeout=update_check.TIMEOUT)
     except mirrorchyan.MirrorError as e:
@@ -464,7 +457,7 @@ def mirror_package(version, key, log):
         raise UpdateError("Mirror酱 没有给下载地址，请稍后再试")
     package = answer["download"]
     kind = "增量包" if package["update_type"] == "incremental" else "完整安装包"
-    log(f"Mirror酱 给的是{kind}（{size_text(package['size'])}）")
+    EVO_LOGI("update_download", f"Mirror酱 给的是{kind}（{size_text(package['size'])}）")
     return package
 
 
@@ -476,7 +469,6 @@ def mirror_get(
     task,
     *,
     app_version,
-    log,
     set_job,
     speed_window=SPEED_WINDOW,
     min_speed=MIN_SPEED,
@@ -492,7 +484,6 @@ def mirror_get(
         task.cancel,
         version,
         app_version=app_version,
-        log=log,
         on_progress=lambda done: set_job(task, done=done),
         on_mirror=lambda mirror: set_job(task, mirror=mirror),
         speed_window=speed_window,
@@ -510,7 +501,6 @@ def run_global_download(
     info,
     task,
     *,
-    log,
     set_job,
     end_job,
     check_folder_fn,
@@ -539,7 +529,6 @@ def run_global_download(
                     patch_part,
                     info["size"],
                     task,
-                    log=log,
                     set_job=set_job,
                     speed_window=speed_window,
                     min_speed=min_speed,
@@ -548,7 +537,7 @@ def run_global_download(
                 end_job(task)
                 return
             except update_patch.Unusable as e:
-                log(f"补丁包用不了（{e}），改下完整的安装包")
+                EVO_LOGI("update_download", f"补丁包用不了（{e}），改下完整的安装包")
                 set_job(task, phase="downloading", done=0, total=info["size"], mirror=False)
         download_file(
             update_dir,
@@ -558,7 +547,6 @@ def run_global_download(
             task.cancel,
             version,
             app_version=app_version,
-            log=log,
             on_progress=lambda done: set_job(task, done=done),
             on_mirror=lambda mirror: set_job(task, mirror=mirror),
             speed_window=speed_window,
@@ -566,16 +554,16 @@ def run_global_download(
             retry_pause=retry_pause,
         )
         set_job(task, phase="extracting")
-        unpack(update_dir, lambda: extract_fn(part, update_dir / version, version), part, info, version, log)
+        unpack(update_dir, lambda: extract_fn(part, update_dir / version, version), part, info, version)
         end_job(task)
     except _Cancelled:
-        log("下载取消了")
+        EVO_LOGI("update_download", "下载取消了")
         end_job(task)
     except UpdateError as e:
-        log(f"没下载好：{e}")
+        EVO_LOGI("update_download", f"没下载好：{e}")
         end_job(task, str(e))
     except (OSError, http.client.HTTPException, zipfile.BadZipFile) as e:
-        log(f"没下载好：{short_error(e)}")
+        EVO_LOGI("update_download", f"没下载好：{short_error(e)}")
         end_job(task, describe_error(e))
     finally:
         part.unlink(missing_ok=True)
@@ -590,7 +578,6 @@ def run_mirror_download(
     key,
     task,
     *,
-    log,
     set_job,
     end_job,
     check_folder_fn,
@@ -606,7 +593,7 @@ def run_mirror_download(
     part = update_dir / f"Evo-{version}-{task.number}-mirrorchyan.zip.part"
     try:
         update_dir.mkdir(exist_ok=True)
-        package = mirror_package(version, key, log)
+        package = mirror_package(version, key)
         check_folder_fn(max(package["size"], FULL_SIZE_GUESS))
         try:
             mirror_get(
@@ -616,7 +603,6 @@ def run_mirror_download(
                 version,
                 task,
                 app_version=app_version,
-                log=log,
                 set_job=set_job,
                 speed_window=speed_window,
                 min_speed=min_speed,
@@ -625,8 +611,8 @@ def run_mirror_download(
         except urllib.error.HTTPError as e:  # 下载地址有时效：过期了再问一次，从头下
             if not 400 <= e.code < 500:
                 raise
-            log(f"Mirror酱 的下载地址用不了（HTTP {e.code}，可能过期了），重新要一次")
-            package = mirror_package(version, key, log)
+            EVO_LOGI("update_download", f"Mirror酱 的下载地址用不了（HTTP {e.code}，可能过期了），重新要一次")
+            package = mirror_package(version, key)
             mirror_get(
                 update_dir,
                 package,
@@ -634,7 +620,6 @@ def run_mirror_download(
                 version,
                 task,
                 app_version=app_version,
-                log=log,
                 set_job=set_job,
                 speed_window=speed_window,
                 min_speed=min_speed,
@@ -648,24 +633,23 @@ def run_mirror_download(
                 part,
                 package,
                 version,
-                log,
             )
-            log(f"用 Mirror酱 的增量包拼好了 {version}：增量包里的 {took} 个文件，加上现在的程序里没变的 {copied} 个，"
+            EVO_LOGI("update_download", f"用 Mirror酱 的增量包拼好了 {version}：增量包里的 {took} 个文件，加上现在的程序里没变的 {copied} 个，"
                 "都照文件清单核对过")
         else:
-            unpack(update_dir, lambda: extract_fn(part, update_dir / version, version), part, package, version, log)
+            unpack(update_dir, lambda: extract_fn(part, update_dir / version, version), part, package, version)
         end_job(task)
     except _Cancelled:
-        log("下载取消了")
+        EVO_LOGI("update_download", "下载取消了")
         end_job(task)
     except update_patch.Unusable as e:
-        log(f"Mirror酱 的增量包用不了：{e}")
+        EVO_LOGI("update_download", f"Mirror酱 的增量包用不了：{e}")
         end_job(task, f"Mirror酱 的增量包和现在装着的 Evo 对不上（{e}），没有安装。可以重试，或者这次改用国际渠道下载")
     except UpdateError as e:
-        log(f"没下载好：{e}")
+        EVO_LOGI("update_download", f"没下载好：{e}")
         end_job(task, str(e))
     except (OSError, http.client.HTTPException, zipfile.BadZipFile) as e:
-        log(f"没下载好：{short_error(e)}")
+        EVO_LOGI("update_download", f"没下载好：{short_error(e)}")
         end_job(task, describe_error(e))
     finally:
         part.unlink(missing_ok=True)

@@ -384,10 +384,8 @@ def autostart_remind():
 @bp.post("/installed/desktop-shortcut")
 def desktop_shortcut():
     """刚原地变成安装版时页面顶部的提问：要不要在桌面加一个 Evo 的快捷方式（installed.py）。"""
-    import logging
-
     yes = request.form.get("on") == "1"
-    if installed.answer_desktop(logging.getLogger("evo").info, yes):
+    if installed.answer_desktop(yes):
         if yes:
             flash("已在桌面加上 Evo 的快捷方式。", "ok")
     else:

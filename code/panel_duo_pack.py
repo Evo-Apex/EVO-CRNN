@@ -1,6 +1,5 @@
 """双视角复盘分享包面板路由 打包任务与临时保存令牌管理"""
 
-import logging
 import math
 import secrets
 import threading
@@ -14,8 +13,8 @@ import app_shell
 import paths
 import recorder
 import recording_share_pack
+from evo_log import EVO_LOGW
 
-log = logging.getLogger("evo")
 
 _SHARE_SAVE_TTL = 1800.0
 _SHARE_SAVE_MAX = 16
@@ -171,7 +170,7 @@ class _SharePackJob:
                     self.error = str(exc)
             return
         except Exception:  # noqa: BLE001 不向前端泄露路径或堆栈
-            log.warning("导出复盘包失败", exc_info=True)
+            EVO_LOGW("panel_duo_pack", "导出复盘包失败", exc_info=True)
             with self._lock:
                 if self.cancel.is_set():
                     self.state = "cancelled"
@@ -357,7 +356,7 @@ def share_pack_reveal():
     try:
         pr._open_file_location(out_zip)
     except OSError:
-        log.warning("复盘包导出后打开位置失败", exc_info=True)
+        EVO_LOGW("panel_duo_pack", "复盘包导出后打开位置失败", exc_info=True)
         return duo._duo_json({"ok": False, "error": "无法打开文件位置，请检查目录是否可用。"}, 500)
     return duo._duo_json({"ok": True})
 

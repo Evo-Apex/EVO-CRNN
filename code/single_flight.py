@@ -10,18 +10,17 @@ global_stats、map_rotation、predator_line（#172）和 finance_data、scrims_d
 """
 
 import json
-import logging
 import os
 import threading
 import time
 import uuid
 from pathlib import Path
+from evo_log import EVO_LOGE
 
 WAIT = 60  # 秒 联网最长 15 秒加备用线路 远够用
 REPLACE_TRIES = 5  # os.replace 被别的进程占着时试几次 同 app_settings
 REPLACE_WAIT = 0.05  # 秒
 
-log = logging.getLogger("evo")
 
 
 class SingleFlight:
@@ -49,7 +48,7 @@ class SingleFlight:
         try:
             result = work()
         except Exception:
-            log.exception("联网下载时出错")
+            EVO_LOGE("single_flight", "联网下载时出错", exc_info=True)
             result = fail("获取数据失败")
         finally:
             if result is None:

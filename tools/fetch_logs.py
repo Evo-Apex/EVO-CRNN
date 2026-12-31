@@ -50,7 +50,7 @@ def download(code, dest, local=False):
 
 
 def time_range(path, trial_results=None):
-    """兼容未排版的原日志和倒序导出的副本，返回起止时间并顺路收集带时间的试录摘要。"""
+    """兼容本地正序日志和旧版倒序导出的副本，返回起止时间并顺路收集带时间的试录摘要。"""
     first = last = None
     for stamp, message in chronological_entries(path):
         if first is None or stamp < first:

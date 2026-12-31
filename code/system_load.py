@@ -16,13 +16,13 @@
 """
 
 import ctypes
-import logging
 import os
 import re
 import time
 from ctypes import wintypes
 
 import process_info
+from evo_log import EVO_LOGW
 
 GAME_NAMES = ("r5apex_dx12.exe", "r5apex.exe")
 OBS_NAME = "obs64.exe"
@@ -196,7 +196,7 @@ class GpuCounters:
         except Exception as e:  # noqa: BLE001 读计数器出错仅告警一次后停用 不影响记录
             self.close()
             self.broken = True
-            logging.getLogger("evo").warning("显卡性能计数器读取出错，本次记录不再采样：%s: %s", type(e).__name__, e)
+            EVO_LOGW("system_load", "显卡性能计数器读取出错，本次记录不再采样：%s: %s", type(e).__name__, e)
             return None
 
     def close(self):
@@ -392,5 +392,5 @@ class Watch:
             self.broken = True
             self.full = {}
             self.gpu.close()
-            logging.getLogger("evo").warning("电脑负担监控出错，本次记录不再采样：%s: %s", type(e).__name__, e)
+            EVO_LOGW("system_load", "电脑负担监控出错，本次记录不再采样：%s: %s", type(e).__name__, e)
             return ""

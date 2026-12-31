@@ -108,7 +108,7 @@ def save_edit_clip_checks():
               mock.patch.object(recorder, "mp4_duration", return_value=None),
               mock.patch.object(recorder, "make_thumbnail", return_value=True)):
             try:
-                edited = highlights.save_edit("ffmpeg", clip, [[3.2, 13.0]], log=lambda _: None)
+                edited = highlights.save_edit("ffmpeg", clip, [[3.2, 13.0]])
                 err = None
             except Exception as e:
                 edited, err = None, e
@@ -199,7 +199,7 @@ def merge_clips_engine_checks():
         with (mock.patch.object(recorder, "run_ffmpeg", side_effect=run_capture),
               mock.patch.object(recorder, "mp4_duration", side_effect=lambda p: durations.get(Path(p).resolve())),
               mock.patch.object(recorder, "make_thumbnail", return_value=True)):
-            merged = highlights.merge_clips("ffmpeg", [c1, c2], log=lambda _: None)
+            merged = highlights.merge_clips("ffmpeg", [c1, c2])
 
         meta = highlights.read_meta(merged) or {}
         hl = meta.get("highlight") or {}
@@ -238,7 +238,7 @@ def merge_clips_engine_checks():
             ("missing_audio", [c1, missing_audio]),
         ]:
             try:
-                highlights.merge_clips("ffmpeg", vids, log=lambda _: None)
+                highlights.merge_clips("ffmpeg", vids)
                 errs[label] = None
             except highlights.HighlightError as e:
                 errs[label] = str(e)
@@ -248,7 +248,7 @@ def merge_clips_engine_checks():
         with (mock.patch.object(recorder, "run_ffmpeg", side_effect=_fake_ffmpeg_runner([], fail_concat=True)),
               mock.patch.object(recorder, "mp4_duration", side_effect=lambda p: durations.get(Path(p).resolve()))):
             try:
-                highlights.merge_clips("ffmpeg", [c1, c2], log=lambda _: None)
+                highlights.merge_clips("ffmpeg", [c1, c2])
             except highlights.HighlightError as e:
                 fail_err = str(e)
         out["merge_clips ffmpeg 拼接失败抛出中文错误且清理 .part 文件"] = (

@@ -19,6 +19,21 @@ from ocr import SMALL_CROP_PARAMS, create_engine, load_config, load_image, read_
 
 CONFIG_NAME = "match_start.json"
 
+# 纯内存繁简映射 覆盖开局模式 地图及常见横幅异体字 仅用于匹配比较
+_TRAD_TO_SIMP = str.maketrans({
+    "積": "积", "賽": "赛", "雙": "双", "單": "单",
+    "對": "对", "戰": "战", "組": "组", "隊": "队",
+    "競": "竞", "場": "场", "時": "时", "選": "选",
+    "奧": "奥", "殘": "残", "邊": "边", "緣": "缘",
+    "風": "风", "點": "点", "峽": "峡", "電": "电",
+    "區": "区", "盡": "尽", "頭": "头", "諸": "诸",
+})
+
+
+def _normalize_match_text(text):
+    """去空白、小写化并做纯内存繁简归一化，仅用于模式与地图匹配比较。"""
+    return "".join(text.split()).lower().translate(_TRAD_TO_SIMP)
+
 
 def read_text(engine, img, spec, cfg):
     """一个小块里置信度够高的各行，用空格连起来。"""
@@ -28,8 +43,8 @@ def read_text(engine, img, spec, cfg):
 
 def closest_map(text, cfg):
     """和已知地图最像的那个（相似度够高才算），返回简体的地图名。别的游戏语言的地图名单是
-    {"画面上的写法": "简体名字"}（见 game_lang.aliases），比较时不管空格和大小写，并尝试剥离尾部模式名。"""
-    text = "".join(text.split()).lower()
+    {"画面上的写法": "简体名字"}（见 game_lang.aliases），比较时不管空格、大小写和繁简，并尝试剥离尾部模式名。"""
+    text = _normalize_match_text(text)
     if not text:
         return None
     maps = game_lang.aliases(cfg["maps"])
@@ -37,7 +52,7 @@ def closest_map(text, cfg):
         return None
     candidates = [text]
     suffixes = sorted(
-        {"".join(name.split()).lower() for name in (cfg.get("modes") or {}) if name.strip()},
+        {norm for name in (cfg.get("modes") or {}) if (norm := _normalize_match_text(name))},
         key=len,
         reverse=True,
     )
@@ -48,7 +63,7 @@ def closest_map(text, cfg):
                 candidates.append(stripped)
 
     def similarity(shown):
-        target = "".join(shown.split()).lower()
+        target = _normalize_match_text(shown)
         return max(SequenceMatcher(None, cand, target).ratio() for cand in candidates)
 
     best, score = max(((shown, similarity(shown)) for shown in maps), key=lambda item: item[1])
@@ -62,7 +77,7 @@ def read_match_start(engine, img, cfg):
     mode_name = re.split(r"\s*[-－—–]\s*", raw_mode.replace(" ", ""))[0]
     # 同一行的左右括号有时会分别读成全角和半角。仍要求整个模式名匹配，保留原文供核对。
     def mode_key(name):
-        return name.replace(" ", "").replace("（", "(").replace("）", ")").lower()
+        return _normalize_match_text(name).replace("（", "(").replace("）", ")")
 
     modes = {mode_key(name): mode for name, mode in cfg["modes"].items()}
     return {

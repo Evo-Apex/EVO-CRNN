@@ -46,6 +46,7 @@ import paths
 import process_info
 import recorder
 import system_load
+from evo_log import EVO_LOGI
 
 DIR_ENV = "EVO_OBS_DIR"  # 精简版 OBS 的文件夹（不设时找 Evo\obs、dist\obs）
 PROFILE = COLLECTION = "Evo"
@@ -318,7 +319,7 @@ _probed = {}  # OBS 的文件夹 → 探的结果（每次运行记录程序探�
 _probe_tries = {}  # OBS 的文件夹 → 这次运行已经探了几次（结果靠不住时要用再探，最多 PROBE_TRIES 次）
 
 
-def probe(obs_dir, log=print, timeout=PROBE_SECONDS, fresh=False, adapter=None):
+def probe(obs_dir, timeout=PROBE_SECONDS, fresh=False, adapter=None):
     """这台电脑上的内置 OBS 能用哪些视频编码器：用一份只有 x264（一定有）的设置隐藏启动一次，读它日志里列的，关掉。
     返回 {"encoders": [...], "driver": N 卡驱动太旧时要的版本或 None, "started": OBS 启动好了没有,
     "nvenc": N 卡插件探显卡失败的原因或 None（nvenc_failure，写进 evo.log 帮着排查）,
@@ -399,15 +400,15 @@ def probe(obs_dir, log=print, timeout=PROBE_SECONDS, fresh=False, adapter=None):
                 _probing.pop(key, None)
             inflight["event"].set()
         for line in log_lines:
-            log(line)
+            EVO_LOGI("obs_engine", line)
 
 
-def available_encoders(obs_dir, log=print, timeout=PROBE_SECONDS, fresh=False):
+def available_encoders(obs_dir, timeout=PROBE_SECONDS, fresh=False):
     """内置 OBS 能用的视频编码器（probe 的 encoders）。"""
-    return probe(obs_dir, log=log, timeout=timeout, fresh=fresh)["encoders"]
+    return probe(obs_dir, timeout=timeout, fresh=fresh)["encoders"]
 
 
-def warm_up(log=print, check_gpu=False):
+def warm_up(check_gpu=False):
     """记录程序在后台先探编码器（第一次认出大厅、或开始记录一阵以后，见 match_recording；找不到内置 OBS 就什么都不做）。
     check_gpu（look_at_gpus 说要看：几块显卡能选、录整个屏幕）：同一次启动顺便看内置 OBS 用的显卡对不对，不多开一次 OBS。
     这次启动写上和开录时一样的 AdapterIdx（obs_gpu），对不上就在 Windows 图形设置里给 obs64.exe 选接屏幕的那块（fix_obs_gpu），
@@ -422,13 +423,13 @@ def warm_up(log=print, check_gpu=False):
             adapter = obs_gpu(obs_dir, monitor)["adapter"]
         except Exception as e:
             check_gpu = False
-            log(f"录像：在后台看内置 OBS 用的显卡时出错（{type(e).__name__}: {e}），不影响录像")
-    result = probe(obs_dir, log=log, adapter=adapter)
+            EVO_LOGI("obs_engine", f"录像：在后台看内置 OBS 用的显卡时出错（{type(e).__name__}: {e}），不影响录像")
+    result = probe(obs_dir, adapter=adapter)
     if check_gpu:
         try:
-            fix_obs_gpu(obs_dir, result.get("loaded"), monitor, log, "下一局开录时它就用这块显卡（现在不用重启它）")
+            fix_obs_gpu(obs_dir, result.get("loaded"), monitor, "下一局开录时它就用这块显卡（现在不用重启它）")
         except Exception as e:
-            log(f"录像：在后台看内置 OBS 用的显卡时出错（{type(e).__name__}: {e}），不影响录像")
+            EVO_LOGI("obs_engine", f"录像：在后台看内置 OBS 用的显卡时出错（{type(e).__name__}: {e}），不影响录像")
 
 
 # ---------- 抓画面 ----------
@@ -1044,7 +1045,7 @@ def pref_name(pref):
     return capture.GPU_PREF_NAMES.get(pref, "没设过")
 
 
-def fix_obs_gpu(obs_dir, obs, monitor, log, then):
+def fix_obs_gpu(obs_dir, obs, monitor, then):
     """内置 OBS 用的显卡（obs：loaded_adapter）不是接着这块显示器（monitor）的那块时（adapter_check），在 Windows 图形设置里
     给 Evo 带的 obs64.exe 选接屏幕的那块，日志里说为什么、改了什么，最后接上 then（接下来怎么办）。返回接屏幕的显卡
     （screen_gpu 的样子，已经改好了）；对得上、看不出来、换不了返回 None（换不了时日志里说一句）。
@@ -1059,22 +1060,22 @@ def fix_obs_gpu(obs_dir, obs, monitor, log, then):
     if verdict == "stuck":
         why = (f"已经在 Windows 图形设置里给它选过「{pref_name(pref)}」了还是这样" if pref
                else "这台电脑没法在 Windows 图形设置里换")
-        log(f"{where}（{why}）")
+        EVO_LOGI("obs_engine", f"{where}（{why}）")
         return None
     try:
         set_obs_preference(obs_dir, pref)
     except OSError as e:
-        log(f"{where}；想在 Windows 图形设置里给 obs64.exe 选「{pref_name(pref)}」，写不进去（{e}）")
+        EVO_LOGI("obs_engine", f"{where}；想在 Windows 图形设置里给 obs64.exe 选「{pref_name(pref)}」，写不进去（{e}）")
         return None
     if obs_preference(obs_dir) != pref:
-        log(f"{where}；想在 Windows 图形设置里给 obs64.exe 选「{pref_name(pref)}」，写了没生效")
+        EVO_LOGI("obs_engine", f"{where}；想在 Windows 图形设置里给 obs64.exe 选「{pref_name(pref)}」，写了没生效")
         return None
-    log(f"{where}（双显卡的电脑上桌面复制只能在接屏幕的显卡上做）。已在 Windows 的图形设置里把 Evo 带的 "
+    EVO_LOGI("obs_engine", f"{where}（双显卡的电脑上桌面复制只能在接屏幕的显卡上做）。已在 Windows 的图形设置里把 Evo 带的 "
         f"obs64.exe 设成「{pref_name(pref)}」（原来是{pref_name(current)}；只改了这一项，不碰游戏和别的程序），{then}")
     return screen
 
 
-def look_at_gpus(log=print, whole_screen=True):
+def look_at_gpus(whole_screen=True):
     """记录程序一开始（看到 Apex 启动）在后台看一眼显卡，日志里写一行，以后排查用。2026-12-05 用户定的：查显卡拆成三步、
     不堆在一起，这是第一步，只问 Windows（有几块显卡、屏幕接在哪块上、obs64.exe 在图形设置里选过没有），不开 OBS、不占显卡，
     几十毫秒；第二步在后台探编码器时顺便看（warm_up），第三步开录前看（_adapter_check）。
@@ -1093,7 +1094,7 @@ def look_at_gpus(log=print, whole_screen=True):
             return (gpu_by_luid(luid, found) or {}).get("name", "查不出名字")
 
         if low is not None and low == high:
-            log(f"录像：看了一下显卡：这台电脑只有一块（{name(low)}），不用看内置 OBS 用的哪块")
+            EVO_LOGI("obs_engine", f"录像：看了一下显卡：这台电脑只有一块（{name(low)}），不用看内置 OBS 用的哪块")
             return False
         parts = [f"屏幕接在 {screen['name']} 上" if screen else "查不出屏幕接在哪块显卡上"]
         if low is not None:
@@ -1101,10 +1102,10 @@ def look_at_gpus(log=print, whole_screen=True):
         parts.append(f"Evo 带的 obs64.exe 的图形设置：{pref_name(obs_preference(obs_dir))}")
         then = ("在后台探编码器时顺便看内置 OBS 用的是哪块" if whole_screen
                 else "录的是游戏窗口（窗口采集不挑显卡），不用看内置 OBS 用的哪块")
-        log("录像：看了一下显卡：" + "；".join(parts) + "。" + then)
+        EVO_LOGI("obs_engine", "录像：看了一下显卡：" + "；".join(parts) + "。" + then)
         return whole_screen
     except Exception as e:
-        log(f"录像：看显卡时出错（{type(e).__name__}: {e}），不影响录像")
+        EVO_LOGI("obs_engine", f"录像：看显卡时出错（{type(e).__name__}: {e}），不影响录像")
         return whole_screen
 
 
@@ -1572,9 +1573,9 @@ class EmbeddedRecording(obs_control.ObsRecording):
 
     LABEL = "内置 OBS"
 
-    def __init__(self, ffmpeg, options, out_dir, log=print, rules=None, obs_dir=None, clock=time.time,
+    def __init__(self, ffmpeg, options, out_dir, rules=None, obs_dir=None, clock=time.time,
                  find_pid_name=None):
-        super().__init__(ffmpeg, options, out_dir, log=log, rules=rules, settings={}, clock=clock)
+        super().__init__(ffmpeg, options, out_dir, rules=rules, settings={}, clock=clock)
         self.rules = rules or recorder.load_rules()
         self.obs_dir = Path(obs_dir) if obs_dir else find_dir()
         self.proc = None
@@ -1610,7 +1611,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
             if self.obs_dir is None:
                 raise recorder.RecordingUnavailable("找不到内置的 OBS（Evo\\obs）：重新安装 Evo 试试")
             opts = self.options
-            found = probe(self.obs_dir, log=self.log)  # 后台探过、结果靠得住就直接用；靠不住（检测超时……）这时再探一次
+            found = probe(self.obs_dir)  # 后台探过、结果靠得住就直接用；靠不住（检测超时……）这时再探一次
             if self._is_cancelled(cancel):
                 return
             if found.get("busy"):
@@ -1651,7 +1652,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
                         return status, before
                     gpu = loaded_adapter(self._log_text(logs, before))
                     if gpu and not same_gpu(gpu, expect):
-                        self.log(f"录像：换了图形设置，内置 OBS 还是用的 {gpu['name']}，录出来可能还是黑的")
+                        EVO_LOGI("obs_engine", f"录像：换了图形设置，内置 OBS 还是用的 {gpu['name']}，录出来可能还是黑的")
                 return status, before
 
             with config_lock(self.obs_dir, timeout=LOCK_SECONDS) as locked:
@@ -1668,7 +1669,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
                         return
                     if opts.codec == recorder.FALLBACK_CODEC or self.proc is None:
                         raise
-                    self.log(f"录像：{opts.codec} 开录失败（{e}），改用 {recorder.FALLBACK_CODEC} 再试一次")
+                    EVO_LOGI("obs_engine", f"录像：{opts.codec} 开录失败（{e}），改用 {recorder.FALLBACK_CODEC} 再试一次")
                     opts.codec = recorder.FALLBACK_CODEC
                     self._choose(found, capture)
                     self.plan = make_plan(self.rules, opts, self.encoder, capture, self.rec_dir)
@@ -1688,11 +1689,11 @@ class EmbeddedRecording(obs_control.ObsRecording):
                 self._clear_session_log()
                 quit_obs(self.proc)
                 return
-            self.log(self.start_text(self.plan["fps"]))
+            EVO_LOGI("obs_engine", self.start_text(self.plan["fps"]))
             try:
                 threading.Thread(target=self._log_load, name="开录时的内存、显存", daemon=True).start()
             except RuntimeError:  # 诊断线程启动不了时，已经录起来的 OBS 照常工作
-                self.log("录像：开录时未能启动占用统计，继续录制")
+                EVO_LOGI("obs_engine", "录像：开录时未能启动占用统计，继续录制")
             self._note_focus(status)
         finally:
             self._cancel = prev_cancel
@@ -1704,7 +1705,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
         except Exception:  # noqa: BLE001  只是写日志，出错不管
             return
         if load:
-            self.log(f"录像：开录时电脑：{load}")
+            EVO_LOGI("obs_engine", f"录像：开录时电脑：{load}")
 
     def _choose(self, found, capture):
         """挑编码器（self.encoder）：按 OBS 用的那块显卡（capture 的 gpu、prefer，见 obs_gpu）。这台电脑编不了设置里选的
@@ -1714,7 +1715,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
         if encoder is None:
             raise recorder.RecordingUnavailable(no_encoder_text(found, capture.get("gpu")))
         if codec != opts.codec:
-            self.log(f"录像：这台电脑编不了 {opts.codec}，改用 {codec}")
+            EVO_LOGI("obs_engine", f"录像：这台电脑编不了 {opts.codec}，改用 {codec}")
             opts.codec = codec
         self.encoder = encoder
 
@@ -1757,7 +1758,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
         在 Windows 图形设置里给 obs64.exe 选接屏幕的那块，返回 {"switch": True, "expect": 接屏幕的显卡}（start 再启动一次）；
         对得上、看不出来、换不了返回 None（照常开始录；换不了时日志里说一句）。"""
         def check(log_text):
-            screen = fix_obs_gpu(self.obs_dir, loaded_adapter(log_text), capture.get("hmonitor"), self.log, "重新启动它")
+            screen = fix_obs_gpu(self.obs_dir, loaded_adapter(log_text), capture.get("hmonitor"), "重新启动它")
             return {"switch": True, "expect": screen} if screen else None
         return check
 
@@ -1792,7 +1793,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
             self.focus_said = taken
             text = focus_text(status)
             if text:
-                self.log(text)
+                EVO_LOGI("obs_engine", text)
 
     def _check_device(self, opts):
         """录电脑上所有的声音、设置里选了播放设备：现在没连着（耳机拔了）就这一局录 Windows 默认的，日志里说一句。
@@ -1800,13 +1801,13 @@ class EmbeddedRecording(obs_control.ObsRecording):
         if opts.audio and opts.audio_source == "system" and opts.audio_device:
             ids = {d["id"] for d in playback_devices()}
             if ids and opts.audio_device not in ids:
-                self.log(f"录像：设置里选的播放设备（{opts.audio_device_name or opts.audio_device}）现在没连着，"
+                EVO_LOGI("obs_engine", f"录像：设置里选的播放设备（{opts.audio_device_name or opts.audio_device}）现在没连着，"
                          "这一局录 Windows 默认的播放设备")
                 opts.audio_device = opts.audio_device_name = ""
         if opts.audio and opts.mic and opts.mic_device:
             ids = {d["id"] for d in microphones()}
             if ids and opts.mic_device not in ids:
-                self.log(f"录像：设置里选的麦克风（{opts.mic_device_name or opts.mic_device}）现在没连着，"
+                EVO_LOGI("obs_engine", f"录像：设置里选的麦克风（{opts.mic_device_name or opts.mic_device}）现在没连着，"
                          "这一局录 Windows 默认的麦克风")
                 opts.mic_device = opts.mic_device_name = ""
 
@@ -1845,7 +1846,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
                     verdict = check()
                 except Exception as e:  # 兜底（2026-12-05 用户要的）：检查本身出了想不到的错，当作对得上，照常录
                     verdict = None
-                    self.log(f"录像：检查内置 OBS 用的显卡时出错（{type(e).__name__}: {e}），照常录")
+                    EVO_LOGI("obs_engine", f"录像：检查内置 OBS 用的显卡时出错（{type(e).__name__}: {e}），照常录")
                 check = None
                 if verdict:
                     return verdict
@@ -1897,14 +1898,14 @@ class EmbeddedRecording(obs_control.ObsRecording):
             screen, (monitor_id, mw, mh) = monitor_of(None), primary_monitor()
         if hwnd and self.options.source == "window":
             if recorder.window_capture_has_border():
-                self.log("录像：Windows 10 只抓游戏窗口时屏幕上会有一圈黄框（系统画的，关不掉），改录整个屏幕")
+                EVO_LOGI("obs_engine", "录像：Windows 10 只抓游戏窗口时屏幕上会有一圈黄框（系统画的，关不掉），改录整个屏幕")
             elif w > 0 and h > 0:
                 return {"mode": "window", "spec": spec, "size": (w, h), "monitor_id": monitor_id, "hmonitor": game,
                         "sdr_white_level": sdr_white_level(game), **obs_gpu(self.obs_dir, game)}
             else:
-                self.log("录像：游戏窗口现在没有大小（最小化了？），改录整个屏幕")
+                EVO_LOGI("obs_engine", "录像：游戏窗口现在没有大小（最小化了？），改录整个屏幕")
         elif self.options.source == "window":
-            self.log("录像：找不到游戏的窗口，改录整个主显示器")
+            EVO_LOGI("obs_engine", "录像：找不到游戏的窗口，改录整个主显示器")
         return {"mode": "monitor", "spec": spec, "size": (mw or 1920, mh or 1080), "monitor_id": monitor_id,
                 "hmonitor": screen, "sdr_white_level": sdr_white_level(screen), **obs_gpu(self.obs_dir, screen)}
 
@@ -1935,20 +1936,19 @@ class EmbeddedRecording(obs_control.ObsRecording):
                     self.fallback_reason = "runasadmin"
                     self.runasadmin_exes = tuple(exes)
                     names = "、".join(exes)
-                    self.log(
-                        f"录像：只抓游戏窗口抓不到画面，改录整个屏幕（检测到 {names} 勾选了「以管理员身份运行」，"
+                    EVO_LOGI("obs_engine", f"录像：只抓游戏窗口抓不到画面，改录整个屏幕（检测到 {names} 勾选了「以管理员身份运行」，"
                         "Windows 权限隔离会阻止普通权限的 Evo/内置 OBS 抓取游戏窗口；"
                         "请在游戏程序右键 → 属性 → 兼容性 中取消勾选后重启游戏）"
                     )
                 else:
                     self.fallback_reason = "window_empty"
                     self.runasadmin_exes = ()
-                    self.log("录像：只抓游戏窗口抓不到画面，改录整个屏幕")
+                    EVO_LOGI("obs_engine", "录像：只抓游戏窗口抓不到画面，改录整个屏幕")
         except PipeError as e:
             if ev is not None and ev.is_set():
                 quit_obs(self.proc)
                 return
-            self.log(f"录像：看不出窗口采集有没有画面（{e}），照旧录")
+            EVO_LOGI("obs_engine", f"录像：看不出窗口采集有没有画面（{e}），照旧录")
 
     def start_text(self, fps):
         where = "只抓游戏窗口" if self.capture_mode == "window" else "整个屏幕"
@@ -2015,7 +2015,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
                 "log_path": str(log_path) if log_path else None,
             }
             detail = f"{why}；OBS 日志：{' | '.join(errors)}" if errors else why
-            self.log(f"录像：OBS 不录了（{detail}），这一局后面的录不到" + ("，录到的那段照常存" if self.lost_path else ""))
+            EVO_LOGI("obs_engine", f"录像：OBS 不录了（{detail}），这一局后面的录不到" + ("，录到的那段照常存" if self.lost_path else ""))
             return self.lost_reason
         return None
 
@@ -2028,7 +2028,7 @@ class EmbeddedRecording(obs_control.ObsRecording):
             in_rec_dir = target.parent == self.rec_dir
         if in_rec_dir:
             reason = str(err.strerror or err) if err is not None else ""
-            _mark_source_handled(target, original, reason=reason, log=self.log)
+            _mark_source_handled(target, original, reason=reason)
 
     def _resolve_output(self, source):
         # 内置 OBS 不跑玩家的自动归档插件。原件丢失时不在相邻目录认领其他文件。
@@ -2072,9 +2072,9 @@ class EmbeddedRecording(obs_control.ObsRecording):
                         break
                     time.sleep(0.1)
                 else:
-                    self.log(f"录像：内置 OBS {STOP_SECONDS} 秒还没停下")
+                    EVO_LOGI("obs_engine", f"录像：内置 OBS {STOP_SECONDS} 秒还没停下")
             except PipeError as e:
-                self.log(f"录像：让内置 OBS 停下时出错（{e}）")
+                EVO_LOGI("obs_engine", f"录像：让内置 OBS 停下时出错（{e}）")
         if not self.lost and path is None:  # poll 已经判不出归属时，不能因其他局刚拼完就重新认领
             path = self._newest_file()
         if path is not None:
@@ -2187,13 +2187,13 @@ class MicCheck(threading.Thread):
 class RecordingCheck(threading.Thread):
     """设置页试录。持续录制，收到停止请求后保存或丢弃。"""
 
-    def __init__(self, settings, folder, data_dir, obs_dir=None, log=print):
+    def __init__(self, settings, folder, data_dir, obs_dir=None):
         super().__init__(name="试录", daemon=True)
         self.settings, self.folder = settings, Path(folder)
         self._control = threading.Lock()
         self._stop_requested = threading.Event()
         self._keep = True
-        self.data_dir, self.obs_dir, self.log = data_dir, obs_dir, log
+        self.data_dir, self.obs_dir = data_dir, obs_dir
         self.strategy = obs_control.strategy(settings)
         self.label = "你自己的 OBS" if self.strategy == "obs" else "Evo 内置 OBS"
         self.state, self.error, self.path, self.summary = "starting", None, None, None
@@ -2219,7 +2219,7 @@ class RecordingCheck(threading.Thread):
         return {"state": state}
 
     def _detail(self, message):
-        self.log(f"试录：{message.removeprefix('录像：')}")
+        EVO_LOGI("obs_engine", f"试录：{message.removeprefix('录像：')}")
 
     def _connect_obs(self, conf):
         if obs_control.running():
@@ -2254,10 +2254,10 @@ class RecordingCheck(threading.Thread):
             rules = recorder.load_rules()
             options = recorder.options_from(self.settings, rules)
             if self.strategy == "obs":
-                rec = obs_control.ObsRecording(ffmpeg, options, self.folder, log=self._detail, rules=rules,
+                rec = obs_control.ObsRecording(ffmpeg, options, self.folder, rules=rules,
                                                settings=self.settings, connector=self._connect_obs)
             else:
-                rec = EmbeddedRecording(ffmpeg, options, self.folder, log=self._detail, rules=rules,
+                rec = EmbeddedRecording(ffmpeg, options, self.folder, rules=rules,
                                         obs_dir=self.obs_dir)
             apex_pid = next((pid for pid, name in game_detect.processes() if name in game_detect.GAME_PROCESSES), None)
             if self._stop_requested.is_set():
@@ -2342,7 +2342,7 @@ class RecordingCheck(threading.Thread):
                 state, result = "done", f"已完成（含提示） · {self.summary}"
             else:
                 state, result = "done", f"成功 · {self.summary}"
-            self.log(f"试录结果：{result}" + (f" · {load}" if load else ""))
+            EVO_LOGI("obs_engine", f"试录结果：{result}" + (f" · {load}" if load else ""))
             self.state = state
 
 
@@ -2359,7 +2359,7 @@ def _is_handled_marker(path):
     return Path(path).name.endswith(HANDLED_MARKER_SUFFIX)
 
 
-def _mark_source_handled(source, original, reason="", log=None):
+def _mark_source_handled(source, original, reason=""):
     """为删除失败的内置 OBS 原文件写入 .done 墓碑，不持 config_lock，写入失败仅记日志。"""
     target = Path(source)
     if not obs_control.same_source(target, original):
@@ -2379,8 +2379,7 @@ def _mark_source_handled(source, original, reason="", log=None):
             stream.write(payload)
         return marker
     except OSError as e:
-        if log is not None:
-            log(f"录像：写入原文件已处理标记失败（{e.strerror or e}），还在 {marker}")
+        EVO_LOGI("obs_engine", f"录像：写入原文件已处理标记失败（{e.strerror or e}），还在 {marker}")
         return None
 
 
@@ -2398,7 +2397,7 @@ def _marker_matches(marker, source, stat):
         return False
 
 
-def recover_leftovers(ffmpeg, out_dir, log=print, before=None):
+def recover_leftovers(ffmpeg, out_dir, before=None):
     """Evo 崩了、被结束时内置 OBS 录到一半的文件（录像文件夹里的 _recording_obs）：转成 MP4 放进月份文件夹
     （名字照开始的时刻、后面加"_未完成"，旁边一个只有基本信息的 .json，没有事件），转好了删掉原文件；空文件直接删掉。
     已带 .done 墓碑的源文件跳过转封装并在锁释放后清理，孤立的 .done 标记顺手回收。
@@ -2415,7 +2414,7 @@ def recover_leftovers(ffmpeg, out_dir, log=print, before=None):
                 try:
                     source.unlink(missing_ok=True)
                 except OSError as e:
-                    log(f"录像：孤立残留标记删不掉（{e.strerror or e}），还在 {source}")
+                    EVO_LOGI("obs_engine", f"录像：孤立残留标记删不掉（{e.strerror or e}），还在 {source}")
             continue
         try:
             stat = source.stat()
@@ -2426,22 +2425,22 @@ def recover_leftovers(ffmpeg, out_dir, log=print, before=None):
         marker = _handled_marker(source)
         if marker.exists():
             if not _marker_matches(marker, source, stat):
-                log(f"录像：已处理标记无法核对，保留原文件 {source}")
+                EVO_LOGI("obs_engine", f"录像：已处理标记无法核对，保留原文件 {source}")
                 continue
             removed, err = obs_control.unlink_with_retry(source, original=stat)
             if removed:
                 try:
                     marker.unlink(missing_ok=True)
                 except OSError as e:
-                    log(f"录像：残留标记删不掉（{e.strerror or e}），还在 {marker}")
+                    EVO_LOGI("obs_engine", f"录像：残留标记删不掉（{e.strerror or e}），还在 {marker}")
             else:
                 # 此处有意为之 原文件仍被占用时保留墓碑 确保后续会话继续跳过不复活
-                log(f"录像：已处理的原文件仍删不掉（{err.strerror or err}），保留标记继续跳过 {source}")
+                EVO_LOGI("obs_engine", f"录像：已处理的原文件仍删不掉（{err.strerror or err}），保留标记继续跳过 {source}")
             continue
         if stat.st_size == 0:
             removed, e = obs_control.unlink_with_retry(source, attempts=1, original=stat)
             if not removed:
-                log(f"录像：空的残留文件删不掉（{e.strerror or e}），还在 {source}")
+                EVO_LOGI("obs_engine", f"录像：空的残留文件删不掉（{e.strerror or e}），还在 {source}")
             continue
         try:
             started = datetime.strptime(source.stem, "%Y-%m-%d %H-%M-%S")
@@ -2450,7 +2449,7 @@ def recover_leftovers(ffmpeg, out_dir, log=print, before=None):
         month = Path(out_dir) / started.strftime("%Y-%m")
         month.mkdir(parents=True, exist_ok=True)
         out = month / f"{started:%Y-%m-%d_%H%M%S}{LEFTOVER_SUFFIX}.mp4"
-        out, duration = obs_control.remux(ffmpeg, source, out, log, original=stat)
+        out, duration = obs_control.remux(ffmpeg, source, out, original=stat)
         if out is None:
             continue
         meta = {"version": 1, "video": out.name, "started": started.isoformat(timespec="seconds"), "match": {},
@@ -2460,9 +2459,9 @@ def recover_leftovers(ffmpeg, out_dir, log=print, before=None):
         recorder.make_thumbnail(ffmpeg, out, min(5.0, duration / 2))
         removed, unlink_err = obs_control.unlink_with_retry(source, original=stat)
         if not removed:
-            log(f"录像：恢复后的原文件删不掉（{unlink_err.strerror or unlink_err}），还在 {source}")
-            _mark_source_handled(source, stat, reason=str(unlink_err.strerror or unlink_err), log=log)
-        log(f"录像：上次没录完的拼好了 {out}（{duration:.0f} 秒）")
+            EVO_LOGI("obs_engine", f"录像：恢复后的原文件删不掉（{unlink_err.strerror or unlink_err}），还在 {source}")
+            _mark_source_handled(source, stat, reason=str(unlink_err.strerror or unlink_err))
+        EVO_LOGI("obs_engine", f"录像：上次没录完的拼好了 {out}（{duration:.0f} 秒）")
         done.append(out)
     return done
 

@@ -64,7 +64,7 @@ def rule_checks():
     with mock.patch("xp_page.read_text") as reader:
         incomplete, problems = read_xp(None, None, cfg, known)
     conn = storage.connect(":memory:")
-    post = PostMatch(conn, log=lambda message: None)
+    post = PostMatch(conn)
     when = datetime(2026, 11, 13, 21, 22)
     post.on_xp(incomplete, problems, Path("xp.png"), when)
     post.finish()
@@ -126,7 +126,7 @@ def retry_checks():
 
     def make_post(with_summary=True):
         conn = storage.connect(":memory:")
-        post = PostMatch(conn, log=lambda message: None)
+        post = PostMatch(conn)
         if with_summary:
             post.match_id = storage.insert_match(conn, {"ended_at": "2026-11-13 21:22:00"})
             post.summary = ({"placement": 9, "kda": (1, 0, 0)}, when)
@@ -138,7 +138,7 @@ def retry_checks():
     conn, post = make_post()
     with TemporaryDirectory() as folder:
         watcher = fake_game.live_collect.ScreenWatcher(None, load_config("screens.json", "zh-TW"), cfg, {}, {}, post,
-                                                       Path(folder), lambda message: None, keep_all=False)
+                                                       Path(folder), keep_all=False)
         ticks = iter([0, .31, 1.0, 2.0])
         with mock.patch.object(fake_game.live_collect, "time", mock.Mock(monotonic=lambda: next(ticks))), \
              mock.patch.object(fake_game.live_collect, "numbers_snapshot", return_value=None), \
@@ -223,7 +223,7 @@ def retry_checks():
     post.on_xp(incomplete, [], Path("xp.png"), when)
     with TemporaryDirectory() as folder:
         watcher = fake_game.live_collect.ScreenWatcher(None, load_config("screens.json", "zh-TW"), cfg, {}, {}, post,
-                                                       Path(folder), lambda message: None, keep_all=False)
+                                                       Path(folder), keep_all=False)
         watcher.current, watcher.last, watcher.frames = "xp", (BLACK, when + timedelta(seconds=1)), 1
         with mock.patch.object(fake_game.live_collect, "read_xp", return_value=(full, [])), \
              mock.patch.object(fake_game.live_collect, "save_png"):
@@ -234,7 +234,7 @@ def retry_checks():
     conn, post = make_post()
     with TemporaryDirectory() as folder:
         watcher = fake_game.live_collect.ScreenWatcher(None, load_config("screens.json", "zh-TW"), cfg, {}, {}, post,
-                                                       Path(folder), lambda message: None, keep_all=False)
+                                                       Path(folder), keep_all=False)
         ticks = iter(range(20))
         with mock.patch.object(fake_game.live_collect, "time", mock.Mock(monotonic=lambda: next(ticks))), \
              mock.patch.object(fake_game.live_collect, "numbers_snapshot", return_value=None), \
@@ -277,8 +277,7 @@ def season31_checks():
     reader = LobbyReader(engine, load_config("lobby.json", "zh-TW"))
     xp, problems = read_xp(engine, xp_frame, load_config("xp.json", "zh-TW"))
     conn = storage.connect(":memory:")
-    log = []
-    watcher = LobbyWatcher(reader, PostMatch(conn, log=log.append), conn, log.append)
+    watcher = LobbyWatcher(reader, PostMatch(conn), conn)
     t0 = datetime(2026, 11, 13, 21, 22, 20)
     watcher.update(detector.detect(before), before, t0)
     first_count = watcher.saved
@@ -291,7 +290,7 @@ def season31_checks():
     values = [(r["rank_tier"], r["rank_division"], r["rank_progress"]) for r in lobbies]
     conn.close()
     conn = storage.connect(":memory:")
-    post = PostMatch(conn, log=lambda message: None)
+    post = PostMatch(conn)
     cfg = load_config("xp.json", "zh-TW")
     original_read = xp_page.read_text
     next_reads = []
@@ -303,7 +302,7 @@ def season31_checks():
         return original_read(engine_arg, img, spec, config)
     with TemporaryDirectory() as folder:
         screen = fake_game.live_collect.ScreenWatcher(engine, load_config("screens.json", "zh-TW"), cfg, {}, {}, post,
-                                                      Path(folder), lambda message: None, keep_all=False)
+                                                      Path(folder), keep_all=False)
         ticks = iter([0, .31, 1.0])
         with mock.patch.object(fake_game.live_collect, "time", mock.Mock(monotonic=lambda: next(ticks))), \
              mock.patch.object(fake_game.live_collect, "save_png"), mock.patch.object(xp_page, "read_text", side_effect=transient):

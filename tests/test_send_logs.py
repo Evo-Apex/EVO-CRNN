@@ -1,6 +1,6 @@
 """设置页「发送日志」/「导出日志文件」（send_logs.py、面板的 /settings/send-logs、/settings/save-logs）。不用截图，不联网：统计服务器由本机的小服务器冒充。
 
-- 打包：evo.log、packs.log 和轮换备份按记录倒序，路径里的 Windows 用户名换成 ***；info.txt / info.json 有版本、系统、
+- 打包：evo.log、packs.log 和轮换备份按原始写入顺序（从旧到新），路径里的 Windows 用户名换成 ***；info.txt / info.json 有版本、系统、
   显卡、显示器、Apex 视频设置、几项设置（Mirror酱 的 CDK、匿名编号、设备编号、关注的主播不带；OBS 的连接密码这类键名像密码的项，
   嵌套的也算，只留设没设）；写了问题描述才有 feedback.txt；太大时从最旧的日志开始丢
 - 发出去：POST /v1/logs，类型是 application/zip、带版本号，内容就是压缩包；回短码。发得太频繁（429）、太大（413）、
@@ -220,21 +220,24 @@ def pack_checks(info):
 
 
 def layout_checks(info):
-    """本地导出、发送和反馈共用的 ZIP 只重排 Evo 的日志，原文件和去重指纹不变。"""
+    """本地导出、发送和反馈共用的 ZIP 保持日志原顺序，原文件和去重指纹不变。"""
     out = {}
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         original = {}
         expected = {}
         for module in ("evo", "packs"):
-            ms = ".123" if module == "packs" else ""
+            ms = ".123" if module == "packs" else ".000"
+            source_module = "pack_watcher" if module == "packs" else "live_collect"
             for suffix in ("", ".1"):
                 name = f"{module}.log{suffix}"
-                raw = (f"2026-12-17 08:00:00{ms} 之前\r\n"
-                       f"2026-12-17 08:00:01{ms} 最新\r\n  C:\\Users\\测试用户名\\file.py\r\n")
+                raw = (f"[25680.000 2026-12-17 08:00:00{ms}] [I|{source_module}] 之前\r\n"
+                       f"[25680.100 2026-12-17 08:00:01{ms}] [I|{source_module}] 最新\r\n"
+                       "  C:\\Users\\测试用户名\\file.py\r\n")
                 original[name] = raw.encode()
-                expected[name] = (f"2026-12-17 08:00:01{ms}  │  最新\r\n  C:\\Users\\***\\file.py\r\n"
-                                  f"2026-12-17 08:00:00{ms}  │  之前\r\n").encode()
+                expected[name] = (f"[25680.000 2026-12-17 08:00:00{ms}] [I|{source_module}] 之前\r\n"
+                                  f"[25680.100 2026-12-17 08:00:01{ms}] [I|{source_module}] 最新\r\n"
+                                  "  C:\\Users\\***\\file.py\r\n").encode()
                 (root / name).write_bytes(original[name])
         obs = root / "obs-studio"
         native = "2026-12-17 08:00:00 开始\n2026-12-17 08:00:01 结束\n".encode()
@@ -246,15 +249,15 @@ def layout_checks(info):
         data, files = send_logs.build_zip(log_dir=root, info=info, obs_folder=obs)
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             packed = {name: zf.read(f"evo_logs/{name}") for name in original}
-            out["主日志、开箱和备份按记录倒序，毫秒、续行、换行和脱敏正确"] = packed == expected
+            out["主日志、开箱和备份保持写入顺序（旧到新），毫秒、续行、换行和脱敏正确"] = packed == expected
             out["日志文件清单按导出后实际字节数统计"] = all(
                 dict(files)[name] == len(payload) for name, payload in packed.items())
             out["OBS 日志和崩溃报告保留原格式"] = all(
                 zf.read(f"obs_{sub}/obs.txt") == native for sub in ("logs", "crashes"))
-            out["压缩包里说明了日志顺序"] = "从新到旧" in zf.read("info.txt").decode("utf-8-sig")
+            out["压缩包里说明了日志顺序"] = "从旧到新" in zf.read("info.txt").decode("utf-8-sig")
         exported = root / "exported.log"
         exported.write_bytes(packed["packs.log"])
-        out["下载工具读取原日志和倒序副本得到相同时间范围，保留毫秒"] = (
+        out["下载工具读取正序打包副本和原日志得到相同时间范围，保留毫秒"] = (
             fetch_logs.time_range(exported) == fetch_logs.time_range(root / "packs.log")
             == ("2026-12-17 08:00:00.123", "2026-12-17 08:00:01.123"))
         out["导出前后原始日志和去重指纹不变"] = (
@@ -291,7 +294,7 @@ def snapshot_checks(info):
 
         with (mock.patch.object(Path, "open", track), mock.patch.object(send_logs, "LOG_DIR", root),
               mock.patch.object(send_logs, "obs_log_files", return_value=[normal, crash]),
-              mock.patch.object(send_logs, "collect_info", collect), mock.patch.object(send_logs, "log"),
+              mock.patch.object(send_logs, "collect_info", collect),
               mock.patch.object(send_logs, "_LAST_SEND", {}),
               mock.patch.object(send_logs, "upload", side_effect=["TEST01", "TEST02"]) as upload):
             first = send_logs.send()
@@ -321,7 +324,7 @@ def snapshot_checks(info):
 
         previous = send_logs.content_fingerprint([evo], [])
         with evo.open("a", encoding="utf-8") as stream:
-            stream.write("2026-12-02 00:00:03 [WARN] 发送日志：打包出错（权限不足）\n")
+            stream.write("[25680.199 2026-12-02 00:00:03.000] [W|test_send_logs] 发送日志：打包出错（权限不足）\n")
         out["发送失败是新诊断信息，不复用之前的短码"] = previous != send_logs.content_fingerprint([evo], [])
         evo.write_bytes(b"x\n" + b"y" * 31 + b"\n")
         with mock.patch.object(send_logs, "MAX_LOG_BYTES", 32):
@@ -569,7 +572,7 @@ def fetch_checks(info):
         text = output.getvalue()
         out["试录摘要跟着 evo.log 导出；开发工具列出轮换日志和当前日志里的结果"] = (
             old in text and new in text and text.index(old) < text.index(new))
-        # 同文件内多条倒序试录摘要经 fetch_logs.report 仍按旧到新输出且超 10 条保留最新
+        # 同文件内多条正序试录摘要经 fetch_logs.report 仍按旧到新输出且超 10 条保留最新
         many = [f"2026-12-10 10:{i:02d}:00 试录结果：第 {i:02d} 次 · 成功" for i in range(12)]
         (logs / "evo.log.1").unlink()
         (logs / "evo.log").write_text("\n".join(many) + "\n", encoding="utf-8")
@@ -581,7 +584,7 @@ def fetch_checks(info):
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out_many:
             fetch_logs.report(many_dir)
         many_text = out_many.getvalue()
-        out["倒序单文件多条试录摘要仍按旧到新恢复且超过 10 条时保留最新 10 条"] = (
+        out["正序单文件多条试录摘要按旧到新保留最新 10 条"] = (
             many[0] not in many_text and many[1] not in many_text
             and all(item in many_text for item in many[2:])
             and [many_text.index(item) for item in many[2:]] == sorted(many_text.index(item) for item in many[2:]))

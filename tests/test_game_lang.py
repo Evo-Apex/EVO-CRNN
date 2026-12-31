@@ -23,6 +23,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import BLACK, MissingShots, load, report, run_collect, shot  # 要在项目代码之前导入
 
 import app_settings
@@ -127,7 +128,7 @@ def calibration_checks():
         reading = {"read_at": "2026-10-24 20:05:00", "player_name": None, "rank_tier": "白金",
                    "rank_division": "II", "rank_progress": 300, "score": 10300}
         storage.save_lobby(conn, reading)
-        calibration.calibrate(conn, reading, log=lambda line: None)
+        calibration.calibrate(conn, reading)
         out[key] = storage.get_match(conn, match_id)["rank_tier"]
         conn.close()
     return out
@@ -151,12 +152,13 @@ def setting_checks():
     game_lang._files.clear()
     app_settings.set_value(game_lang.SETTING_KEY, game_lang.AUTO)
 
-    said, steps = [], []
-    s = GameScreens(LazyEngine(SMALL_CROP_PARAMS), ["zh-CN", "xx"], {"xx": unreadable_screens()}, log=said.append)
+    said, steps = evo_log_list(), []
+    s = GameScreens(LazyEngine(SMALL_CROP_PARAMS), ["zh-CN", "xx"], {"xx": unreadable_screens()})
     for choice in ("auto", "xx", "xx", "auto", "yy"):
         s.use_choice(choice)
         steps.append((s.lang, s.locked))
     out["steps"], out["said"] = steps, said
+    evo_log_list()  # 下面只检查一种语言，不把它的日志混进上面的设置切换记录
     one = GameScreens(LazyEngine(SMALL_CROP_PARAMS), ["zh-CN"])
     one.use_choice("zh-CN")
     one.use_choice("auto")
@@ -205,12 +207,12 @@ def detect_checks(images):
     """GameScreens 认语言（用简体的截图，测试语言见 unreadable_screens）。"""
     engine = LazyEngine(SMALL_CROP_PARAMS)
     summary, other = images[SUMMARY], BLACK
-    out, said = {}, []
+    out, said = {}, evo_log_list()
 
     one = GameScreens(engine, ["zh-CN"])
     out["single"] = one.locked and one.detect(summary) == "summary"
 
-    s = GameScreens(engine, ["xx", "zh-CN"], {"xx": unreadable_screens()}, log=said.append)
+    s = GameScreens(engine, ["xx", "zh-CN"], {"xx": unreadable_screens()})
     first = (s.lang, s.locked)
     found = s.detect(summary)
     before = s.detectors["xx"].looked_alike

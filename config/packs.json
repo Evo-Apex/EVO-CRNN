@@ -191,7 +191,8 @@
     "height": 38,
     "vertical_padding": 16,
     "horizontal_padding": 24,
-    "cache_diff": 1.0
+    "cache_level": 40,
+    "cache_share": 0.001
   },
   "colors": {
     "white": 172,

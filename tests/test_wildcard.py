@@ -10,11 +10,8 @@
 运行：python tests/test_wildcard.py
 """
 
-import json
 import os
-from contextlib import redirect_stdout
 from datetime import datetime, timedelta
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -30,8 +27,7 @@ from match_start import closest_map, read_match_start
 from ocr import SMALL_CROP_PARAMS, LazyEngine, load_config
 from post_match import PostMatch, SOURCE_SUMMARY
 from screens import ScreenDetector
-from summary_page import detect_mode, read_summary, skip_fields, summary_readings, summary_to_match
-from teammates import read_teammates
+from summary_page import detect_mode, read_summary, skip_fields, summary_to_match
 
 FOLDER = SHOTS / "frames" / "wildcard_20261123_124314"
 COUNT = 787
@@ -186,9 +182,9 @@ def round_boundary_checks():
     """模拟识别出的画面，验证横幅重现和真实返回大厅的分界。"""
     conn = storage.connect(":memory:")
     try:
-        post = PostMatch(conn, log=lambda _: None)
+        post = PostMatch(conn)
         screens = load_config("screens.json", "zh-CN")
-        watcher = ScreenWatcher(None, screens, None, None, None, post, None, lambda _: None, keep_all=False)
+        watcher = ScreenWatcher(None, screens, None, None, None, post, None, keep_all=False)
         now = datetime(2026, 11, 26)
         first = {"mode": "wildcard", "map": "风暴点", "raw_map": "风暴点"}
         second = {"mode": "pubs", "map": "奥林匹斯", "raw_map": "奥林匹斯"}
@@ -226,8 +222,8 @@ def summary_mode_upgrade_checks():
         conn = storage.connect(":memory:")
         try:
             with TemporaryDirectory() as folder, mock.patch("live_collect.save_png"):
-                post = PostMatch(conn, log=lambda _: None)
-                watcher = SummaryWatcher(None, cfg, conn, post, Path(folder), lambda _: None, 10)
+                post = PostMatch(conn)
+                watcher = SummaryWatcher(None, cfg, conn, post, Path(folder), 10)
                 frame = fake_game.BLACK
                 watcher._record(results(first_place), ["名次没读到"] if first_place is None else [],
                                 frame, now, summary_mode=initial)

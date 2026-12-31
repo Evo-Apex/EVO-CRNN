@@ -382,6 +382,16 @@ def answers_checks(tmp):
     night = tmp / "answers_night"
     fake_frames(night, datetime(2026, 11, 2, 23, 59, 0), 2, step=30)
     crossed = [t for t, _ in ta.frame_files(night, datetime(2026, 11, 2, 23, 59, 0))]
+    new_logs = tmp / "new_format_logs"
+    new_logs.mkdir()
+    (new_logs / "evo.log").write_text(
+        "[12.345 2026-11-02 21:08:00.123] [I|live_collect] 进入大厅\n"
+        "[13.456 2026-11-02 21:08:01.456] [I|lobby] 大厅：钻石 I 555（总分 15555）\n"
+        "[120.000 2026-11-02 21:10:00.000] [I|live_collect] 进入开局画面\n"
+        "[180.000 2026-11-02 21:11:00.000] [I|in_match] 对局中：看到自己的界面\n",
+        encoding="utf-8",
+    )
+    new_events = ta.log_events(new_logs, start, end)
     return {
         f"读到这段时间 Evo 记下的两局（测试开始以前那局不算，录的时候被大厅校准补了 RP 也不算；"
         f"{[m['match_id'] for m in matches]}）":
@@ -401,6 +411,8 @@ def answers_checks(tmp):
             and result["局"][0]["时间段"] == ["2026-11-02 21:08:01", "2026-11-02 21:26:30"],
         f"过了半夜的截图算第二天（{[f'{t:%d %H:%M:%S}' for t in crossed]}）":
             [f"{t:%d %H:%M}" for t in crossed] == ["02 23:59"] * 3 + ["03 00:00"] * 3,
+        f"新日志前缀无行内时间时仍能切出大厅与对局事件（{len(new_events)} 条）":
+            [k for _, k in new_events] == ["lobby", "lobby", "match", "match"],
     }
 
 

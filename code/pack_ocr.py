@@ -5,7 +5,7 @@ import math
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from functools import cache
+from functools import cache, lru_cache
 
 import cv2
 import numpy as np
@@ -14,6 +14,55 @@ import ocr
 from paths import CONFIG_DIR
 
 _RAPIDOCR_MAX_SIDE = 2000
+_HDR_BLACK_MIN = 30
+_HDR_WHITE_MAX = 200
+_HDR_HIGH_MAX = 210
+_HDR_MIN_SPAN = 20
+_HDR_MAX_SPAN = 165
+_HDR_DEFAULT_WHITE = 179
+_HDR_S_BLEND = 0.55
+_HDR_GAMMA = 0.82
+
+
+@lru_cache(maxsize=64)
+def _hdr_lut(black, white):
+    x = np.arange(256, dtype=np.float32)
+    t = np.clip((x - black) / max(1.0, float(white - black)), 0.0, 1.0)
+    # 此处有意为之 用温和 S 曲线压住 85 到 115 中灰背景和橙边低通道 同时抬升蓝金红字与纯白
+    smooth = 3.0 * t * t - 2.0 * t * t * t
+    curved = ((1.0 - _HDR_S_BLEND) * t + _HDR_S_BLEND * smooth) ** _HDR_GAMMA
+    return np.clip(np.round(curved * 255.0), 0, 255).astype(np.uint8)
+
+
+def normalize_hdr_frame(frame):
+    """按需检测未色调映射的 HDR 发灰帧并执行非线性 LUT 归一化，正常 SDR 帧零拷贝原样返回。"""
+    if frame is None or not frame.size or frame.ndim != 3 or frame.dtype != np.uint8:
+        return frame
+    height, width = frame.shape[:2]
+    step = max(1, min(height, width) // 48)
+    sample = np.ascontiguousarray(frame[::step, ::step])
+    # 此处有意为之 先裁掉超宽屏或异形比例的纯黑黑边 避免黑边把 p5 拉到 0 导致跳过 HDR 归一化
+    active = (sample[:, :, 0] | sample[:, :, 1] | sample[:, :, 2]) != 0
+    rows = np.flatnonzero(active.sum(axis=1) > active.shape[1] // 4)
+    cols = np.flatnonzero(active.sum(axis=0) > active.shape[0] // 4)
+    if not rows.size or not cols.size:
+        return frame
+    sample = sample[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+    counts = np.bincount(sample.ravel(), minlength=256)
+    total = int(counts.sum())
+    if not total:
+        return frame
+    cdf = np.cumsum(counts)
+    # 此处有意为之 用 p5 判抬升暗底避开左侧暗角极暗像素 用 p99_9 替代绝对最大值避免光标亮点一票否决
+    p5 = int(np.searchsorted(cdf, total * 0.05))
+    p99_5 = int(np.searchsorted(cdf, total * 0.995))
+    p99_9 = int(np.searchsorted(cdf, total * 0.999))
+    if (p5 < _HDR_BLACK_MIN or p99_5 > _HDR_WHITE_MAX or p99_9 > _HDR_HIGH_MAX
+            or p99_9 - p5 < _HDR_MIN_SPAN or p99_5 - p5 > _HDR_MAX_SPAN):
+        return frame
+    # 此处有意为之 稀疏界面帧 p99_5 偏低时按高位分位与实测白点下限兜底 避免过度拉伸中灰
+    white = p99_5 if p99_5 >= 160 else max(p99_9, _HDR_DEFAULT_WHITE)
+    return cv2.LUT(frame, _hdr_lut(p5, white))
 
 
 @cache
@@ -166,14 +215,15 @@ class LineReader:
         if (padded_width > _RAPIDOCR_MAX_SIDE
                 and int(padded_height * (_RAPIDOCR_MAX_SIDE / padded_width)) <= 16):
             return []
-        prepared = cv2.resize(image, (scaled_width, target),
-                              interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-        prepared = cv2.copyMakeBorder(prepared, vertical, vertical, horizontal, horizontal, cv2.BORDER_CONSTANT)
-        gray = cv2.cvtColor(prepared, cv2.COLOR_BGR2GRAY)
+        resized = cv2.resize(image, (scaled_width, target),
+                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
         previous = self.cache.get(name)
         if (previous is not None and gray.shape == previous[0].shape
-                and cv2.mean(cv2.absdiff(gray, previous[0]))[0] < self.rules["cache_diff"]):
+                and float(np.mean(cv2.absdiff(gray, previous[0]) > self.rules["cache_level"]))
+                <= self.rules["cache_share"]):
             return previous[1]
+        prepared = cv2.copyMakeBorder(resized, vertical, vertical, horizontal, horizontal, cv2.BORDER_CONSTANT)
         if self.engine is None:
             self.engine = ocr.LazyEngine(ocr.SMALL_CROP_PARAMS)
         try:

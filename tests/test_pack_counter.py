@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from unittest.mock import Mock, patch
 
+from _bootstrap import evo_log_list
 import fake_game  # 先设临时数据目录
 from fake_game import BLACK, FakeCamera, report, run_collect
 
@@ -550,8 +551,8 @@ def watcher_checks(out, folder):
     frame = BLACK[::4, ::4].copy()
     with closing(storage.connect(folder / "watch.db")) as conn:
         engine = ocr.LazyEngine(ocr.SMALL_CROP_PARAMS)
-        logs = []
-        watcher = PackWatcher(engine, conn, logs.append)
+        logs = evo_log_list()
+        watcher = PackWatcher(engine, conn)
         with patch.object(watcher.detector, "read", wraps=watcher.detector.read) as read:
             for blocked in ({"in_match": True}, {"screen": "summary"}, {"screen": "xp"},
                             {"screen": "match_start"}, {"screen": "eliminated"}, {"season_importing": True},
@@ -623,7 +624,7 @@ def watcher_checks(out, folder):
 
     reconcile_log = folder / "reconcile-packs.log"
     with closing(storage.connect(":memory:")) as conn:
-        watcher = PackWatcher(None, conn, Mock(), folder=folder, log_path=reconcile_log)
+        watcher = PackWatcher(None, conn, folder=folder, log_path=reconcile_log)
         watcher.receipt_info = now, "测试账号", None
         watcher._save(Batch(now.timestamp(), 2, "稀有", "强闭环", "single"), None, None)
         watcher._save(Batch(now.timestamp(), 2, "稀有", "弱闭环", "single", pending=True), None, None)
@@ -635,7 +636,7 @@ def watcher_checks(out, folder):
         and "待核对：+2 稀有（单包）— 弱闭环（凭证：无截图）" in reconcile_text)
 
     with closing(storage.connect(":memory:")) as conn:
-        watcher = PackWatcher(None, conn, Mock(), folder=folder, log_path=reconcile_log)
+        watcher = PackWatcher(None, conn, folder=folder, log_path=reconcile_log)
         first = Screen("single", remaining=5, single_label="APEX组合包")
         last = Screen("single", remaining=2, single_label="APEX组合包")
         pages = (Screen("chooser", 1, "稀有"), Screen("other"), first, first, Screen("other"), last, last)
@@ -677,7 +678,8 @@ def watcher_checks(out, folder):
             and row is not None and (row["quantity"], row["heirloom"]) == (1, int(heirloom))
             and pack_log.count("已记账：+1 稀有") == 1
             and pack_log.count("开出传家宝碎片，保底进度已重置") == int(heirloom)
-            and not any(word in line for line in log for word in ("开箱", "传家宝", "已记账", "奖励页")))
+            # 主日志允许保留 live_collect 的当前状态行（如“局外｜开箱选择页”），但开箱流水明细只进 packs.log。
+            and not any(word in line for line in log for word in ("传家宝", "已记账", "识别到单包奖励页")))
 
     with patch.object(PackScreenDetector, "read", side_effect=lambda _, **kw: screens[FakeCamera.showing]) as read:
         run_collect(["选择", "动画", "奖励", "缓存"], lambda name: None if name == "缓存" else BLACK)
@@ -688,9 +690,9 @@ def watcher_checks(out, folder):
 
     # 保存异常时也只写 packs.log。
     err_log = folder / "err-packs.log"
-    main_logs = []
+    main_logs = evo_log_list()
     with closing(storage.connect(":memory:")) as conn:
-        watcher = PackWatcher(None, conn, main_logs.append, log_path=err_log)
+        watcher = PackWatcher(None, conn, log_path=err_log)
         with patch.object(watcher.counter, "finish", side_effect=OSError("磁盘只读")):
             watcher.finish(now)
     out["保存开箱记录异常也只写 packs.log，不向主日志发送开箱行"] = (
@@ -698,7 +700,7 @@ def watcher_checks(out, folder):
 
     # 短暂切换非大厅 screen 保留锁存防止重复记账 返回大厅与进入对局时清零锁存
     with closing(storage.connect(":memory:")) as conn:
-        watcher = PackWatcher(None, conn, Mock(), folder=folder / "latch-watcher", log_path=folder / "latch.log")
+        watcher = PackWatcher(None, conn, folder=folder / "latch-watcher", log_path=folder / "latch.log")
         with patch.object(watcher.detector, "read", side_effect=(
             Screen("chooser", 1, "稀有"), Screen("other"), Screen("single"), Screen("single"), Screen("single"),
         )):
@@ -732,7 +734,7 @@ def cold_reward_checks(out, folder):
         log_path = folder / "cold-packs.log"
         with patch.object(pack_watcher, "datetime") as clock:
             clock.now.return_value = now
-            watcher = PackWatcher(None, conn, Mock(), folder=folder, log_path=log_path)
+            watcher = PackWatcher(None, conn, folder=folder, log_path=log_path)
         pages = (Screen("batch"), Screen("batch"), Screen("other"), Screen("batch"),
                  Screen("chooser", 1, "稀有"), Screen("other"), Screen("single"), Screen("single"))
         with patch.object(watcher.detector, "read", side_effect=pages):
@@ -741,8 +743,8 @@ def cold_reward_checks(out, folder):
         watcher.finish(now + timedelta(seconds=1))
         log = log_path.read_text(encoding="utf-8")
         rows = conn.execute("SELECT quantity, status FROM pack_batches ORDER BY batch_id").fetchall()
-        out["冷启动撞见奖励页只提示一次启动时间，原有待核对与确认门槛继续生效"] = (
-            log.count("本轮采集启动于 20:00:00，尚未进入选择页") == 1
+        out["冷启动撞见奖励页只提示一次未进入选择页，原有待核对与确认门槛继续生效"] = (
+            log.count("本次采集尚未进入选择页") == 1
             and "选择页 1 × 稀有" in log
             and [tuple(row) for row in rows] == [(None, "pending"), (1, "confirmed")])
 
@@ -755,7 +757,7 @@ def late_heirloom_checks(out, folder):
     reward = Screen("single")
     shiny = Screen("single", heirloom=True)
     reset = "开出传家宝碎片，保底进度已重置"
-    logs = []
+    logs = evo_log_list()
 
     def observe(watcher, at, page, level=0):
         with patch.object(watcher.detector, "read", return_value=page):
@@ -766,7 +768,7 @@ def late_heirloom_checks(out, folder):
             observe(watcher, start + at, page, 32)
 
     with closing(storage.connect(":memory:")) as conn:
-        watcher = PackWatcher(None, conn, logs.append, log_path=folder / "cold-single.log")
+        watcher = PackWatcher(None, conn, log_path=folder / "cold-single.log")
         prior = pack_storage.insert_pack_batch(conn, 7, "稀有", recorded_at=now)
         empty = Screen("single", remaining=0)
         for tick, page in ((1, reward), (1.2, empty), (1.9, empty)):
@@ -788,7 +790,7 @@ def late_heirloom_checks(out, folder):
 
     log_path = folder / "late-packs.log"
     with closing(storage.connect(folder / "late-heirloom.db")) as conn:
-        watcher = PackWatcher(None, conn, logs.append, log_path=log_path)
+        watcher = PackWatcher(None, conn, log_path=log_path)
         earlier = pack_storage.insert_pack_batch(conn, 7, "稀有", recorded_at=now)
         save_normal_reward(watcher)
         batch_id = earlier + 1
@@ -828,7 +830,7 @@ def late_heirloom_checks(out, folder):
         ("结束采集", lambda watcher: watcher.finish(now)),
     ):
         with closing(storage.connect(":memory:")) as conn:
-            watcher = PackWatcher(None, conn, logs.append, log_path=log_path)
+            watcher = PackWatcher(None, conn, log_path=log_path)
             save_normal_reward(watcher)
             before = pack_storage.get_pack_batch(conn, 1)
             leave(watcher)
@@ -853,20 +855,26 @@ def pack_log_rotation_checks(out, folder):
         return real_replace(self, target)
 
     with patch.object(pack_watcher, "PACK_LOG_MAX_BYTES", 1), \
+         patch.object(pack_watcher.time, "monotonic", side_effect=[100.0, 100.345]), \
          patch.object(Path, "replace", lock_active):
         pack_watcher._append_pack_log(log_path, now, "当前消息1")
         pack_watcher._append_pack_log(log_path, later, "当前消息2")
     out["Windows 锁住活动日志轮转时仍追加当前消息且不误删旧归档（含毫秒时间戳）"] = (
         log_path.read_text(encoding="utf-8").splitlines() == [
-            "原日志", "2026-12-02 20:00:00.000 [INFO] 当前消息1", "2026-12-02 20:00:00.345 [INFO] 当前消息2",
+            "原日志",
+            "[100.000 2026-12-02 20:00:00.000] [I|pack_watcher] 当前消息1",
+            "[100.345 2026-12-02 20:00:00.345] [I|pack_watcher] 当前消息2",
         ]
         and all(log_path.with_name(f"{log_path.name}.{idx}").read_text(encoding="utf-8") == f"旧归档{idx}\n"
                 for idx in (1, 2, 3)))
 
-    with patch.object(pack_watcher, "PACK_LOG_MAX_BYTES", 1):
+    with patch.object(pack_watcher, "PACK_LOG_MAX_BYTES", 1), \
+         patch.object(pack_watcher.time, "monotonic", return_value=101.0):
         pack_watcher._append_pack_log(log_path, later, "轮转后消息")
     out["活动日志解锁后按顺序轮转，保留最近三份归档"] = (
-        log_path.read_text(encoding="utf-8").splitlines() == ["2026-12-02 20:00:00.345 [INFO] 轮转后消息"]
+        log_path.read_text(encoding="utf-8").splitlines() == [
+            "[101.000 2026-12-02 20:00:00.345] [I|pack_watcher] 轮转后消息",
+        ]
         and "当前消息2" in log_path.with_name(f"{log_path.name}.1").read_text(encoding="utf-8")
         and log_path.with_name(f"{log_path.name}.2").read_text(encoding="utf-8") == "旧归档1\n"
         and log_path.with_name(f"{log_path.name}.3").read_text(encoding="utf-8") == "旧归档2\n"
@@ -884,7 +892,7 @@ def account_resolve_error_checks(out, folder):
     # 首批账号解析失败不崩溃 正常落盘且留空 account_id
     first_log = folder / "resolve-first-packs.log"
     with closing(storage.connect(folder / "resolve-first.db")) as conn:
-        watcher = PackWatcher(None, conn, Mock(), folder=folder / "resolve-first-shots", log_path=first_log)
+        watcher = PackWatcher(None, conn, folder=folder / "resolve-first-shots", log_path=first_log)
         first_err = None
         try:
             with patch.object(watcher.detector, "read", side_effect=(*pages, Screen("single"))):
@@ -907,12 +915,12 @@ def account_resolve_error_checks(out, folder):
             and len(rows) == 1
             and tuple(rows[0]) == (expected_at, "FirstPlayer", None, 1, "confirmed")
             and watcher.receipt_info is None
-            and "[WARN] 解析开箱账号失败：database is locked" in log_text)
+            and "[W|pack_watcher] 解析开箱账号失败：database is locked" in log_text)
 
     # 次批账号解析失败不串号 不沿用上一批的 account_id 玩家名或时间戳
     second_log = folder / "resolve-second-packs.log"
     with closing(storage.connect(folder / "resolve-second.db")) as conn:
-        watcher = PackWatcher(None, conn, Mock(), folder=folder / "resolve-second-shots", log_path=second_log)
+        watcher = PackWatcher(None, conn, folder=folder / "resolve-second-shots", log_path=second_log)
         with patch.object(watcher.detector, "read", side_effect=pages):
             for i in range(4):
                 watcher.update(frame + i * 16, now + timedelta(seconds=i * 0.2), player_name="AccountA",
@@ -1007,7 +1015,7 @@ def receipt_outside_transaction_checks(out, folder):
     save_log = folder / "tx-save-packs.log"
     save_in_tx = []
     with closing(storage.connect(folder / "tx-save.db")) as conn:
-        watcher = PackWatcher(None, conn, Mock(), folder=save_shots_dir, log_path=save_log)
+        watcher = PackWatcher(None, conn, folder=save_shots_dir, log_path=save_log)
 
         def spy_save(img, target=None, *args, **kwargs):
             save_in_tx.append(conn.in_transaction)
@@ -1036,7 +1044,7 @@ def receipt_outside_transaction_checks(out, folder):
     heirloom_log = folder / "tx-heirloom-packs.log"
     heirloom_in_tx = []
     with closing(storage.connect(folder / "tx-heirloom.db")) as conn:
-        watcher = PackWatcher(None, conn, Mock(), folder=heirloom_shots_dir, log_path=heirloom_log)
+        watcher = PackWatcher(None, conn, folder=heirloom_shots_dir, log_path=heirloom_log)
         normal_seq = (
             (0.0, Screen("chooser", 1, "稀有")),
             (0.16, Screen("other")),

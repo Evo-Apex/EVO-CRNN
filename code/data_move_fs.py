@@ -16,6 +16,7 @@ from pathlib import Path
 
 import account_store
 import paths
+from evo_log import EVO_LOGI
 
 MARKER = "_moved_from.json"  # 搬完写在新位置：从哪里搬来的、搬了哪些（新的 Evo 打开后据此删旧的）
 # 只搬 Evo 自己的这几样，数据文件夹里别的东西不碰（万一数据文件夹指到了放着别的东西的地方）。
@@ -524,7 +525,7 @@ def marker_problem(info, old):
     return None
 
 
-def reject_marker(marker, log, reason):
+def reject_marker(marker, reason):
     """标记文件不对：改名成 `.bad`（留着以后查），写一行日志，照常启动。"""
     try:
         bad = marker.with_name(marker.name + ".bad")
@@ -532,10 +533,10 @@ def reject_marker(marker, log, reason):
         where = f"（改名为 {bad.name}）"
     except OSError as e:
         where = f"（改名没成功：{e}）"
-    log(f"数据文件夹：{marker} 里记的搬家信息不对（{reason}），不删任何东西{where}")
+    EVO_LOGI("data_move_fs", f"数据文件夹：{marker} 里记的搬家信息不对（{reason}），不删任何东西{where}")
 
 
-def delete_old(old, items, retry=DELETE_RETRY, log=None):
+def delete_old(old, items, retry=DELETE_RETRY):
     """删掉旧位置里搬走的顶层项和窗口缓存（别的不动）；文件夹空了也删掉。返回没删掉的项。
     每一项都要能对回 old 里的一项才删（2026-12-06：items 可能是别人写的 `..`、绝对路径，
     `(old / item).resolve().parent` 不等于 `old.resolve()` 就跳过、记一行日志）。"""
@@ -572,8 +573,8 @@ def delete_old(old, items, retry=DELETE_RETRY, log=None):
                     left.append(name)
                     break
                 time.sleep(0.5)
-    if skip and log is not None:
-        log(f"数据文件夹：旧位置 {old} 里记的 {skip} 不是它里面的一项，不删")
+    if skip:
+        EVO_LOGI("data_move_fs", f"数据文件夹：旧位置 {old} 里记的 {skip} 不是它里面的一项，不删")
     try:
         old.rmdir()  # 空了才删得掉（C 盘默认位置里留着指路文件，就不会空）
     except OSError:

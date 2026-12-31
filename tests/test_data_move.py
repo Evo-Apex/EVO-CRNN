@@ -37,6 +37,7 @@ import time
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import _TEMP, report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings
@@ -141,8 +142,8 @@ def pointer_checks():
         found = paths.resolve_data_dir({}, True, probe, empty, create=False)
         out["只看不建（看别的 Evo 用哪份数据时）：说是程序旁边，但不建文件夹"] = (
             found == (probe.parent / "Evo Tracker Data", "default") and not found[0].exists())
-    logs = []
-    remember = lambda d, src, where, frozen=True: data_move.remember_location(logs.append, d, src, where, frozen)  # noqa: E731
+    logs = evo_log_list()
+    remember = lambda d, src, where, frozen=True: data_move.remember_location(d, src, where, frozen)  # noqa: E731
     out["打包版、数据在程序旁边：记进 C 盘的指路文件"] = (
         remember(sibling, "default", empty) and paths.read_pointer(empty / "data_location.txt") == sibling
         and "装了安装版" in logs[-1])
@@ -273,8 +274,8 @@ def after_start_checks():
     new = ROOT / "a" / "new" / "Evo Tracker Data"
     items = data_move.move_files(old, new)
     data_move._write_json(new / data_move.MARKER, {"from": str(old), "items": items, "keep_old": False})
-    log = []
-    data_move.after_start(log.append, new)
+    log = evo_log_list()
+    data_move.after_start(new)
     result = data_move.take_result()
     out[f"新位置打开后：删掉旧位置搬走的和窗口缓存，用户自己的文件不动（剩下 {sorted(p.name for p in old.iterdir())}）"] = (
         sorted(p.name for p in old.iterdir()) == ["我的笔记.txt"] and not (new / data_move.MARKER).exists())
@@ -284,7 +285,7 @@ def after_start_checks():
     shutil.rmtree(old)
     old = make_data(fresh("a/old2"))
     data_move._write_json(new / data_move.MARKER, {"from": str(old), "items": [], "keep_old": True})
-    data_move.after_start(lambda _: None, new)
+    data_move.after_start(new)
     result = data_move.take_result()
     out["改用那里已有的数据：原来的一样都不删"] = games_in(old) == 3 and result["kept"]
     out[f"旧位置没有录像：不提录像（{result}）"] = "videos" not in result
@@ -295,14 +296,14 @@ def after_start_checks():
         data_move.recordings_in(old) == count and data_move.recordings_in(ROOT / "a" / "没有") == 0)
     marker = {"from": str(old), "items": ["captures", "logs"], "keep_old": False, "recordings": count}
     data_move._write_json(new / data_move.MARKER, marker)
-    data_move.after_start(lambda _: None, new)
+    data_move.after_start(new)
     result = data_move.take_result()
     out[f"搬完：录像还在旧位置、一个没少，结果里写着有几个（{result}）"] = (
         data_move.recordings_in(old) == count and result["videos"] == count and result["videos_movable"])
     data_move._write_json(new / data_move.MARKER, marker)
     app_settings.set_value("recording_dir", str(ROOT / "a" / "录像"))
     try:
-        data_move.after_start(lambda _: None, new)
+        data_move.after_start(new)
     finally:
         app_settings.set_value("recording_dir", None)
     result = data_move.take_result()
@@ -310,7 +311,7 @@ def after_start_checks():
     wrong = []
     for value in ("3", -1, True, None, [3], 1.5):  # 标记可能是别人写的：不是正整数就当没有
         data_move._write_json(new / data_move.MARKER, dict(marker, recordings=value))
-        data_move.after_start(lambda _: None, new)
+        data_move.after_start(new)
         if "videos" in (data_move.take_result() or {"videos": "没有结果"}):
             wrong.append(value)
     out[f"标记里录像个数写得不对：当没有，照常打开（{wrong}）"] = not wrong
@@ -354,7 +355,7 @@ def bad_marker_checks():
     victim = make_data(fresh("b/victim"))
     (victim / "我的笔记.txt").write_text("别删", encoding="utf-8")
     marker, bad = new / data_move.MARKER, new / (data_move.MARKER + ".bad")
-    logs = []
+    logs = evo_log_list()
     cases = (
         ("from 写成 null", {"from": None, "items": []}),
         ("from 是相对路径", {"from": "..\\..\\victim", "items": []}),
@@ -371,7 +372,7 @@ def bad_marker_checks():
         data_move._write_json(marker, info)
         logs.clear()
         try:
-            data_move.after_start(logs.append, new)
+            data_move.after_start(new)
             survived = True
         except Exception:  # noqa: BLE001  标记不对时不能抛（Evo 每次启动都会崩）
             survived = False
@@ -394,7 +395,7 @@ def bad_marker_checks():
     bad.unlink(missing_ok=True)
     logs.clear()
     with (mock.patch.object(data_move, "delete_old", _no_fs), mock.patch.object(paths, "same_path", _no_fs)):
-        data_move.after_start(logs.append, new)
+        data_move.after_start(new)
     result = data_move.take_result()
     out[f"从网络盘搬回来：不删 NAS 上的旧数据、不去连它，顶部说旧的还在哪（{result}）"] = (
         result is not None and result["ok"] and result["kept"] and result["from"] == nas and result["games"] == 3
@@ -403,7 +404,7 @@ def bad_marker_checks():
     old = make_data(fresh("b/old"))
     outside = make_data(fresh("b/outside"))
     logs.clear()
-    data_move.delete_old(old, ["data", "..\\outside"], log=logs.append)
+    data_move.delete_old(old, ["data", "..\\outside"])
     out["删旧位置：每一项都要是旧文件夹里的一项（带 .. 的跳过、记日志），正常的那几项照删"] = (
         not (old / "data").exists() and not (old / "webview").exists() and outside.exists()
         and (outside / "data").exists() and any("不是它里面的一项" in line for line in logs))
@@ -413,7 +414,7 @@ def bad_marker_checks():
     elsewhere.mkdir(parents=True, exist_ok=True)
     (elsewhere / "01.png").write_bytes(b"x")
     _winapi.CreateJunction(str(elsewhere), str(old / "captures"))
-    left = data_move.delete_old(old, ["captures", "data"], log=logs.append)
+    left = data_move.delete_old(old, ["captures", "data"])
     out[f"旧位置里的截图文件夹是联接：不跟过去删，说没删掉（{left}）；别的照删"] = (
         left == ["captures"] and (elsewhere / "01.png").is_file() and not (old / "data").exists())
     os.rmdir(old / "captures")
@@ -718,7 +719,7 @@ def rollback_and_atomic_checks():
         conn = storage.connect(src / "data" / "evo.db")
         storage.insert_match(conn, {"placement": 1, "ended_at": "2026-10-29 22:00:00"})
         conn.close()
-        data_move.after_start(lambda _: None, src)
+        data_move.after_start(src)
         out["relaunch 失败回滚：清标记、复原两份指路文件、清理副本且后续对局不被删"] = (
             job["phase"] == "failed"
             and calls == [("hold", True), ("relaunch",), ("hold", False)]

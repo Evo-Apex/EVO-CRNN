@@ -14,10 +14,12 @@
 """
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 
+from _bootstrap import capture_evo_logs
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import live_collect
@@ -73,13 +75,12 @@ def results(placement=8, squad=3, kills=3, damage=688, survival="16:03", revives
 
 
 def watcher(name, names=None):
-    """一个往临时文件夹里记的 SummaryWatcher → (watcher, 数据库连接, 假 PostMatch, 日志列表)。"""
+    """一个往临时文件夹里记的 SummaryWatcher → (watcher, 数据库连接, 假 PostMatch)。"""
     folder = DATA_DIR / "live-collect-test" / name
     folder.mkdir(parents=True, exist_ok=True)
     conn = storage.connect(folder / "test.db")
-    log = []
     post = FakePost()
-    return live_collect.SummaryWatcher(None, {}, conn, post, folder, log.append, 10.0, names), conn, post, log
+    return live_collect.SummaryWatcher(None, {}, conn, post, folder, 10.0, names), conn, post
 
 
 OLD, NEW = np.full((40, 40, 3), 1, np.uint8), np.full((40, 40, 3), 2, np.uint8)  # 先存下的那一帧、补全时那一帧
@@ -111,9 +112,9 @@ def newer_frame_checks():
     out = {}
     # 补全过：第一次名次没滑进来就切走，4 秒后切回来补全；补全时那一帧上自己的名字没读到（只在先前那一帧上读得到）
     names = FakeNames(known=OLD)
-    shot, conn, post, log = watcher("newer-frame", names)
+    shot, conn, post = watcher("newer-frame", names)
     calls, fake = mates_spy()
-    with mock.patch("live_collect.read_teammates", fake):
+    with mock.patch("live_collect.read_teammates", fake), capture_evo_logs():
         shot._record(results(placement=None), ["名次：没读到（OCR 原文：无）"], OLD, WHEN)
         shot._record(results(), [], NEW, WHEN + timedelta(seconds=4))
         shot.catch_up()
@@ -124,9 +125,9 @@ def newer_frame_checks():
 
     # 没补全过：只读存下的那一帧，名字读到了就不再读别的
     names = FakeNames(known=OLD)
-    shot, conn, post, log = watcher("no-upgrade", names)
+    shot, conn, post = watcher("no-upgrade", names)
     calls, fake = mates_spy()
-    with mock.patch("live_collect.read_teammates", fake):
+    with mock.patch("live_collect.read_teammates", fake), capture_evo_logs():
         shot._record(results(), [], OLD, WHEN)
         shot.catch_up()
     out["没补全过的局：只读存下的那一帧，没有 fallback"] = calls == [(1, None)]
@@ -134,9 +135,9 @@ def newer_frame_checks():
     conn.close()
 
     # 补全前已经读过队友（比如回过大厅又在大厅里打开这一局）：补全不会让它再读一次
-    shot, conn, post, log = watcher("already-read")
+    shot, conn, post = watcher("already-read")
     calls, fake = mates_spy()
-    with mock.patch("live_collect.read_teammates", fake):
+    with mock.patch("live_collect.read_teammates", fake), capture_evo_logs():
         shot._record(results(placement=None), ["名次：没读到（OCR 原文：无）"], OLD, WHEN)
         shot.catch_up()
         shot._record(results(), [], NEW, WHEN + timedelta(seconds=4))
@@ -148,9 +149,9 @@ def newer_frame_checks():
 
 def disk_full_checks():
     """第一次存一局时截图存不下：这一局照样入库。"""
-    shot, conn, post, log = watcher("disk-full")
+    shot, conn, post = watcher("disk-full")
     crashed = None
-    with mock.patch("live_collect.save_png", side_effect=NO_SPACE):
+    with mock.patch("live_collect.save_png", side_effect=NO_SPACE), capture_evo_logs() as log:
         try:
             shot._record(results(), [], FRAME, WHEN)
         except OSError as e:  # 改坏了的话这里会接住，报 ❌ 而不是让整组测试崩掉
@@ -172,17 +173,18 @@ def disk_full_checks():
 
 def catch_up_checks():
     """同一页又读到、补全数字时截图存不下：补上的项照样写进库。"""
-    shot, conn, post, log = watcher("retry-disk-full")
-    shot._record(results(placement=None), ["名次：没读到（OCR 原文：无）"], FRAME, WHEN)  # 第一次：名次没滑进来，待确认
-    match_id = post.saved[0]
-    first = storage.get_match(conn, match_id)
-    image = data_absolute(first["evidence_path"]) if first["evidence_path"] else None
-    crashed = None
-    with mock.patch("live_collect.save_png", side_effect=NO_SPACE):  # 名次滑进来了，补全时磁盘满
-        try:
-            shot._record(results(), [], FRAME, WHEN + timedelta(seconds=3))
-        except OSError as e:
-            crashed = e
+    shot, conn, post = watcher("retry-disk-full")
+    with capture_evo_logs() as log:
+        shot._record(results(placement=None), ["名次：没读到（OCR 原文：无）"], FRAME, WHEN)  # 第一次：名次没滑进来，待确认
+        match_id = post.saved[0]
+        first = storage.get_match(conn, match_id)
+        image = data_absolute(first["evidence_path"]) if first["evidence_path"] else None
+        crashed = None
+        with mock.patch("live_collect.save_png", side_effect=NO_SPACE):  # 名次滑进来了，补全时磁盘满
+            try:
+                shot._record(results(), [], FRAME, WHEN + timedelta(seconds=3))
+            except OSError as e:
+                crashed = e
     row = storage.get_match(conn, match_id)
     out = {
         f"补全时截图存不下：补上的名次照样写进库，编号不变、不多存一局（{crashed or '没抛异常'}）":
@@ -203,7 +205,7 @@ def snapshot_checks():
     frame = OLD.copy()
     cfg = {"screens": {s: {"label": s} for s in ("lobby", "champion", "xp", "eliminated")}}
     post = mock.Mock()
-    screen = live_collect.ScreenWatcher(None, cfg, {}, {}, {}, post, DATA_DIR, lambda _: None, keep_all=False)
+    screen = live_collect.ScreenWatcher(None, cfg, {}, {}, {}, post, DATA_DIR, keep_all=False)
     screen.update("lobby", frame, WHEN)
     screen.update("lobby", frame, WHEN)
     out["不留全部截图时大厅照常轮询，不留整图"] = (
@@ -238,7 +240,7 @@ def snapshot_checks():
         out["经验页只见一帧，仍可在无图时补读原图"] = (
             read_xp.call_count == 1 and np.array_equal(read_xp.call_args.args[1], NEW) and screen.held is None)
 
-    summary, conn, post, _ = watcher("deferred-copy")
+    summary, conn, post = watcher("deferred-copy")
     readings = [(results(placement=None), ["名次未读全"]), (results(), []), (results(), [])]
     with mock.patch("live_collect.read_summary", side_effect=readings):
         frame.fill(1)
@@ -256,7 +258,7 @@ def snapshot_checks():
             and post.saved == post.upgraded and len(post.saved) == 1)
     conn.close()
     # 第一张读到更多非关键项，但实际存的是后面连续两张稳定时的末帧。
-    summary, conn, _, _ = watcher("deferred-stable")
+    summary, conn, _ = watcher("deferred-stable")
     readings = [(results(), []), (results(revives=None), []), (results(revives=None), [])]
     with mock.patch("live_collect.read_summary", side_effect=readings):
         for pixel in (1, 2, 3):
@@ -318,7 +320,7 @@ def collect_hotpath_checks():
         width, height, method, label = 2560, 1440, "dxcam", "dxcam"
         dark = None
 
-        def __init__(self, _log):
+        def __init__(self):
             self.i = 0
 
         def grab(self, new_frame_only=True):
@@ -372,15 +374,10 @@ def collect_hotpath_checks():
 
     db = DATA_DIR / "live-collect-test" / "hotpath.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    checkpoints = []
-    match_tags = []
+    status_lines = []
 
-    def record_checkpoint(line):
-        if "[INFO] 在" in line:
-            message, _, detail = line.split("[INFO] ", 1)[1].partition("｜局 ")
-            checkpoints.append((state["frame"], message))
-            if detail:
-                match_tags.append(detail.split("｜", 1)[0])
+    def record_status(module, message):
+        status_lines.append((state["frame"], module, message))
 
     with mock.patch.object(live_collect.wgc_capture, "GameCamera", FakeCam), \
             mock.patch.object(live_collect, "time", FakeClock()), \
@@ -401,9 +398,10 @@ def collect_hotpath_checks():
             mock.patch.object(live_collect.Hud, "top_snip", return_value="top"), \
             mock.patch.object(live_collect.Hud, "changed", return_value=False), \
             mock.patch.object(live_collect.Hud, "own_name_snip", return_value="Me"), \
-            mock.patch.object(live_collect.Hud, "read_name", return_value="Me"):
+            mock.patch.object(live_collect.Hud, "read_name", return_value="Me"), \
+            mock.patch.object(live_collect, "EVO_LOGI_10s", side_effect=record_status):
         # 帧序 1=开局 2=存活 3=冠军 奇数帧存活转冠军横幅必须当帧命中
-        live_collect.collect(db_path=db, stop=stop, log=record_checkpoint, match_interval=0.3, game_aspect="16:9")
+        live_collect.collect(db_path=db, stop=stop, match_interval=0.3, game_aspect="16:9")
 
     conn = storage.connect(db)
     placements = [r["placement"] for r in conn.execute("SELECT placement FROM matches ORDER BY match_id")]
@@ -412,13 +410,16 @@ def collect_hotpath_checks():
     code_vars = co.co_varnames + co.co_cellvars
     out[f"局内存活转吃鸡奇数首帧即认出冠军横幅（placements={placements}, detect={detect_calls}）"] = (
         placements == [1] and "冠军" in detect_calls and "存活" not in detect_calls)
-    out[f"跳过总结页时立即报入库，第三张大厅新帧才切页（{checkpoints}）"] = (
-        len(match_tags) == 4 and len(set(match_tags)) == 1
-        and checkpoints == [(1, "在 #1(预计) 编号局内（开局画面｜排位）｜进局"),
-                        (2, "在 #1(预计) 编号局内（存活｜排位）"),
-                        (3, "在局外（识别到：冠军横幅）｜离开 #1(预计)"),
-                        (4, "在局外（识别到：冠军横幅）｜入库 #1"),
-                        (8, "在局外（识别到：大厅）")])
+    out[f"状态快照直接由 live_collect 输出（{status_lines}）"] = status_lines == [
+        (1, "live_collect", "对局中｜识别中｜排位"),
+        (2, "live_collect", "对局中｜存活｜排位"),
+        (3, "live_collect", "局外｜冠军横幅"),
+        (4, "live_collect", "局外｜大厅"),
+        (5, "live_collect", "局外｜大厅"),
+        (6, "live_collect", "局外｜大厅"),
+        (7, "live_collect", "局外｜大厅"),
+        (8, "live_collect", "局外｜大厅"),
+    ]
     out[f"collect() 无 champion_skip 且退出 gc 时 detector 已释放（alive={state['detector_alive_at_gc']}）"] = (
         not hasattr(live_collect, "champion_skip")
         and "detect_screen" not in code_vars
@@ -453,7 +454,7 @@ def _play_foreground(*, back_to_lobby=True):
         width, height, method, label = 2560, 1440, "dxcam", "dxcam"
         dark = None
 
-        def __init__(self, _log):
+        def __init__(self):
             pass
 
         def grab(self, new_frame_only=True):
@@ -519,7 +520,8 @@ def _play_foreground(*, back_to_lobby=True):
             mock.patch.object(live_collect.Hud, "changed", return_value=False), \
             mock.patch.object(live_collect.Hud, "own_name_snip", return_value="Me"), \
             mock.patch.object(live_collect.Hud, "read_name", return_value="Me"):
-        live_collect.collect(db_path=db, stop=stop, log=logs.append, match_interval=0.3, game_aspect="16:9")
+        with capture_evo_logs(target=logs):
+            live_collect.collect(db_path=db, stop=stop, match_interval=0.3, game_aspect="16:9")
 
     conn = storage.connect(db)
     placements = [r["placement"] for r in conn.execute("SELECT placement FROM matches ORDER BY match_id")]
@@ -572,7 +574,7 @@ def recording_handoff_checks():
 
     checks = {}
     for fault in ("update", "note_place", "_snapshot_account", "_background", "_save_pending"):
-        owner = live_collect.match_recording.MatchRecorder(lambda _: None, settings=dict, data_dir=DATA_DIR)
+        owner = live_collect.match_recording.MatchRecorder(settings=dict, data_dir=DATA_DIR)
         backend = owner.rec = mock.Mock(out_dir=DATA_DIR)
         owner.genuine, owner.limit = True, 0
         owner.update = mock.Mock()
@@ -590,7 +592,7 @@ def recording_handoff_checks():
             and (threads[0] is threading.current_thread()) == (fault in ("_snapshot_account", "_background"))
         )
 
-    owner = live_collect.match_recording.MatchRecorder(lambda _: None, settings=dict, data_dir=DATA_DIR)
+    owner = live_collect.match_recording.MatchRecorder(settings=dict, data_dir=DATA_DIR)
     backend = owner.rec = mock.Mock()
     cancel = threading.Event()
     owner._starting = {"rec": backend, "done": threading.Event(), "cancel": cancel}
@@ -601,7 +603,7 @@ def recording_handoff_checks():
         and not backend.finish.called and not backend.abort.called
     )
     module = live_collect.match_recording
-    owner = module.MatchRecorder(lambda _: None, settings=dict, data_dir=DATA_DIR)
+    owner = module.MatchRecorder(settings=dict, data_dir=DATA_DIR)
     backend = owner.rec = mock.Mock(out_dir=DATA_DIR)
     owner.keep_only, owner.limit = {"kill": {"on": True}}, 12345
     owner.update, owner.tick_tail = mock.Mock(side_effect=RuntimeError("update")), mock.Mock()
@@ -641,7 +643,7 @@ def squad_out_debounce_and_recover_checks():
             width, height, method, label = 2560, 1440, "dxcam", "dxcam"
             dark = None
 
-            def __init__(self, _log):
+            def __init__(self):
                 self.i = 0
 
             def grab(self, new_frame_only=True):
@@ -736,7 +738,8 @@ def squad_out_debounce_and_recover_checks():
                 mock.patch.object(live_collect.Hud, "read_name", return_value="Me"),
             ):
                 stack.enter_context(ctx)
-            live_collect.collect(db_path=db, stop=stop, log=logs.append, match_interval=0.3, game_aspect="16:9")
+            with capture_evo_logs(target=logs):
+                live_collect.collect(db_path=db, stop=stop, match_interval=0.3, game_aspect="16:9")
         conn = storage.connect(db)
         rows = conn.execute("SELECT placement FROM matches ORDER BY match_id").fetchall()
         conn.close()
@@ -768,7 +771,7 @@ def squad_out_debounce_and_recover_checks():
     with mock.patch.object(live_collect.match_recording.MatchRecorder, "tick_tail") as tail:
         p5, _, logs5, _, _ = run_seq("stale-hud", seq_stale)
 
-    watch = live_collect.NoGameWatch(lambda _: None, in_front=lambda: True)
+    watch = live_collect.NoGameWatch(in_front=lambda: True)
     with mock.patch.object(live_collect, "NoGameWatch", return_value=watch), \
             mock.patch.object(watch, "update", wraps=watch.update) as checks:
         run_seq("stale-watch", ["开局", "存活", "旧帧", "旧帧", "黑帧"])
@@ -802,12 +805,35 @@ def squad_out_debounce_and_recover_checks():
     }
 
 
+def status_snapshot_checks():
+    """状态行只读原字段：有 post.match_id 显示确认编号，没有就写对局中/局外。"""
+    match = SimpleNamespace(active=True, state="存活")
+    post = SimpleNamespace(match_id=None, info={"legend": "艾克赛尔", "mode": "ranked"})
+    packs = SimpleNamespace(counter=SimpleNamespace(chooser=False, result=None, transition=None))
+    seasons = SimpleNamespace(on=False, showing=False)
+    before = live_collect._current_status(None, match, post, packs, seasons)
+    post.match_id = 395
+    confirmed = live_collect._current_status(None, match, post, packs, seasons)
+    match.active = False
+    outside = live_collect._current_status("summary", match, post, packs, seasons)
+    post.match_id = None
+    outside_plain = live_collect._current_status("lobby", match, post, packs, seasons)
+    return {
+        "状态快照只读原字段：未入库不带预计编号，入库后用 post.match_id": (
+            before == "对局中｜存活｜艾克赛尔｜排位"
+            and confirmed == "对局 #395｜存活｜艾克赛尔｜排位"
+            and outside == "局外｜结算总结页｜#395"
+            and outside_plain == "局外｜大厅"
+        ),
+    }
+
+
 def main():
     print("记录程序存截图存不下（总结页先入库）；补全过的局读队友用哪一帧")
     return report({**disk_full_checks(), **catch_up_checks(), **newer_frame_checks(), **snapshot_checks(),
                    **classify_checks(), **collect_hotpath_checks(),
                    **foreground_pause_checks(), **recording_failure_checks(), **recording_handoff_checks(),
-                   **squad_out_debounce_and_recover_checks()})
+                   **squad_out_debounce_and_recover_checks(), **status_snapshot_checks()})
 
 
 if __name__ == "__main__":

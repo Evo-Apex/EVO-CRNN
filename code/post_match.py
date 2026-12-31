@@ -57,6 +57,7 @@ import threading
 from datetime import datetime, timedelta
 
 import game_accounts
+from evo_log import EVO_LOGI, EVO_LOGW
 import modes
 import ranks
 import seasons
@@ -110,6 +111,7 @@ MATE_SIMILAR = 0.6  # 对局中和总结页的队友名字这么像就算同一�
 # 自己的名字：一个是另一个的开头、短的至少这么多个字（不管空格），才当作被截短了（游戏只截短长名字；
 # 太短的可能真是两个账号，如 "Bob" 和 "Bobby"）
 TRUNCATED_NAME_MIN = 8
+PLAYER_NAME_AUTHORITY = {"对局中": 1, "总结页": 2, "大厅": 3}  # 玩家名来源权威等级 大厅最高 对局中最低
 
 
 def xp_score(reading, problems):
@@ -382,14 +384,14 @@ def recheck_hud_rps(conn):
                 fields["placement"] = None
             update_unedited(conn, row["match_id"], fields)
         else:
-            settle(conn, row["match_id"], log=lambda _: None)
+            settle(conn, row["match_id"])
         why = "自己中途回了大厅" if quit_ else "队伍不满"
         out.append((row["match_id"], f"编号 {row['match_id']}（{why}）：以前按右上角记的 RP {row['rp_delta']:+d} 不用了"
                                      "（游戏一般会免扣），等大厅校准补"))
     return out
 
 
-def settle(conn, match_id, log=print):
+def settle(conn, match_id):
     """按这一局各来源的读数（readings 表）定下名次、击杀、助攻、伤害、老板分、RP，并重写备注、待确认。
     备注里其他来源写的问题（经验值页明细对不上……）保留。"""
     row = storage.get_match(conn, match_id)
@@ -421,11 +423,11 @@ def settle(conn, match_id, log=print):
         problems = [p for p in problems if not p.startswith("名次")]
         if len({placement[s] for s in order}) > 1:
             notes.append("名次对不上：" + "、".join(f"{s}第 {placement[s]}" for s in order) + "，请核对")
-            log(f"           ⚠ {notes[-1]}（编号 {match_id}，先记第 {value} 名）")
+            EVO_LOGW("post_match", f"           ⚠ {notes[-1]}（编号 {match_id}，先记第 {value} 名）")
         elif row["placement"] is None:
-            log(f"           名次没读到，用{order[0]}的第 {value} 名补上（编号 {match_id}）")
+            EVO_LOGI("post_match", f"           名次没读到，用{order[0]}的第 {value} 名补上（编号 {match_id}）")
         elif len(order) > 1:
-            log(f"           名次核对：{'、'.join(order)}都是第 {value}（编号 {match_id}）")
+            EVO_LOGI("post_match", f"           名次核对：{'、'.join(order)}都是第 {value}（编号 {match_id}）")
     elif placement.get(SOURCE_HUD) is not None and quit_:
         fields["placement"] = None  # 退出那一刻还剩几队，不是名次（以前的版本记过，清掉）
     elif placement.get(SOURCE_HUD) is not None:  # 只有对局中的剩余小队数：只用来补，不参与核对
@@ -475,16 +477,16 @@ def settle(conn, match_id, log=print):
         if row["rp_source"] == SOURCE_HUD:  # 以前的版本按右上角记的：清掉，等大厅校准
             fields["rp_delta"], fields["rp_source"] = None, None
         why = "自己中途回了大厅" if quit_ else f"队伍不满（对局中只认出 {_hud_mate_count(conn, match_id)} 名队友）"
-        log(f"           {why}：右上角的 RP {hud_rp:+d} 不是最终的（游戏一般会免扣），等经验值页、大厅校准（编号 {match_id}）")
+        EVO_LOGI("post_match", f"           {why}：右上角的 RP {hud_rp:+d} 不是最终的（游戏一般会免扣），等经验值页、大厅校准（编号 {match_id}）")
     if row["mode"] is None and (source is not None or hud_has_rp):
         fields["mode"] = modes.RANKED  # 有排位点数说明是排位赛，RP 本身未必采用
     if source is not None and "rp_delta" not in edited:
         fields["rp_delta"], fields["rp_source"] = value, source
         hud = got["rp_delta"].get(SOURCE_HUD)
         if source == SOURCE_XP and hud is not None and hud != value:
-            log(f"           RP 核对：经验值页 {value:+d}，对局中最后读到 {hud:+d}（编号 {match_id}；记经验值页的）")
+            EVO_LOGI("post_match", f"           RP 核对：经验值页 {value:+d}，对局中最后读到 {hud:+d}（编号 {match_id}；记经验值页的）")
         elif source == SOURCE_XP and hud is not None:
-            log(f"           RP 核对：经验值页、对局中都是 {value:+d}（编号 {match_id}）")
+            EVO_LOGI("post_match", f"           RP 核对：经验值页、对局中都是 {value:+d}（编号 {match_id}）")
         if source != SOURCE_XP:
             problems = [p for p in problems if not p.startswith("RP：")]
             if row["rp_delta"] is None:
@@ -529,13 +531,13 @@ def settle(conn, match_id, log=print):
     fields["needs_review"] = int(bool(all_notes))
     update_unedited(conn, match_id, fields)
     if filled:
-        log(f"           用别的来源补上（编号 {match_id}）：{'、'.join(filled)}")
+        EVO_LOGI("post_match", f"           用别的来源补上（编号 {match_id}）：{'、'.join(filled)}")
     for note in notes:
         if note.startswith("对局中读到的"):
-            log(f"           ⚠ {note}（编号 {match_id}）")
+            EVO_LOGW("post_match", f"           ⚠ {note}（编号 {match_id}）")
 
 
-def save_rotation_map(conn, match_id, name, label, log):
+def save_rotation_map(conn, match_id, name, label):
     """下载完成时再次核对，只给地图仍为空、没有手动修改过地图的非自定义局补地图。
     readings 记一行来源"地图轮换"。label：模式的名字（排位、匹配），写日志用。"""
     cur = conn.execute("UPDATE matches SET map = ? WHERE match_id = ? AND map IS NULL AND mode IS NOT ? "
@@ -543,10 +545,10 @@ def save_rotation_map(conn, match_id, name, label, log):
     conn.commit()
     if cur.rowcount:
         storage.save_readings(conn, match_id, SOURCE_ROTATION, {"map": name}, f"{datetime.now():{STAMP}}")
-        log(f"           开局画面没认出地图，按当时的{label}轮换补上：{name}（编号 {match_id}）")
+        EVO_LOGI("post_match", f"           开局画面没认出地图，按当时的{label}轮换补上：{name}（编号 {match_id}）")
 
 
-def fill_map_later(db_path, match_id, mode, window, log):
+def fill_map_later(db_path, match_id, mode, window):
     """PostMatch._fill_map 的后半：存着的轮换没覆盖到这一局，下载一次再查（在另一个线程里跑，用自己的数据库连接）。
     出了错只写日志，不影响记录。"""
     import map_rotation
@@ -555,20 +557,20 @@ def fill_map_later(db_path, match_id, mode, window, log):
     try:
         result = map_rotation.fetch()
         if not result["ok"]:
-            log(f"           开局画面没认出地图；下载地图轮换没成功（{result['error']}），地图空着（编号 {match_id}）")
+            EVO_LOGI("post_match", f"           开局画面没认出地图；下载地图轮换没成功（{result['error']}），地图空着（编号 {match_id}）")
             return
         name, covered = map_rotation.map_between(mode, *window)
         if not name:
             why = f"排队到开局之间{label}换过图（或者不是大逃杀的图）" if covered else "下载的轮换也没覆盖到这局的时间"
-            log(f"           开局画面没认出地图；{why}，不按轮换补（编号 {match_id}）")
+            EVO_LOGI("post_match", f"           开局画面没认出地图；{why}，不按轮换补（编号 {match_id}）")
             return
         conn = storage.connect(db_path)
         try:
-            save_rotation_map(conn, match_id, name, label, log)
+            save_rotation_map(conn, match_id, name, label)
         finally:
             conn.close()
     except Exception as e:  # noqa: BLE001  补不上就空着，记录程序照常
-        log(f"           按地图轮换补地图出错：{e!r}（编号 {match_id}）")
+        EVO_LOGI("post_match", f"           按地图轮换补地图出错：{e!r}（编号 {match_id}）")
 
 
 def _db_file(conn):
@@ -581,13 +583,16 @@ def _valid_place(value):
 
 
 class PostMatch:
-    def __init__(self, conn, log=print, name_slip=0.8, on_round_end=None, on_match_saved=None):
-        self.conn, self.log, self.on_round_end = conn, log, on_round_end
+    _player_name_source = None
+
+    def __init__(self, conn, name_slip=0.8, on_round_end=None, on_match_saved=None):
+        self.conn, self.on_round_end = conn, on_round_end
         self.on_match_saved = on_match_saved
         self.inserted = 0  # 由这里新记下的局数（没有总结页的局）
         self.info = {}  # 开局画面读到的这一局的模式、地图，对局中认出的传奇
         self.unknown_maps = set()  # 开局画面上读到、但不在已知地图名单里的文字
         self.player_name = None  # 这次记录认出的玩家名
+        self._player_name_source = None  # 当前玩家名的来源 用于高权威来源纠偏相似误读
         self.account_id = None  # 平台探测锁定的游戏账号编号 未开启或未认出为 None
         self.name_slip = name_slip  # 和之前的名字这么像，就当作识别误差（见 config/player_name.json）
         self.unnamed = []  # 这次记录里存下时还不知道玩家名的局，认出名字后补上
@@ -605,6 +610,7 @@ class PostMatch:
                 return
             self.account_id = None
             self.player_name = None
+            self._player_name_source = None
             self.unnamed = []
             self.saved = []
             return
@@ -633,6 +639,7 @@ class PostMatch:
                     raise
         else:
             self.player_name = None
+            self._player_name_source = None
             self.unnamed = []
             self.unattributed = []
             self.saved = []
@@ -717,7 +724,7 @@ class PostMatch:
         if new:
             self.info.update(new)
             text = "、".join(MODE_LABELS.get(v, v) if k == "mode" else v for k, v in new.items())
-            self.log(f"[{when:%H:%M:%S}] 开局画面：读到 {text}")
+            EVO_LOGI("post_match", f"开局画面：读到 {text}")
 
     def on_legend(self, legend, when):
         """对局中认出了自己用的传奇（中文名）之后调用，留给这一局用。
@@ -726,7 +733,7 @@ class PostMatch:
             self.info.pop("legend", None)
             return
         self.info["legend"] = legend
-        self.log(f"[{when:%H:%M:%S}] 对局中：认出传奇 {legend}")
+        EVO_LOGI("post_match", f"对局中：认出传奇 {legend}")
 
     def on_player_name(self, name, when, where):
         """读到自己的玩家名之后调用（where：在哪读到的，写日志用）。
@@ -737,27 +744,45 @@ class PostMatch:
         - 和之前的很像：当作识别误差，仍用之前的名字
         - 完全不一样：换了账号（用终端运行时，一次记录可能跨过重启游戏），之后的局记在新名字下"""
         old = self.player_name
+        old_rank = PLAYER_NAME_AUTHORITY.get(self._player_name_source, 0)
+        new_rank = PLAYER_NAME_AUTHORITY.get(where, 0)
         if old is not None and storage.same_name(name, old):
+            if new_rank > old_rank:
+                self._player_name_source = where
             return
         full = storage.truncated_of(name, old) if old is not None else None
         if full is not None and len(storage.name_key(old if full == name else name)) >= TRUNCATED_NAME_MIN:
             if full == old:
-                self.log(f"[{when:%H:%M:%S}] {where}读到玩家名 {name}，是 {old} 被截短了，仍记在 {old} 下")
+                EVO_LOGI("post_match", f"{where}读到玩家名 {name}，是 {old} 被截短了，仍记在 {old} 下")
                 return
             self.player_name = full
+            self._player_name_source = where
             fixed = [m for m in self.saved
                      if (row := storage.get_match(self.conn, m)) is not None and row["player_name"] == old]
             for match_id in fixed:
                 update_unedited(self.conn, match_id, {"player_name": full})
-            self.log(f"[{when:%H:%M:%S}] {where}读到玩家名 {full}，之前的 {old} 是被截短的，改记 {full}"
+            EVO_LOGI("post_match", f"{where}读到玩家名 {full}，之前的 {old} 是被截短的，改记 {full}"
                      + (f"（这次记录里的 {len(fixed)} 局也改过来：编号 {'、'.join(map(str, fixed))}）" if fixed else ""))
             return
         if old is not None and storage.name_similarity(name, old) >= self.name_slip:
-            self.log(f"[{when:%H:%M:%S}] {where}读到玩家名 {name}，和 {old} 很像，当作识别误差，仍记在 {old} 下")
+            if new_rank > old_rank:
+                prev_where = self._player_name_source or "此前"
+                self.player_name = name
+                self._player_name_source = where
+                fixed = [m for m in self.saved
+                         if (row := storage.get_match(self.conn, m)) is not None and row["player_name"] == old]
+                for match_id in fixed:
+                    update_unedited(self.conn, match_id, {"player_name": name})
+                EVO_LOGI("post_match", f"{where}读到玩家名 {name}，覆盖{prev_where}的相似读数 {old}"
+                         + (f"（这次记录里的 {len(fixed)} 局也改过来：编号 {'、'.join(map(str, fixed))}）"
+                            if fixed else ""))
+                return
+            EVO_LOGI("post_match", f"{where}读到玩家名 {name}，和 {old} 很像，当作识别误差，仍记在 {old} 下")
             return
         self.player_name = name
+        self._player_name_source = where
         if old is None:
-            self.log(f"[{when:%H:%M:%S}] {where}：认出玩家名 {name}")
+            EVO_LOGI("post_match", f"{where}：认出玩家名 {name}")
         else:
             # 只有平台账号已锁定且新名字来自总结页或对局中才回改同账号本轮旧名
             # 未锁平台账号时完全不同的名字视为真实换号 不得回改之前存下的局
@@ -769,13 +794,13 @@ class PostMatch:
                          and row["player_name"] is not None and storage.same_name(row["player_name"], old)]
                 for match_id in moved:
                     update_unedited(self.conn, match_id, {"player_name": name})
-            self.log(f"[{when:%H:%M:%S}] {where}：玩家名从 {old} 变成 {name}（换了账号？），之后的局记在 {name} 下"
+            EVO_LOGI("post_match", f"{where}：玩家名从 {old} 变成 {name}（换了账号？），之后的局记在 {name} 下"
                      + (f"；这次记录里记在 {old} 下的 {len(moved)} 局也改过来（编号 {'、'.join(map(str, moved))}）"
                         if moved else ""))
         if self.unnamed:
             for match_id in self.unnamed:
                 update_unedited(self.conn, match_id, {"player_name": name})
-            self.log(f"           之前存下的 {len(self.unnamed)} 局（编号 {'、'.join(map(str, self.unnamed))}）补上玩家名")
+            EVO_LOGI("post_match", f"           之前存下的 {len(self.unnamed)} 局（编号 {'、'.join(map(str, self.unnamed))}）补上玩家名")
             self.unnamed = []
 
     def on_eliminated(self, placement, score, when):
@@ -787,15 +812,15 @@ class PostMatch:
         elif self.elim is not None:
             gap = (when - self.elim[2]).total_seconds()
             if gap > SAME_MATCH_SECONDS:
-                self.log(f"[{when:%H:%M:%S}] 两次淘汰画面相隔 {gap:.0f} 秒，中间没看到大厅或新开局，"
+                EVO_LOGI("post_match", f"两次淘汰画面相隔 {gap:.0f} 秒，中间没看到大厅或新开局，"
                          f"可能是观战，保留第 {self.elim[0]} 名，忽略第 {placement} 名")
                 return
-            self.log(f"[{when:%H:%M:%S}] 这一局又看到\"排名第 {placement}\"（之前是第 {self.elim[0]}），只认第一次")
+            EVO_LOGI("post_match", f"这一局又看到\"排名第 {placement}\"（之前是第 {self.elim[0]}），只认第一次")
             return
         locked = self._locked_placement()
         if locked is not None and placement != locked:
             # 此处有意为之 保留同排名切回实况核对 仅忽略赛后已锁定名次后的异名次观战淘汰横幅
-            self.log(f"[{when:%H:%M:%S}] 赛后结算已确认第 {locked} 名，忽略迟到的淘汰画面第 {placement} 名")
+            EVO_LOGI("post_match", f"赛后结算已确认第 {locked} 名，忽略迟到的淘汰画面第 {placement} 名")
             return
         self.elim = (placement, score, when)
         if self.match_id is not None:  # 总结页已经存下了（淘汰画面这次比它晚）
@@ -812,7 +837,7 @@ class PostMatch:
         if where != SOURCE_SUMMARY and self._late(when):
             self.finish()
         if self.champion is None:
-            self.log(f"[{when:%H:%M:%S}] {where}：捍卫者（冠军），记第 1 名")
+            EVO_LOGI("post_match", f"{where}：捍卫者（冠军），记第 1 名")
         self.champion = self.champion or when
         if self.match_id is not None:
             if not self._match_exists(self.match_id):
@@ -835,17 +860,17 @@ class PostMatch:
                 and hud.get("ended") == self._reopened_hud_end):
             # 此处有意为之 丢弃已命中重开经验值页去重的延迟交接幽灵 HUD
             self._reopened_hud_end = None
-            self.log(f"[{hud['ended']:%H:%M:%S}] 对局中的数据属于已去重的重开经验值页，跳过")
+            EVO_LOGI("post_match", f"对局中的数据属于已去重的重开经验值页，跳过")
             return
         if self._late(hud["started"]):
             self.finish()  # 这些数据比上一局的结算画面还晚：是新的一局
         if self._stale_hud(hud):
-            self.log(f"[{hud['ended']:%H:%M:%S}] 对局中的数据已过期（早于本局结算），丢弃，不并入当前这一局")
+            EVO_LOGI("post_match", f"对局中的数据已过期（早于本局结算），丢弃，不并入当前这一局")
             return
         if self.match_id is not None:
             row = storage.get_match(self.conn, self.match_id)
             if row is None:
-                self.log(f"           编号 {self.match_id} 已被删除，跳过对局中的数据")
+                EVO_LOGI("post_match", f"           编号 {self.match_id} 已被删除，跳过对局中的数据")
                 # 此处有意为之 整轮 reset 阻断残留 elim champion xp 在 finish 时复活已删战绩
                 self.reset()
                 return
@@ -862,7 +887,7 @@ class PostMatch:
         """收尾时用独立来源核对 HUD 的模式证据。"""
         if len(evidence) > 1:
             labels = "、".join(modes.label(mode) for mode in sorted(evidence))
-            self.log(f"           ⚠ 模式核对：右上角同时出现{labels}证据")
+            EVO_LOGW("post_match", f"           ⚠ 模式核对：右上角同时出现{labels}证据")
             return
         detected, = evidence
         row = storage.get_match(self.conn, match_id) if match_id is not None else None
@@ -876,13 +901,13 @@ class PostMatch:
                         and self.info.get("mode") != modes.RANKED
                         and "mode" not in (row["edited"] or "").split(","))
         if hud_inferred:
-            self.log(f"           模式核对：右上角出现{signal}，战绩排位由 HUD RP 推断，缺少独立模式证据")
+            EVO_LOGI("post_match", f"           模式核对：右上角出现{signal}，战绩排位由 HUD RP 推断，缺少独立模式证据")
         elif mode == detected:
-            self.log(f"           模式核对：右上角{signal}与本局模式一致")
+            EVO_LOGI("post_match", f"           模式核对：右上角{signal}与本局模式一致")
         elif mode is None:
-            self.log(f"           模式核对：右上角出现{signal}，开局和结算未确认模式")
+            EVO_LOGI("post_match", f"           模式核对：右上角出现{signal}，开局和结算未确认模式")
         else:
-            self.log(f"           ⚠ 模式核对：右上角出现{signal}，本局记录为{modes.label(mode)}")
+            EVO_LOGW("post_match", f"           ⚠ 模式核对：右上角出现{signal}，本局记录为{modes.label(mode)}")
 
     def on_summary_saved(self, match_id, values, when, player_name=None):
         """总结页存进数据库之后调用（总结页的读数、队友已经记进去了）。player_name：总结页中间卡片上读到的名字（没读到为 None）。"""
@@ -925,14 +950,14 @@ class PostMatch:
         before = row["mode"]
         name = modes.label(mode)
         update_unedited(self.conn, match_id, {"mode": mode})
-        self.log(f"[{when:%H:%M:%S}] 总结页：最后两行是{name}的标签，这一局记为{name}"
+        EVO_LOGI("post_match", f"总结页：最后两行是{name}的标签，这一局记为{name}"
                  + (f"（开局画面读到的模式是 {MODE_LABELS.get(before, before)}，改成{name}）" if before else ""))
 
     def on_summary_upgraded(self, match_id, values, when):
         """同一局的总结页后来又读全了（原来没读全就离开、存成了待确认）：把读数补进那一局，不新插一局、也不再 finish。
         只重新结算总结页那几项：模式、地图、传奇在第一次存下时已经写在这一局上了。这一局已经不是当前这一局时忽略。"""
         if self.match_id != match_id:
-            self.log(f"[{when:%H:%M:%S}] 总结页补全时编号 {match_id} 已不是当前局（当前 {self.match_id}），跳过")
+            EVO_LOGI("post_match", f"总结页补全时编号 {match_id} 已不是当前局（当前 {self.match_id}），跳过")
             return
         self.summary = (values, when)
         self._settle(match_id)
@@ -962,7 +987,7 @@ class PostMatch:
         if champion and current:
             self.on_champion(when, SOURCE_SUMMARY)
         elif champion:
-            self.log(f"[{when:%H:%M:%S}] 总结页：捍卫者（冠军），记第 1 名（编号 {match_id}）")
+            EVO_LOGI("post_match", f"总结页：捍卫者（冠军），记第 1 名（编号 {match_id}）")
             storage.save_readings(self.conn, match_id, SOURCE_CHAMPION, {"placement": 1}, f"{when:%Y-%m-%d %H:%M:%S}")
             self._settle(match_id)
 
@@ -994,11 +1019,11 @@ class PostMatch:
             has_data = not problems or reading.get("rp_delta") is not None or reading.get("placement") is not None
             if (gap > SAME_MATCH_SECONDS and has_data) or (gap >= MIN_NEW_MATCH_XP_SECONDS and not problems and differs):
                 why = "，读数有变化" if differs else ""
-                self.log(f"[{when:%H:%M:%S}] 经验值页距上一局已过 {gap:.0f} 秒{why}，先收尾上一局再核对")
+                EVO_LOGI("post_match", f"经验值页距上一局已过 {gap:.0f} 秒{why}，先收尾上一局再核对")
                 self.finish()
         if self.xp_done:
             if not self._upgrade_xp_rank(reading, problems, when):
-                self.log(f"[{when:%H:%M:%S}] 经验值页：本局已记录经验值页，跳过重复读数"
+                EVO_LOGI("post_match", f"经验值页：本局已记录经验值页，跳过重复读数"
                          f"（RP {signed(reading.get('rp_delta'))}，第 {reading.get('placement') or '-'} 名）")
             return False
         if self._reopened_xp(reading, problems):
@@ -1009,18 +1034,18 @@ class PostMatch:
                     self.hud_end = None
                 if self.hud is not None and not self.hud.get("saw_start"):
                     self.hud = None
-            self.log(f"[{when:%H:%M:%S}] 回到了上一局的经验值页（在大厅里打开的），不重复记")
+            EVO_LOGI("post_match", f"回到了上一局的经验值页（在大厅里打开的），不重复记")
             return False
         if (self.xp is not None and not self.xp[1] and not problems
                 and ranks.score(*(self.xp[0].get(k) for k in RANK_FIELDS)) is None):
             previous = self.xp[0]
             if any(previous.get(k) is None or previous.get(k) != reading.get(k) for k in ("rp_delta", "placement")):
-                self.log(f"[{when:%H:%M:%S}] 经验值页：与本局已核对读数不一致"
+                EVO_LOGI("post_match", f"经验值页：与本局已核对读数不一致"
                          f"（RP {signed(reading.get('rp_delta'))}，第 {reading.get('placement') or '-'} 名），跳过不覆盖")
                 return False  # 不能用不一致的读数覆盖已核对的 RP 和名次
             if (ranks.score(*(reading.get(k) for k in RANK_FIELDS)) is not None
                     and not _rank_retry(previous, reading, problems)):
-                self.log(f"[{when:%H:%M:%S}] 经验值页：与本局已核对读数不一致"
+                EVO_LOGI("post_match", f"经验值页：与本局已核对读数不一致"
                          f"（RP {signed(reading.get('rp_delta'))}，第 {reading.get('placement') or '-'} 名），跳过不覆盖")
                 return False  # 段位完整，但其他已读字段不一致
         first_full = not problems and (self.xp is None or bool(self.xp[1]))
@@ -1031,7 +1056,7 @@ class PostMatch:
             self.xp = ({**previous, **{k: reading[k] for k in RANK_FIELDS}, "raw": reading.get("raw")},
                        notes, old_path, old_when)
         if self.xp[1]:  # 到目前为止还没有一次读全
-            self.log(f"[{when:%H:%M:%S}] 经验值页没读全（{problems[0]}）。下次等数字停下再离开")
+            EVO_LOGI("post_match", f"经验值页没读全（{problems[0]}）。下次等数字停下再离开")
         self._use_xp()
         return first_full
 
@@ -1056,7 +1081,7 @@ class PostMatch:
         if match_id is not None:  # 模式定下来以后（上面可能刚补成排位）
             self._fill_map(match_id)
         if had_match and "map" not in self.info and self.unknown_maps:
-            self.log(f"           开局画面没认出地图（读到：{'、'.join(sorted(self.unknown_maps))}）。"
+            EVO_LOGI("post_match", f"           开局画面没认出地图（读到：{'、'.join(sorted(self.unknown_maps))}）。"
                      "如果是新地图，可以加进 config/match_start.json")
         if had_match or returned_to_lobby:
             self.info, self.unknown_maps = {}, set()
@@ -1067,7 +1092,7 @@ class PostMatch:
     # ---------- 内部 ----------
 
     def _settle(self, match_id):
-        settle(self.conn, match_id, self.log)
+        settle(self.conn, match_id)
 
     def _fill_map(self, match_id):
         """开局画面没认出地图（2026-12-05 用户定的）：排位、匹配局按这局排队到开局那段时间的地图轮换补上，规则见
@@ -1089,16 +1114,16 @@ class PostMatch:
         name, covered = map_rotation.map_between(row["mode"], *window)
         label = MODE_LABELS.get(row["mode"], row["mode"])
         if name:
-            save_rotation_map(self.conn, match_id, name, label, self.log)
+            save_rotation_map(self.conn, match_id, name, label)
         elif covered:
-            self.log(f"           开局画面没认出地图；排队到开局之间{label}换过图（或者不是大逃杀的图），不按轮换补（编号 {match_id}）")
+            EVO_LOGI("post_match", f"           开局画面没认出地图；排队到开局之间{label}换过图（或者不是大逃杀的图），不按轮换补（编号 {match_id}）")
         elif map_rotation.enabled():
             path = _db_file(self.conn)
             if path:
                 # daemon=True（2026-12-06）：记录子进程退出时不等这个线程（它可能还在下载地图轮换，单次最多 15 秒，
                 # 直连不通还要走备用线路）。不设也不会卡住：托盘停记录时最多等子进程 100 秒就强制结束。
                 # 代价：下载还没完就关了游戏的话，这一局的地图不补了（以后也不会再补，留空）
-                threading.Thread(target=fill_map_later, args=(path, match_id, row["mode"], window, self.log),
+                threading.Thread(target=fill_map_later, args=(path, match_id, row["mode"], window),
                                  name="fill-map", daemon=True).start()
 
     def _hud_counts(self):
@@ -1186,7 +1211,7 @@ class PostMatch:
         for ids in (self.saved, self.unnamed, self.unattributed):
             if prev["match_id"] in ids:
                 ids.remove(prev["match_id"])
-        self.log(f"           编号 {prev['match_id']} 是这一局掉线（游戏关了）以前的半局：{prev['ended_at'][11:]} 游戏关了时还活着，"
+        EVO_LOGI("post_match", f"           编号 {prev['match_id']} 是这一局掉线（游戏关了）以前的半局：游戏关了时还活着，"
                  f"重连回来队友还是 {'、'.join(before)}。合进编号 {match_id}（武器时长并进来），删掉编号 {prev['match_id']}")
 
     def _xp_alone(self):
@@ -1255,11 +1280,11 @@ class PostMatch:
                     return False
             read_at = max(r["read_at"] or "" for r in xp_rows)
             if not relaxed and not problems and _xp_score_advanced(last, old, read_at, reading, when):
-                self.log(f"[{when:%H:%M:%S}] 经验值页与编号 {last['match_id']} 的战绩相同，"
+                EVO_LOGI("post_match", f"经验值页与编号 {last['match_id']} 的战绩相同，"
                          f"段位总分变化与本局 RP {signed(reading['rp_delta'])} 一致，另记一局")
                 return False
             self.last_xp = reading
-            self.log(f"[{when:%H:%M:%S}] 回到了上一局（编号 {last['match_id']}）的经验值页"
+            EVO_LOGI("post_match", f"回到了上一局（编号 {last['match_id']}）的经验值页"
                      "（已读战绩相同，段位总分不足以确认新局），不重复记")
             return True
         if problems or reading["placement"] is None or last["placement"] != reading["placement"]:
@@ -1287,15 +1312,15 @@ class PostMatch:
                 self._mark_checked(match_id, fields, when)
         edited = {f for f in (last["edited"] or "").split(",") if f}
         rank = f"、段位 {rank_text(reading)}" if last["rank_tier"] is None else ""
-        self.log(f"[{when:%H:%M:%S}] 在大厅里打开了上一局（编号 {match_id}，第 {last['placement']} 名）的经验值页："
+        EVO_LOGI("post_match", f"在大厅里打开了上一局（编号 {match_id}，第 {last['placement']} 名）的经验值页："
                  f"补上 RP {signed(reading['rp_delta'])}{rank}，不另记一局")
         if note:
-            self.log(note)
+            EVO_LOGI("post_match", note)
         if not edited:
             self._settle(match_id)
         elif "rp_delta" in edited:
             if last["rp_delta"] != reading["rp_delta"]:
-                self.log(f"           RP 玩家在战绩页改成了 {signed(last['rp_delta'])}，不动（编号 {match_id}）")
+                EVO_LOGI("post_match", f"           RP 玩家在战绩页改成了 {signed(last['rp_delta'])}，不动（编号 {match_id}）")
         else:  # 玩家已确认过的局只补 RP
             update_unedited(self.conn, match_id, {"rp_delta": reading["rp_delta"], "rp_source": SOURCE_XP})
 
@@ -1355,7 +1380,8 @@ class PostMatch:
             note = "经验值页和这段时间的总结页对不上（" + "；".join(conflicts) + "），可能是另一局，请核对"
             self.xp_match_id = self._insert_xp_only(reading, True, [note], path, when, with_others=False)
         else:
-            self._apply(reading)
+            if not self._apply(reading):
+                return
             self.xp_match_id = self.match_id
         self.xp_done = True
 
@@ -1390,9 +1416,9 @@ class PostMatch:
         merged = {**previous, **values, "raw": reading.get("raw")}
         self.xp = (merged, notes, path, old_when)
         self.last_xp = merged
-        self.log(f"           经验值页：补上段位 {rank_text(merged)}（编号 {self.xp_match_id}）")
+        EVO_LOGI("post_match", f"           经验值页：补上段位 {rank_text(merged)}（编号 {self.xp_match_id}）")
         if note:
-            self.log(note)
+            EVO_LOGI("post_match", note)
         return True
 
     def _apply(self, reading):
@@ -1400,17 +1426,18 @@ class PostMatch:
         if not self._match_exists(self.match_id):
             # 此处有意为之 删局后清空整轮状态避免补写孤儿 readings 或在 finish 复活
             self.reset()
-            return
+            return False
         fields, note, checked = self._rank_fields(reading, self.match_id, self.xp[3])  # 段数读错的改过来（G1）
         storage.update_match(self.conn, self.match_id, fields)
         if checked:
             self._mark_checked(self.match_id, fields, self.xp[3])
-        self.log(f"           经验值页：RP {signed(reading['rp_delta'])}，第 {reading['placement']} 名，"
+        EVO_LOGI("post_match", f"           经验值页：RP {signed(reading['rp_delta'])}，第 {reading['placement']} 名，"
                  f"段位 {rank_text(reading)} → 已补进编号 {self.match_id}")
         if note:
-            self.log(note)
+            EVO_LOGI("post_match", note)
         self._save_xp(self.match_id)
         self._settle(self.match_id)
+        return True
 
     def _save_xp(self, match_id):
         reading, _, _, when = self.xp
@@ -1480,11 +1507,11 @@ class PostMatch:
                     if full:
                         fields["name"] = full
                     which = "对局中的" if fields["name"] == mate["name"] else "总结页的"
-                    self.log(f"           队友名字：对局中读到 {mate['name']}，总结页读到 {row['name']}，记{which}"
+                    EVO_LOGI("post_match", f"           队友名字：对局中读到 {mate['name']}，总结页读到 {row['name']}，记{which}"
                              + ("（另一边被截短了）" if full else ""))
             storage.update_teammate(self.conn, match_id, row["slot"], {k: v for k, v in fields.items() if v})
         for i in free:
-            self.log(f"           对局中的队友 {hud_mates[i]['name'] or '（名字没读到）'}"
+            EVO_LOGI("post_match", f"           对局中的队友 {hud_mates[i]['name'] or '（名字没读到）'}"
                      f"（{hud_mates[i]['legend'] or '传奇认不出'}）在总结页上没对上，不记")
 
     def _base_fields(self, when):
@@ -1521,7 +1548,7 @@ class PostMatch:
         self._wait_for_name(match_id)
         self.inserted += 1
         row = storage.get_match(self.conn, match_id)
-        self.log(f"[{when:%H:%M:%S}] 记下一局（编号 {match_id}，只看到{'淘汰画面' if self.elim else '冠军横幅'}）："
+        EVO_LOGI("post_match", f"记下一局（编号 {match_id}，只看到{'淘汰画面' if self.elim else '冠军横幅'}）："
                  f"第 {row['placement']} 名")
         return match_id
 
@@ -1537,11 +1564,11 @@ class PostMatch:
         self._wait_for_name(match_id)
         self.inserted += 1
         row = storage.get_match(self.conn, match_id)
-        self.log(f"[{h['ended']:%H:%M:%S}] 记下一局（编号 {match_id}，没有总结页和经验值页，用对局中的数据）："
+        EVO_LOGI("post_match", f"记下一局（编号 {match_id}，没有总结页和经验值页，用对局中的数据）："
                  f"第 {_num(row['placement'])} 名，击杀/助攻 {_num(row['kills'])}/{_num(row['assists'])}，"
                  f"老板分 {_num(row['participation'])}，伤害 {_num(row['damage'])}，RP {signed(row['rp_delta'])}")
         if row["needs_review"]:
-            self.log(f"           ⚠ {row['review_note']}")
+            EVO_LOGW("post_match", f"           ⚠ {row['review_note']}")
         return match_id
 
     def _insert_xp_only(self, reading, verified, notes, path, when, with_others):
@@ -1568,10 +1595,10 @@ class PostMatch:
         self._wait_for_name(match_id)
         self.inserted += 1
         row = storage.get_match(self.conn, match_id)
-        self.log(f"[{when:%H:%M:%S}] 记下一局（编号 {match_id}，只有经验值页）：第 {row['placement'] or '-'} 名，"
+        EVO_LOGI("post_match", f"记下一局（编号 {match_id}，只有经验值页）：第 {row['placement'] or '-'} 名，"
                  f"RP {signed(row['rp_delta'])}，段位 {rank_text(reading) if verified else '-'}")
         if note:
-            self.log(note)
+            EVO_LOGI("post_match", note)
         for n in notes:
-            self.log(f"           ⚠ {n}")
+            EVO_LOGW("post_match", f"           ⚠ {n}")
         return match_id

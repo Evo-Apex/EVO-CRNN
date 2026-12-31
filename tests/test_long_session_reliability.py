@@ -1,5 +1,6 @@
 """长会话采集可靠性回归测试：覆盖恢复死胡同、心跳看门狗、自动校准退化、OCR/SQLite 容错、小窗容忍、连续仅经验值页去重与击杀缓存上限。"""
 
+from _bootstrap import evo_log_list
 import ctypes
 import queue
 import sqlite3
@@ -107,9 +108,9 @@ class LongSessionReliabilityTests(unittest.TestCase):
     # ---------- 1. 恢复死胡同 ----------
 
     def test_no_game_watch_escalates_and_resets_after_game(self):
-        logs = []
+        logs = evo_log_list()
         t0 = datetime(2026, 12, 20, 10, 0, 0)
-        watch = live_collect.NoGameWatch(logs.append, in_front=lambda: True)
+        watch = live_collect.NoGameWatch(in_front=lambda: True)
         self.assertIsNone(watch.update(True, True, 0, t0))
         self.assertEqual([watch.update(False, True, s, t0, label="wgc") for s in range(1, 180)], [None] * 179)
         self.assertEqual(watch.update(False, True, 181, t0, label="wgc"), "reset")
@@ -157,15 +158,15 @@ class LongSessionReliabilityTests(unittest.TestCase):
             cfg={"screens": {}}, missing=[], looked_alike=0, unchanged=0,
             use_choice=lambda *a: None, set_roi_overrides=lambda *a: None, detect=lambda _f: None,
         )
-        logs = []
+        evo_log_list()
         with mock.patch.object(live_collect.wgc_capture, "GameCamera", return_value=_FakeWgcCam()), \
                 mock.patch.object(live_collect, "GameScreens", return_value=fake_det), \
                 mock.patch.object(live_collect, "InMatchWatcher", return_value=fake_in_match), \
-                mock.patch.object(live_collect, "NoGameWatch", lambda log: SimpleNamespace(
+                mock.patch.object(live_collect, "NoGameWatch", lambda: SimpleNamespace(
                     update=lambda *a, **kw: "restart")), \
                 mock.patch.object(live_collect, "time", clock):
             with self.assertRaises(capture.NeedRestart):
-                live_collect.collect(db_path=self.tmp / "wgc_restart.db", stop=stop, log=logs.append, interval=1.0)
+                live_collect.collect(db_path=self.tmp / "wgc_restart.db", stop=stop, interval=1.0)
 
     def test_no_screen_warning_fires_when_stuck_in_match_but_pauses_when_alt_tabbed(self):
         clock = _FakeClock(0.0)
@@ -228,17 +229,17 @@ class LongSessionReliabilityTests(unittest.TestCase):
             cfg={"screens": {}}, missing=[], looked_alike=0, unchanged=0,
             use_choice=lambda *a: None, set_roi_overrides=lambda *a: None, detect=lambda _f: None,
         )
-        logs = []
+        logs = evo_log_list()
         with mock.patch.object(live_collect.wgc_capture, "GameCamera", return_value=_Cam()), \
                 mock.patch.object(live_collect, "GameScreens", return_value=fake_det), \
                 mock.patch.object(live_collect, "InMatchWatcher", return_value=fake_in_match), \
                 mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", side_effect=_fg_check), \
                 mock.patch.object(live_collect.game_window.ScreenForegroundGate, "pause_description",
                                   return_value="前台 chrome.exe，占比 100%×100%"), \
-                mock.patch.object(live_collect, "NoGameWatch", lambda log: SimpleNamespace(
+                mock.patch.object(live_collect, "NoGameWatch", lambda: SimpleNamespace(
                     update=lambda *a, **kw: None)), \
                 mock.patch.object(live_collect, "time", clock):
-            live_collect.collect(db_path=self.tmp / "warn.db", stop=stop, log=logs.append, interval=1.0)
+            live_collect.collect(db_path=self.tmp / "warn.db", stop=stop, interval=1.0)
         warnings = [line for line in logs if "已经 45 分钟没认出任何画面" in line]
         self.assertEqual(resume_warn_count[0], 0, logs)
         self.assertEqual(len(warnings), 1, logs)
@@ -262,13 +263,13 @@ class LongSessionReliabilityTests(unittest.TestCase):
             def release(self):
                 pass
 
-        def _open_screen(log=None, restart=True):
+        def _open_screen(restart=True):
             cam = _Flaky()
             built.append(cam)
             return cam, {"截法": "dxcam"}
 
-        logs = []
-        cam = wgc_capture.GameCamera(logs.append, prefer=lambda: wgc_capture.SCREEN,
+        logs = evo_log_list()
+        cam = wgc_capture.GameCamera(prefer=lambda: wgc_capture.SCREEN,
                                      clock=clock.monotonic, open_screen=_open_screen,
                                      open_mss=lambda: _Flaky())
         err = RuntimeError("access lost")
@@ -297,9 +298,9 @@ class LongSessionReliabilityTests(unittest.TestCase):
         self.assertIsNone(cam.screen_error_since)
 
     def test_recorder_restarted_resets_after_stable_run(self):
-        logs = []
+        evo_log_list()
         clock = _FakeClock(10.0)
-        rec = evo_app.Recorder(logs.append)
+        rec = evo_app.Recorder()
         proc = _FakeProc(alive=True)
         rec._proc = proc
         rec._restarted = True
@@ -326,9 +327,9 @@ class LongSessionReliabilityTests(unittest.TestCase):
         self.assertEqual(events, [("heartbeat", 1.0), ("heartbeat", 26.0), ("status", "saved", 1)])
 
     def test_recorder_heartbeat_startup_grace_hang_restart_and_backoff(self):
-        logs = []
+        logs = evo_log_list()
         clock = _FakeClock(100.0)
-        rec = evo_app.Recorder(logs.append, heartbeat_timeout=120, heartbeat_grace=180)
+        rec = evo_app.Recorder(heartbeat_timeout=120, heartbeat_grace=180)
         p1 = _FakeProc(alive=True)
         p2 = _FakeProc(alive=True)
         rec._proc = p1
@@ -379,9 +380,9 @@ class LongSessionReliabilityTests(unittest.TestCase):
             self.assertFalse(rec._restarted)
 
     def test_recorder_loop_does_not_clear_restarted_when_heartbeat_stale(self):
-        logs = []
+        evo_log_list()
         clock = _FakeClock(500.0)
-        rec = evo_app.Recorder(logs.append, heartbeat_timeout=120, heartbeat_grace=180)
+        rec = evo_app.Recorder(heartbeat_timeout=120, heartbeat_grace=180)
         hung = _FakeProc(alive=True)
         rec._proc = hung
         rec._stop = threading.Event()
@@ -441,14 +442,14 @@ class LongSessionReliabilityTests(unittest.TestCase):
     def test_screen_watcher_xp_quick_skip_does_not_count_failure(self):
         reports = []
         conn = storage.connect(self.tmp / "sw.db")
-        post = post_match.PostMatch(conn, log=lambda _m: None)
+        post = post_match.PostMatch(conn)
         watcher = live_collect.ScreenWatcher(
             engine=lambda _img, **_kw: SimpleNamespace(txts=(), scores=(), boxes=None),
             screens={"screens": {"xp": {"label": "经验值页"}}},
             xp_cfg={"still": {"seconds": 1.0, "max_reads": 3, "retry_seconds": 1.0},
                     "fields": {"progress": {}}, "numbers": {}},
             start_cfg={}, elim_cfg={}, post=post, run_dir=self.tmp,
-            log=lambda _m: None, keep_all=False,
+             keep_all=False,
             xp_regions=lambda _f, _env, probe=False, exiting=False: {"xp_screen": (0, 0, 10, 10)},
         )
         watcher.xp_profile_ids = ("xp-1",)
@@ -467,14 +468,14 @@ class LongSessionReliabilityTests(unittest.TestCase):
         reports = []
         conn = storage.connect(self.tmp / "sw_rp.db")
         self.addCleanup(conn.close)
-        post = post_match.PostMatch(conn, log=lambda _m: None)
+        post = post_match.PostMatch(conn)
         watcher = live_collect.ScreenWatcher(
             engine=lambda _img, **_kw: SimpleNamespace(txts=(), scores=(), boxes=None),
             screens={"screens": {"xp": {"label": "经验值页"}}},
             xp_cfg={"still": {"seconds": 0.0, "max_reads": 3, "retry_seconds": 0.0},
                     "fields": {"progress": {}}, "numbers": {}},
             start_cfg={}, elim_cfg={}, post=post, run_dir=self.tmp,
-            log=lambda _m: None, keep_all=False,
+             keep_all=False,
             xp_regions=lambda _f, _env, probe=False, exiting=False: {"xp_screen": (0, 0, 10, 10)},
         )
         watcher.xp_user_regions = True
@@ -535,10 +536,10 @@ class LongSessionReliabilityTests(unittest.TestCase):
                 return scr
 
             class _FakeLobby:
-                def __init__(self, reader, post, conn, log, on_official=None):
+                def __init__(self, reader, post, conn, on_official=None):
                     self.reader = reader
                     self.reader.cfg = {"give_up_blank_reads": 2, "max_reads": 6, "language": "zh-CN"}
-                    self.post, self.conn, self.log = post, conn, log
+                    self.post, self.conn = post, conn
                     self.max_reads = 6
                     self.user_regions = False
                     self.reads = self.saved = self.tries = self.blank = 0
@@ -576,7 +577,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
                 update=lambda *a, **kw: None, stop=lambda *a, **kw: None,
                 replay_hud_frame=lambda *a, **kw: None, note_calibration_alive=lambda *a, **kw: None,
             )
-            logs = []
+            logs = evo_log_list()
             real_post = post_match.PostMatch
 
             def _make_post(*a, **kw):
@@ -604,7 +605,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
                     mock.patch.object(live_collect, "RoiResolver", lambda *a, **kw: resolver), \
                     mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", return_value=True), \
                     mock.patch.object(live_collect, "time", clock):
-                live_collect.collect(db_path=self.tmp / "lobby_cal.db", stop=stop, log=logs.append, interval=0.1)
+                live_collect.collect(db_path=self.tmp / "lobby_cal.db", stop=stop, interval=0.1)
             return logs
 
         # 1) 匹配局 give_up_blank_reads 不误停用排位大厅配置
@@ -638,7 +639,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
     def test_ocr_idle_constant_preserved_and_lazy_engine_recovers(self):
         self.assertEqual(live_collect.MODEL_IDLE_SECONDS, 120)
         clock = _FakeClock(10.0)
-        logs = []
+        logs = evo_log_list()
         attempts = [0]
 
         def _make_engine(_params):
@@ -649,7 +650,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
                 return SimpleNamespace(txts=("OK",), scores=(0.99,), boxes=None)
             return _run
 
-        eng = ocr.LazyEngine(idle_seconds=120, clock=clock.monotonic, log=logs.append)
+        eng = ocr.LazyEngine(idle_seconds=120, clock=clock.monotonic)
         with mock.patch.object(ocr, "create_engine", side_effect=_make_engine):
             res = eng(np.zeros((10, 10, 3), dtype=np.uint8))
         self.assertEqual(res.txts, ("OK",))
@@ -658,7 +659,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
 
         # create_engine 持续失败时安全返回空结果且日志节流
         logs.clear()
-        eng2 = ocr.LazyEngine(idle_seconds=120, clock=clock.monotonic, log=logs.append)
+        eng2 = ocr.LazyEngine(idle_seconds=120, clock=clock.monotonic)
         with mock.patch.object(ocr, "create_engine", side_effect=RuntimeError("boom")):
             r1 = eng2(np.zeros((10, 10, 3), dtype=np.uint8))
             clock.t += 10.0
@@ -668,7 +669,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
         self.assertEqual(len([line for line in logs if "加载识别模型出错" in line]), 1, logs)
 
         # ResizeImgError 不重建引擎
-        eng3 = ocr.LazyEngine(idle_seconds=120, clock=clock.monotonic, log=logs.append)
+        eng3 = ocr.LazyEngine(idle_seconds=120, clock=clock.monotonic)
         ResizeImgError = type("ResizeImgError", (Exception,), {})
         with mock.patch.object(ocr, "create_engine", return_value=mock.Mock(side_effect=ResizeImgError("tiny"))) as ce:
             r3 = eng3(np.zeros((1, 1, 3), dtype=np.uint8))
@@ -678,7 +679,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
     def test_retrying_connection_survives_transient_lock(self):
         calls = [0]
         sleeps = []
-        logs = []
+        logs = evo_log_list()
 
         class _FakeConn:
             def execute(self, sql, params=()):
@@ -690,7 +691,7 @@ class LongSessionReliabilityTests(unittest.TestCase):
             def rollback(self):
                 pass
 
-        proxy = live_collect._RetryingConnection(_FakeConn(), log=logs.append, sleep=sleeps.append, clock=lambda: 1.0)
+        proxy = live_collect._RetryingConnection(_FakeConn(), sleep=sleeps.append)
         self.assertEqual(proxy.execute("SELECT 1"), "ok")
         self.assertEqual(calls[0], 3)
         self.assertEqual(sleeps, [0.1, 0.25])
@@ -744,8 +745,8 @@ class LongSessionReliabilityTests(unittest.TestCase):
     def test_consecutive_xp_only_and_reopen_dedup(self):
         conn = storage.connect(self.tmp / "pm.db")
         self.addCleanup(conn.close)
-        logs = []
-        pm = post_match.PostMatch(conn, log=logs.append)
+        evo_log_list()
+        pm = post_match.PostMatch(conn)
         t0 = datetime(2026, 12, 20, 18, 0, 0)
 
         # Match 1: 总结页 + 经验值页 (xp_done=True)
@@ -775,8 +776,8 @@ class LongSessionReliabilityTests(unittest.TestCase):
     def test_xp_duplicate_and_conflict_always_log(self):
         conn = storage.connect(self.tmp / "pm_log.db")
         self.addCleanup(conn.close)
-        logs = []
-        pm = post_match.PostMatch(conn, log=logs.append)
+        logs = evo_log_list()
+        pm = post_match.PostMatch(conn)
         t0 = datetime(2026, 12, 20, 19, 0, 0)
         mid1 = storage.insert_match(conn, {"ended_at": f"{t0:%Y-%m-%d %H:%M:%S}", "placement": 3})
         pm.on_summary_saved(mid1, {"placement": 3, "kda": (1, 0, 1), "damage": 300}, t0)
@@ -787,8 +788,8 @@ class LongSessionReliabilityTests(unittest.TestCase):
     def test_empty_failed_xp_after_120s_does_not_split_match(self):
         conn = storage.connect(self.tmp / "pm_empty.db")
         self.addCleanup(conn.close)
-        logs = []
-        pm = post_match.PostMatch(conn, log=logs.append)
+        evo_log_list()
+        pm = post_match.PostMatch(conn)
         t0 = datetime(2026, 12, 20, 20, 0, 0)
         pm.on_xp(_xp_reading(45, 4, kills=2, assists=1, progress=200), [], self.tmp / "e1.png", t0)
         empty = {"rp_delta": None, "rp_shown": None, "placement": None, "kills": None, "assists": None,
@@ -801,8 +802,8 @@ class LongSessionReliabilityTests(unittest.TestCase):
     # ---------- 7. MatchRecorder.pending 全局上限 ----------
 
     def test_match_recorder_pending_cap_preserves_mp4s_and_logs_once(self):
-        logs = []
-        mr = match_recording.MatchRecorder(logs.append, settings=lambda: {}, data_dir=self.tmp)
+        logs = evo_log_list()
+        mr = match_recording.MatchRecorder(settings=lambda: {}, data_dir=self.tmp)
         mr.rules = {"kills": {"max_pending_snips": 800}}
         jobs = []
         for i in range(8):
@@ -875,13 +876,13 @@ class LongSessionReliabilityTests(unittest.TestCase):
             cfg={"screens": {"lobby": {"label": "大厅"}, "match_start": {"label": "开局画面"}}}, missing=[], looked_alike=0, unchanged=0,
             use_choice=lambda *a: None, set_roi_overrides=lambda *a: None, detect=_detect,
         )
-        logs = []
+        logs = evo_log_list()
         with mock.patch.object(live_collect.wgc_capture, "GameCamera", return_value=_Cam()), \
                 mock.patch.object(live_collect, "GameScreens", return_value=fake_det), \
                 mock.patch.object(live_collect.LobbyWatcher, "update", _busy_lobby), \
                 mock.patch.object(live_collect.game_window.ScreenForegroundGate, "check", return_value=True), \
                 mock.patch.object(live_collect, "time", clock):
-            live_collect.collect(db_path=self.tmp / "hb_lock.db", stop=stop, log=logs.append,
+            live_collect.collect(db_path=self.tmp / "hb_lock.db", stop=stop,
                                  status=st, interval=1.0)
         events = []
         while not q.empty():

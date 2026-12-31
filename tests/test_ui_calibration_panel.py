@@ -2118,7 +2118,7 @@ assert.equal(calibrationHistory.redo().readings.get('damage'), 1250);
                         self.assertIn(checked_name, rerun["preserved_fields"])
                         self.assertTrue(rerun["profile"]["fields"][checked_name]["user_confirmed"])
 
-    def test_official_aspect_page_calibration_keeps_game_aspect_none(self):
+    def test_official_aspect_page_calibration_persists_game_aspect(self):
         self.enterContext(patch("screens.load_template", return_value=None))
         for page, lang, getter, labels, form_aspect, ratio in (
             ("lobby", "zh-CN", official_lobby_boxes,
@@ -2145,7 +2145,7 @@ assert.equal(calibrationHistory.redo().readings.get('damage'), 1250);
                     env["image_id"] = uploaded["image_id"]
                     auto = self.result(self.post("/auto-calibrate", **env))
                     self.assertEqual(auto["mode"], "auto", auto["warnings"])
-                    self.assertIsNone(auto["profile"]["game_aspect"])
+                    self.assertEqual(auto["profile"]["game_aspect"], round(ratio, 6))
                     self.assertTrue(auto["profile"]["profile_id"].startswith(f"{page}-"))
 
     def test_pack_reward_calibrate_try_read_and_save(self):

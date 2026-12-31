@@ -20,6 +20,7 @@ import threading
 import time
 
 import game_detect
+from evo_log import EVO_LOGI, EVO_LOGW
 import pack_storage
 import platform_account
 
@@ -959,6 +960,173 @@ def delete_account(conn, account_id, *, pack_receipts=None, deleted_rows=None):
     return matches, {"matches": len(matches), "lobby": len(lobby), "seasons": len(seasons), "packs": packs}
 
 
+def _account_name_keys(conn, account_id, storage_mod):
+    """查询指定游戏账号名下所有已登记或对局出现过的去空格昵称键"""
+    keys = {
+        r[0] for r in conn.execute("SELECT name_key FROM player_names WHERE account_id = ?", (account_id,)) if r[0]
+    }
+    for r in conn.execute(
+        "SELECT DISTINCT player_name FROM matches WHERE account_id = ? AND player_name IS NOT NULL",
+        (account_id,),
+    ):
+        k = storage_mod.name_key(r[0])
+        if k:
+            keys.add(k)
+    return keys
+
+
+def _account_exists(conn, account_id):
+    return bool(
+        conn.execute("SELECT 1 FROM game_accounts WHERE account_id = ? LIMIT 1", (account_id,)).fetchone()
+        or conn.execute("SELECT 1 FROM player_names WHERE account_id = ? LIMIT 1", (account_id,)).fetchone()
+        or conn.execute("SELECT 1 FROM matches WHERE account_id = ? LIMIT 1", (account_id,)).fetchone()
+    )
+
+
+def remove_player_name(conn, account_id, name_key, *, absorb_into=None, db_path=None):
+    """删除单个游戏昵称 absorb_into 为空时彻底删除对局与大厅记录 非空时归并改名到同账号目标昵称"""
+    import storage
+
+    _ensure_tables(conn)
+    storage.sync_names(conn)
+    backfill_legacy_accounts(conn, storage)
+    target_key = storage.name_key(name_key) if isinstance(name_key, str) else ""
+    if not target_key:
+        return {"ok": False, "error": "游戏昵称不能为空"}
+    absorb_name = absorb_into.strip() if isinstance(absorb_into, str) else None
+    absorb_key = storage.name_key(absorb_name) if absorb_name else None
+    if absorb_into is not None and not absorb_key:
+        return {"ok": False, "error": "请选择要归并到的目标昵称"}
+
+    def _validate():
+        if not _account_exists(conn, account_id):
+            return "游戏账号不存在，请刷新页面后重试"
+        keys = _account_name_keys(conn, account_id, storage)
+        if target_key not in keys:
+            return "该游戏昵称不属于当前账号，无法删除"
+        if len(keys) <= 1:
+            return "该账号仅剩这 1 个游戏昵称，无法单独删除；如需清空请保留或使用「删除一个游戏账号」"
+        if absorb_key is not None and (absorb_key not in keys or absorb_key == target_key):
+            return "归并目标昵称必须是同一账号下的另一个昵称"
+        return None
+
+    err = _validate()
+    if err:
+        return {"ok": False, "error": err}
+
+    backup = None
+    if absorb_key is None and db_path is not None:
+        p = Path(db_path)
+        if p.exists():
+            backup = p.with_name(f"{p.name}.bak-name-{datetime.now():%Y%m%d-%H%M%S}")
+            storage.backup_db(conn, backup)
+
+    matches = []
+    trashed = []
+    counts = {"matches": 0, "lobby": 0}
+    with _tx(conn):
+        err = _validate()
+        if err:
+            return {"ok": False, "error": err}
+        if absorb_key is not None:
+            cur_m = conn.execute(
+                "UPDATE matches SET player_name = ? WHERE account_id = ? "
+                "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                (absorb_name, account_id, target_key),
+            )
+            cur_l = conn.execute(
+                "UPDATE lobby_readings SET player_name = ? WHERE account_id = ? "
+                "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                (absorb_name, account_id, target_key),
+            )
+            for table in ("season_stats", "pack_batches"):
+                conn.execute(
+                    f"UPDATE {table} SET player_name = ? WHERE account_id = ? "
+                    "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                    (absorb_name, account_id, target_key),
+                )
+            for table in ("deleted_matches", "calibration_offsets"):
+                if _has_table(conn, table):
+                    conn.execute(
+                        f"UPDATE {table} SET player_name = ? WHERE account_id = ? "
+                        "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                        (absorb_name, account_id, target_key),
+                    )
+            conn.execute("DELETE FROM player_names WHERE account_id = ? AND name_key = ?", (account_id, target_key))
+            counts["matches"] = cur_m.rowcount
+            counts["lobby"] = cur_l.rowcount
+        else:
+            matches = conn.execute(
+                "SELECT * FROM matches WHERE account_id = ? AND player_name IS NOT NULL "
+                "AND name_key(player_name) = ? ORDER BY match_id",
+                (account_id, target_key),
+            ).fetchall()
+            match_ids = [(r["match_id"],) for r in matches]
+            for table in ("matches", "teammates", "readings", "weapon_holds"):
+                conn.executemany(f"DELETE FROM {table} WHERE match_id = ?", match_ids)
+            if _has_table(conn, "deleted_matches"):
+                trashed = conn.execute(
+                    "SELECT match_id, evidence_path FROM deleted_matches WHERE account_id = ? "
+                    "AND player_name IS NOT NULL AND name_key(player_name) = ? AND evidence_path IS NOT NULL",
+                    (account_id, target_key),
+                ).fetchall()
+                conn.execute(
+                    "DELETE FROM deleted_matches WHERE account_id = ? "
+                    "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                    (account_id, target_key),
+                )
+            if _has_table(conn, "calibration_offsets"):
+                conn.execute(
+                    "DELETE FROM calibration_offsets WHERE account_id = ? "
+                    "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                    (account_id, target_key),
+                )
+            cur_l = conn.execute(
+                "DELETE FROM lobby_readings WHERE account_id = ? "
+                "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                (account_id, target_key),
+            )
+            conn.execute("DELETE FROM player_names WHERE account_id = ? AND name_key = ?", (account_id, target_key))
+            fallback_row = conn.execute(
+                "SELECT player_name FROM matches WHERE account_id = ? AND player_name IS NOT NULL "
+                "ORDER BY ended_at DESC, match_id DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            fallback_name = fallback_row[0] if fallback_row else None
+            if not fallback_name:
+                pn_row = conn.execute(
+                    "SELECT name_key FROM player_names WHERE account_id = ? ORDER BY rowid LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                fallback_name = pn_row[0] if pn_row else None
+            if fallback_name:
+                # 赛季统计与开箱流水属整号资产 改写为同账号剩余主昵称以清除残留错名
+                for table in ("season_stats", "pack_batches"):
+                    conn.execute(
+                        f"UPDATE {table} SET player_name = ? WHERE account_id = ? "
+                        "AND player_name IS NOT NULL AND name_key(player_name) = ?",
+                        (fallback_name, account_id, target_key),
+                    )
+            counts["matches"] = len(matches)
+            counts["lobby"] = cur_l.rowcount
+
+    invalidate_cache()
+    if db_path is not None:
+        cs_mod = sys.modules.get("cloud_sync")
+        if cs_mod is not None:
+            cs_mod._clear_idle_stamp(db_path)
+    return {
+        "ok": True,
+        "mode": "absorb" if absorb_key is not None else "delete",
+        "name_key": target_key,
+        "absorb_into": absorb_name,
+        "matches": matches,
+        "deleted_rows": trashed,
+        "counts": counts,
+        "backup": backup,
+    }
+
+
 def unowned_pack_count(conn):
     """未归属开箱记录批数"""
     _ensure_tables(conn)
@@ -1136,9 +1304,8 @@ class PlatformSession:
     POLL_SECONDS = 10.0
     RETRY_BACKOFF_SECONDS = 30.0
 
-    def __init__(self, conn, *, log=None, clock=time.monotonic, detector=None):
+    def __init__(self, conn, *, clock=time.monotonic, detector=None):
         self.conn = conn
-        self.log = log or (lambda _msg: None)
         self.clock = clock
         self.detector = detector or platform_account.detect_current_account
         self.identity = None
@@ -1159,7 +1326,7 @@ class PlatformSession:
                 self.conn, detected, player_name=player_name, defer_without_name=defer_without_name
             )
         except sqlite3.Error as err:
-            self.log(f"平台账号：写入档案失败，暂按游戏名记录（{err}）")
+            EVO_LOGW("game_accounts", f"平台账号：写入档案失败，暂按游戏名记录（{err}）")
             self.identity = None
             self.account_id = None
             self._pending_identity = None
@@ -1183,7 +1350,7 @@ class PlatformSession:
         if changed:
             short = detected.identity_key.split(":", 1)[1][:6]
             label = PLATFORM_LABELS.get(detected.platform, detected.platform)
-            self.log(f"平台账号：已锁定 {label} 档案 #{acct_id}（{short}）")
+            EVO_LOGI("game_accounts", f"平台账号：已锁定 {label} 档案 #{acct_id}（{short}）")
         return self.account_id, self.identity, changed
 
     def ensure_resolved(self, player_name=None):

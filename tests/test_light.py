@@ -19,6 +19,7 @@ import subprocess
 import sys
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import BLACK, CODE, FakeCamera, MissingShots, load, report, run_collect, shot  # 要在项目代码之前导入
 
 import live_collect
@@ -60,9 +61,9 @@ class StepClock:
 def speed_run(steps, works=True):
     """直接喂画面给 FullSpeed：steps 里是 (画面, 对局中认出过自己的传奇, 这一帧之后过了几秒[, 录入模式开启])。
     返回 (每次设置时是第几步、打开还是交还, 日志)。"""
-    calls, log, clock = [], [], StepClock()
+    calls, log, clock = [], evo_log_list(), StepClock()
     with mock.patch.object(live_collect, "time", clock):
-        speed = live_collect.FullSpeed(log.append, apply=lambda on: calls.append((step, on)) or works)
+        speed = live_collect.FullSpeed(apply=lambda on: calls.append((step, on)) or works)
         for step, item in enumerate(steps):
             if len(item) == 4:
                 screen, in_match, seconds, active = item

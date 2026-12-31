@@ -5,7 +5,6 @@
 并清理已确认迁移的旧文件，任何失败均保留源文件并清理目标半成品。
 """
 
-import logging
 import os
 import shutil
 import threading
@@ -16,8 +15,8 @@ import app_settings
 import data_move_fs
 import paths
 import recorder
+from evo_log import EVO_LOGI
 
-log = logging.getLogger("evo")
 
 HIDDEN_SUFFIXES = frozenset({".json", ".jpg", ".favorite"})
 LOCK_FILES = frozenset({".evo-recordings.lock"})
@@ -393,7 +392,7 @@ def start(chosen, current, exe_dir=None, default_dir=None, *, free_fn=None):
 
 def _run(src, target, default_dir, same_drive, free_fn):
     try:
-        log.info("录像迁移：开始从 %s 迁移到 %s", src, target)
+        EVO_LOGI("recording_move", "录像迁移：开始从 %s 迁移到 %s", src, target)
         result = migrate(
             src,
             target,
@@ -407,11 +406,10 @@ def _run(src, target, default_dir, same_drive, free_fn):
     except Exception as e:  # noqa: BLE001
         cancelled = _cancel.is_set()
         error = str(e) if isinstance(e, MoveError) else f"迁移出错：{e}"
-        log.info("录像迁移：未完成（%s），保留原目录 %s\n%s", error, src, traceback.format_exc())
+        EVO_LOGI("recording_move", "录像迁移：未完成（%s），保留原目录 %s\n%s", error, src, traceback.format_exc())
         _set(phase="failed", error=error, cancelled=cancelled)
         return
-    log.info(
-        "录像迁移：已完成，共迁移 %d 个文件到 %s%s",
+    EVO_LOGI("recording_move", "录像迁移：已完成，共迁移 %d 个文件到 %s%s",
         result["moved_files"],
         target,
         f"，跳过 {len(result['skipped'])} 个被占用旧文件" if result["skipped"] else "",

@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 import paths
+from evo_log import EVO_LOGI, EVO_LOGW
 import process_info
 import single_flight
 import storage
@@ -280,11 +281,10 @@ def average(rows):
 class MatchMeter:
     """记录子进程里量"对局中 Evo 占多少"：每截一张调用一次 tick，停止记录时调用 finish。见本文件开头。"""
 
-    def __init__(self, root=None, log=None, path=None, clock=time.monotonic, snap=process_info.snapshot,
+    def __init__(self, root=None, path=None, clock=time.monotonic, snap=process_info.snapshot,
                  sys_times=process_info.system_times, now=datetime.now, cpus=None,
                  exe_path=process_info.image_path, obs_exes=None):
         self.root = os.getpid() if root is None else root  # 托盘程序（记录子进程的父进程）；单独运行时是自己
-        self.log = log or (lambda text: None)
         self.path = Path(path or usage_path())
         self.clock, self.snap, self.sys_times, self.now = clock, snap, sys_times, now
         self.cpus = cpus or process_info.logical_cpus()
@@ -317,7 +317,7 @@ class MatchMeter:
             step(*args)
         except Exception as e:  # noqa: BLE001
             self.broken, self.cur, self.pending = True, None, None
-            self.log(f"⚠ 量对局中的占用出错，这次记录不再量：{e!r}")
+            EVO_LOGW("evo_usage", f"⚠ 量对局中的占用出错，这次记录不再量：{e!r}")
 
     def _tick(self, active, saved, match_id=None):
         self._commit_if(saved, match_id)
@@ -389,12 +389,12 @@ class MatchMeter:
         try:
             _save(self.path, recent(self.path) + [record])
         except OSError as e:
-            self.log(f"⚠ 对局中的占用没存上：{e}")
+            EVO_LOGW("evo_usage", f"⚠ 对局中的占用没存上：{e}")
             return
         resolved = match_id() if callable(match_id) else match_id
         tag = f"（编号 {resolved}）" if resolved else ""
         system = f"｜整机 CPU {record['system_cpu']}%" if record["system_cpu"] is not None else ""
-        self.log(f"这局对局中 Evo 占用{tag}：CPU 平均 {record['cpu']:.1f}%（单核 {record['cpu_core']:.0f}%）"
+        EVO_LOGI("evo_usage", f"这局对局中 Evo 占用{tag}：CPU 平均 {record['cpu']:.1f}%（单核 {record['cpu_core']:.0f}%）"
                  f"｜内存 {record['memory']}/{record['memory_peak']} MB{system}｜{record['minutes']:g} 分钟")
 
 

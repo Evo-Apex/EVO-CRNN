@@ -39,7 +39,6 @@
 """
 
 import json
-import logging
 import re
 import secrets
 import threading
@@ -70,6 +69,7 @@ import watch_proxy
 import watch_twitch
 from panel_common import switch_saved
 from paths import CONFIG_DIR, PANEL_DIR
+from evo_log import EVO_LOGI
 
 bp = Blueprint("esports", __name__)
 WEEKDAYS = "一二三四五六日"
@@ -100,7 +100,6 @@ SCRIMS_STALE = 3600  # 秒：统计服务器这么久没从他网站上问成功
 SCRIMS_NEXT_GRACE = 2 * 3600  # 秒："下一场"：赛程上的开始时间过了这么久、还没有比分的也还算（他写"等待比赛比分"）
 SCRIMS_POWERED_URL = "https://www.bohedata.site/"  # 页面最底下的署名点了打开的（他要求至少一个能点到官网的入口；12-05 换成带 www 的，不带的已经解析不到）
 EVENT_CODE_RE = re.compile(r"\s+[0-9a-f]{6}$")  # "INTL LAN cb8203" 末尾的编号（好读的名字等他给）
-log = logging.getLogger("evo")
 _status = {"at": 0.0, "found": {}}  # 上次查到的：{选手 id: live_status 的结果}
 _status_at_written = 0.0  # 最近一次模块写入状态时间戳 仅受 _status_lock 保护
 _status_item_at = {}  # 单选手写入时间戳 仅受 _status_lock 保护
@@ -431,16 +430,16 @@ def proxy_setting():
     follow_alerts.wake.set()
     if on is True:
         msg = "已开启直播独立代理" if state["valid"] else "已开启直播独立代理，还要填代理地址"
-        log.info("直播代理：已开启（%s），仅境外直播平台走代理", state["display"] or "还没填地址")
+        EVO_LOGI("panel_esports", "直播代理：已开启（%s），仅境外直播平台走代理", state["display"] or "还没填地址")
     elif on is False:
         msg = "已关闭直播独立代理"
-        log.info("直播代理：已关闭")
+        EVO_LOGI("panel_esports", "直播代理：已关闭")
     else:
         if not state["valid"]:
             msg = "已清空"
         else:
             msg = "已保存" if state["enabled"] else "已保存，打开上面的开关才生效"
-        log.info("直播代理：更新地址为 %s", state["display"] or "（空）")
+        EVO_LOGI("panel_esports", "直播代理：更新地址为 %s", state["display"] or "（空）")
     if is_fetch:
         return jsonify(ok=True, text=msg, on=state["enabled"], proxy={k: state[k] for k in ("enabled", "valid", "display")})
     flash(msg, "ok")
@@ -468,7 +467,7 @@ def follow(player_id):
     before = follows.ids()
     now = follows.set_following(player_id, on)
     if now != before:
-        log.info("关注：%s %s（现在关注 %d 位）", "关注了" if on else "取消了", player_id, len(now))
+        EVO_LOGI("panel_esports", "关注：%s %s（现在关注 %d 位）", "关注了" if on else "取消了", player_id, len(now))
         follow_alerts.wake.set()
     full = on and player_id not in now
     return jsonify(ok=not full, full=full, **follow_view(data))
@@ -478,7 +477,7 @@ def follow(player_id):
 def follow_notify():
     """开 / 关"关注的主播开播时通知"（表单里 on=1 / 0）。设置页的开关带着 next：改完回设置页；页面里的脚本不带，回 JSON。"""
     on = follows.set_notify(request.form.get("on") == "1")
-    log.info("关注：开播通知%s", "打开了（托盘里的 Evo 每 5 分钟查一次关注的主播，Apex 开着时不查）" if on else "关掉了（不在后台查了）")
+    EVO_LOGI("panel_esports", "关注：开播通知%s", "打开了（托盘里的 Evo 每 5 分钟查一次关注的主播，Apex 开着时不查）" if on else "关掉了（不在后台查了）")
     follow_alerts.wake.set()
     if request.form.get("next"):
         msg = ("已开启：关注的主播开播时用 Windows 通知提醒你。Evo 开着时每 5 分钟问一次直播平台，只问你关注的主播；Apex 开着时不问。"
@@ -713,7 +712,7 @@ def scrims():
         scrims_data.wait_refresh("scrims")
         got = scrims_data.get_cached_or_refresh()
     if got["error"]:
-        log.info("训练赛积分：没下载到（%s）%s", got["error"], "，先用上次存下的" if got["feed"] else "")
+        EVO_LOGI("panel_esports", "训练赛积分：没下载到（%s）%s", got["error"], "，先用上次存下的" if got["feed"] else "")
     return render_template("esports_scrims.html", **scrims_view(got, team_logos(), request.args.get("e", ""), now))
 
 
@@ -850,7 +849,7 @@ def weekly():
         scrims_data.wait_refresh("weekly")
         got = scrims_data.get_cached_or_refresh(kind="weekly")
     if got["error"]:
-        log.info("每周总结：没下载到（%s）%s", got["error"], "，先用上次存下的" if got["feed"] else "")
+        EVO_LOGI("panel_esports", "每周总结：没下载到（%s）%s", got["error"], "，先用上次存下的" if got["feed"] else "")
     return render_template("esports_weekly.html", **weekly_view(got, team_logos(), request.args, now))
 
 
@@ -1300,7 +1299,7 @@ def play(player_id):
     try:
         found = module.resolve(player["room"], _rate())
     except Exception as e:  # noqa: BLE001  平台那边的各种错：页面显示退路
-        log.info("看直播：%s 房间 %s 没取到地址：%s", player["platform"], player["room"], e)
+        EVO_LOGI("panel_esports", "看直播：%s 房间 %s 没取到地址：%s", player["platform"], player["room"], e)
         reason = "unreachable" if getattr(e, "unreachable", False) else "upstream"
         return jsonify(ok=False, reason=reason, detail=str(e))
     if getattr(module, "DIRECT", False):  # 页面直接连平台的视频服务器
@@ -1321,7 +1320,7 @@ def danmaku_info(player_id):
     try:
         found = danmaku.info(player["platform"], player["room"])
     except Exception as e:  # noqa: BLE001  平台那边的各种错：页面就不显示弹幕
-        log.info("看直播：%s 房间 %s 的弹幕没问到：%s", player["platform"], player["room"], e)
+        EVO_LOGI("panel_esports", "看直播：%s 房间 %s 的弹幕没问到：%s", player["platform"], player["room"], e)
         return jsonify(ok=False, reason="upstream", detail=str(e))
     if found is None:
         return jsonify(ok=False, reason="unsupported"), 404
@@ -1351,7 +1350,7 @@ def danmaku_feed(player_id):
     try:
         feed = opener_cls(player["room"])
     except Exception as e:  # noqa: BLE001  没开播、代理不可用、连不上、被拒绝：页面就不显示弹幕
-        log.info("看直播：%s 房间 %s 的弹幕没连上：%s", platform, player["room"], e)
+        EVO_LOGI("panel_esports", "看直播：%s 房间 %s 的弹幕没连上：%s", platform, player["room"], e)
         reason = "unreachable" if platform == "twitch" and watch_proxy.uses_proxy("twitch") else "upstream"
         return jsonify(ok=False, reason=reason, detail=str(e)), 502
     slot = _slot()
@@ -1375,9 +1374,9 @@ def danmaku_feed(player_id):
                     quiet = time.monotonic()
                     yield ": keep\n\n"
         except (douyin_chat.ChatError, twitch_chat.ChatError) as e:
-            log.info("看直播：%s 房间 %s 的弹幕断了：%s", platform, room, e)
+            EVO_LOGI("panel_esports", "看直播：%s 房间 %s 的弹幕断了：%s", platform, room, e)
 
-    log.info("看直播：开始转 %s 房间 %s 的弹幕", platform, room)
+    EVO_LOGI("panel_esports", "看直播：开始转 %s 房间 %s 的弹幕", platform, room)
     return Response(events(), mimetype="text/event-stream", headers={"Cache-Control": "no-store"})
 
 
@@ -1387,7 +1386,7 @@ def play_failed(player_id):
     player = _player(player_id)
     if player is not None:
         reason = " ".join(str(request.form.get("reason") or "").split())[:200]
-        log.info("看直播：页面里没播成 %s 房间 %s：%s", player["platform"], player["room"], reason)
+        EVO_LOGI("panel_esports", "看直播：页面里没播成 %s 房间 %s：%s", player["platform"], player["room"], reason)
     return jsonify(ok=True)
 
 
@@ -1410,13 +1409,13 @@ def stream(player_id):
         return body, found["ttl"]
 
     def on_event(text):
-        log.info("看直播：%s 房间 %s %s", player["platform"], player["room"], text)
+        EVO_LOGI("panel_esports", "看直播：%s 房间 %s %s", player["platform"], player["room"], text)
 
     if hasattr(module, "open_relay"):  # 这个平台自己决定怎么接（B站：有 HLS 接 HLS；Twitch：接 HLS）
         try:
             relay = module.open_relay(player["room"], rate, on_event=on_event)
         except Exception as e:  # noqa: BLE001  取地址出的各种错
-            log.info("看直播：%s 房间 %s 没取到地址：%s", player["platform"], player["room"], e)
+            EVO_LOGI("panel_esports", "看直播：%s 房间 %s 没取到地址：%s", player["platform"], player["room"], e)
             reason = "unreachable" if getattr(e, "unreachable", False) else "upstream"
             return jsonify(ok=False, reason=reason, detail=str(e)), 502
     else:
@@ -1429,11 +1428,11 @@ def stream(player_id):
     try:
         relay.start()
     except flv_relay.RelayError as e:
-        log.info("看直播：%s 房间 %s 播不了：%s", player["platform"], player["room"], e)
+        EVO_LOGI("panel_esports", "看直播：%s 房间 %s 播不了：%s", player["platform"], player["room"], e)
         reason = "unreachable" if (player["platform"] == "twitch" and watch_proxy.uses_proxy("twitch") and "代理" in str(e)) else e.code
         return jsonify(ok=False, reason=reason, detail=str(e)), 502
     mimetype = getattr(relay, "mimetype", "video/x-flv")  # B站接上以后才知道是 FLV 还是 TS
-    log.info("看直播：开始中转 %s 房间 %s（清晰度 %s，%s%s）", player["platform"], player["room"], rate, mimetype,
+    EVO_LOGI("panel_esports", "看直播：开始中转 %s 房间 %s（清晰度 %s，%s%s）", player["platform"], player["room"], rate, mimetype,
              "" if slot == SLOTS[0] else f"，第 {int(slot) + 1} 格")
     return Response(relay.stream(), mimetype=mimetype, headers={"Cache-Control": "no-store"})
 
@@ -1448,7 +1447,7 @@ def login_start(platform):
         found = module.start()
         return jsonify(ok=True, key=found["key"], svg=qr.svg(found["url"]))
     except Exception as e:  # noqa: BLE001  平台那边的各种错、二维码的内容太长画不下：页面说没要到
-        log.info("看直播：%s 没要到登录二维码：%s", platform, e)
+        EVO_LOGI("panel_esports", "看直播：%s 没要到登录二维码：%s", platform, e)
         return jsonify(ok=False, detail=str(e))
 
 
@@ -1464,7 +1463,7 @@ def login_poll(platform):
     except Exception as e:  # noqa: BLE001
         return jsonify(state="error", name="", detail=str(e))
     if found["state"] == "ok":
-        log.info("看直播：%s 登录好了", platform)
+        EVO_LOGI("panel_esports", "看直播：%s 登录好了", platform)
     return jsonify(state=found["state"], name=found["name"])
 
 
@@ -1476,7 +1475,7 @@ def login_save(platform):
     if module is None:
         abort(404)
     found = module.save(request.form.get("cookie", "")[:200_000])
-    log.info("看直播：%s %s", platform, "登录好了，登录凭证存在这台电脑上（加密）" if found["ok"] else "登录窗口交来的东西里没有登录凭证，没存")
+    EVO_LOGI("panel_esports", "看直播：%s %s", platform, "登录好了，登录凭证存在这台电脑上（加密）" if found["ok"] else "登录窗口交来的东西里没有登录凭证，没存")
     return jsonify(ok=found["ok"])
 
 
@@ -1496,6 +1495,6 @@ def login_logout(platform):
     if module is None:
         abort(404)
     told = module.logout()
-    log.info("看直播：%s 退出登录（平台那边%s）", platform, "也退出了" if told else "没告诉成，本机的已经删掉")
+    EVO_LOGI("panel_esports", "看直播：%s 退出登录（平台那边%s）", platform, "也退出了" if told else "没告诉成，本机的已经删掉")
     return jsonify(ok=True)
 

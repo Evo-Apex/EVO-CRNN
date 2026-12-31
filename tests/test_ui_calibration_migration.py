@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 from fake_game import CODE
+from _bootstrap import capture_evo_logs
 
 import cv2
 import numpy as np
@@ -171,10 +172,10 @@ class MigrationTests(unittest.TestCase):
         cfg = game_lang.load("summary.json", "zh-CN")
         resolver = RoiResolver(self.store)
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
-        post, log, refresh = Mock(info={}, match_id=None), Mock(), Mock()
+        post, refresh = Mock(info={}, match_id=None), Mock()
         conn = storage.connect(self.store.root / "test.db")
         self.addCleanup(conn.close)
-        watcher = live_collect.SummaryWatcher(self.engine, cfg, conn, post, self.store.root, log, 10,
+        watcher = live_collect.SummaryWatcher(self.engine, cfg, conn, post, self.store.root, 10,
                                              roi_resolver=resolver, on_roi_fallback=refresh)
 
         def readings(_engine, _frame, _cfg, *, memo, roi_overrides):
@@ -186,28 +187,32 @@ class MigrationTests(unittest.TestCase):
                                     status="not_found" if roi_overrides and bad else "ok")
             return values, live_collect.summary_problems(values)
 
+        with capture_evo_logs() as logs:
+            with (patch("live_collect.read_summary", side_effect=readings) as read,
+                  patch("live_collect.detect_mode", return_value=None), patch("live_collect.save_png"),
+                  patch("layout.game_aspect", return_value=16 / 9), patch("layout.bars", return_value=None)):
+                for placement, bad in enumerate((True, True, False, True, True, True), start=2):
+                    watcher.update(True, frame, now)
+                    watcher.update(True, frame, now)
+                    watcher.update(False, frame, now)
+                    self.assertIsNotNone(read.call_args.kwargs["roi_overrides"])
+                    self.assertEqual(resolver.suspended_profiles, {"original"} if placement == 7 else set())
+                    now += timedelta(minutes=3)
+        refresh.assert_called_once()
+        self.assertTrue(any("连续 3 局" in line for line in logs))
+        self.assertEqual(self.baseline_path.read_bytes(), self.original_bytes)
+        self.assertFalse(resolver.resolve_page("summary", SIZE).active)
         with (patch("live_collect.read_summary", side_effect=readings) as read,
               patch("live_collect.detect_mode", return_value=None), patch("live_collect.save_png"),
               patch("layout.game_aspect", return_value=16 / 9), patch("layout.bars", return_value=None)):
-            for placement, bad in enumerate((True, True, False, True, True, True), start=2):
-                watcher.update(True, frame, now)
-                watcher.update(True, frame, now)
-                watcher.update(False, frame, now)
-                self.assertIsNotNone(read.call_args.kwargs["roi_overrides"])
-                self.assertEqual(resolver.suspended_profiles, {"original"} if placement == 7 else set())
-                now += timedelta(minutes=3)
-            refresh.assert_called_once()
-            self.assertTrue(any("连续 3 局" in args[0] for args, _ in log.call_args_list))
-            self.assertEqual(self.baseline_path.read_bytes(), self.original_bytes)
-            self.assertFalse(resolver.resolve_page("summary", SIZE).active)
             watcher.update(True, frame, now)
             self.assertIsNone(read.call_args.kwargs["roi_overrides"])
             watcher.update(False, frame, now)
             self.store.save(replace(self.baseline, metadata={"repaired": True}))
             watcher.update(True, frame, now)
             self.assertIsNotNone(read.call_args.kwargs["roi_overrides"])
-            self.assertFalse(resolver.suspended_profiles)
-            self.assertEqual(len(self.store.list_backups()), 1)
+        self.assertFalse(resolver.suspended_profiles)
+        self.assertEqual(len(self.store.list_backups()), 1)
 
     def test_priority_fallback_and_stale_read(self):
         lower = replace(self.baseline, profile_id="lower", source="auto")

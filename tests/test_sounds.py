@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from unittest import mock
 
 import fake_game
+from _bootstrap import evo_log_list
 from fake_game import ROOT, SOUNDS_PLAYED, MissingShots, load, report, run_collect, shot  # 要在项目代码之前导入
 
 import numpy as np  # noqa: E402
@@ -256,8 +257,8 @@ def custom_checks():
 def cue(steps):
     """直接喂画面给 SoundCues：steps 里是画面名（None = 都不是），"read" = 总结页读完了，"xpread" = 经验值页读全了。
     返回响了哪几声。"""
-    played, log = [], []
-    cues = SoundCues(log.append, play=lambda name: played.append(name) or True)
+    played, log = evo_log_list(), evo_log_list()
+    cues = SoundCues(play=lambda name: played.append(name) or True)
     now = datetime(2026, 10, 21, 20, 0)
     for i, step in enumerate(steps):
         when = now + timedelta(seconds=i)
@@ -275,7 +276,7 @@ def rule_checks():
     played, log = cue(["match_start", None, None, "eliminated", None, "summary", "summary", "read", "xp", "xp", "xpread",
                        "lobby"])
     out[f"淘汰 → 总结页读完了 → 经验值页读全了：三声按顺序（{played}）"] = played == ["match_end", "summary", "xp"]
-    out["日志里写了每一声"] = [line.split("] ")[1] for line in log] == ["提示音：对局结束", "提示音：总结页读完了", "提示音：经验值页"]
+    out["日志里写了每一声"] = log == ["提示音：对局结束", "提示音：总结页读完了", "提示音：经验值页"]
     played, _ = cue(["match_start", None, "squad_out", None, "squad_out", None, "squad_out"])
     out[f"观战对手时\"返回大厅\"按钮一会儿有一会儿没有：只响一次（{played}）"] = played == ["match_end"]
     played, _ = cue(["match_start", None, "champion", None, "summary", "read", "xp", "xpread"])
@@ -294,8 +295,8 @@ def rule_checks():
     played, _ = cue(["match_start", None, "eliminated", "summary", "read", "match_start", None, "eliminated", "summary",
                      "read", "lobby", "match_start", None, "squad_out"])
     out[f"下一局开局、回到大厅后重新算（{played}）"] = played == ["match_end", "summary", "match_end", "summary", "match_end"]
-    log = []
-    cues = SoundCues(log.append, play=lambda name: False)  # 设置里关着
+    log = evo_log_list()
+    cues = SoundCues(play=lambda name: False)  # 设置里关着
     cues.update("eliminated", datetime(2026, 10, 21))
     cues.summary_read(datetime(2026, 10, 21))
     out["关着时：不响，日志不写"] = log == []
@@ -311,7 +312,7 @@ def collect_checks():
     def run(frames):
         SOUNDS_PLAYED.clear()
         _, _, log = run_collect(frames, images.get)
-        return list(SOUNDS_PLAYED), [line.split("] ")[1] for line in log if "提示音：" in line]
+        return list(SOUNDS_PLAYED), [line for line in log if "提示音：" in line]
 
     played, said = run([START, PLAYING, PLAYING, ELIMINATED, SPECTATING, SUMMARY, SUMMARY, SUMMARY, XP, XP, LOBBY])
     out[f"一局：淘汰画面 → 总结页读全 → 经验值页 → 大厅，三声按顺序（{played}）"] = (

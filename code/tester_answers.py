@@ -17,6 +17,8 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from log_export import chronological_entries
+
 FIELDS = (("placement", "名次"), ("kills", "击杀"), ("assists", "助攻"), ("knockdowns", "击倒"), ("damage", "伤害"),
           ("rp_delta", "RP 变化"))  # 给测试员确认的几项（2026-11-02 用户定的）
 INFO = ("match_id", "ended_at", "mode", "map", "legend", "needs_review", "review_note", "rp_source", "edited",
@@ -31,10 +33,7 @@ NO_LOG_SECONDS = 180  # 日志里找不到这一局开局时：从最后一次�
 BEFORE_MATCH_SECONDS = 60  # 找到开局、找不到开局前的大厅时：开局前这么多秒算这一局
 LOBBY_EVERY = 10  # 对局之间的大厅每隔这么多秒留一张
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-LOG_EVENT = re.compile(
-    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (?:\[(?:DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL)\] )?\[\d\d:\d\d:\d\d\] "
-    r"(进入大厅|大厅：|进入开局画面|对局中：)"
-)
+LOG_EVENT = re.compile(r"^(?:\[\d\d:\d\d:\d\d\] )?(进入大厅|大厅：|进入开局画面|对局中：)")
 FRAME_TIME = re.compile(r"^(?:\d+_)?(\d{2})(\d{2})(\d{2})_")  # frames/0001_213005_…、full/213005_…
 
 
@@ -142,13 +141,13 @@ def log_events(log_dir, start, end):
     events = []
     for path in sorted(Path(log_dir).glob("evo.log*")):
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for stamp, message in chronological_entries(path):
+                m = LOG_EVENT.match(message.split("\n", 1)[0])
+                t = parse_time(stamp)
+                if m and t is not None and start <= t <= end:
+                    events.append((t, "lobby" if "大厅" in m.group(1) else "match"))
         except OSError:
             continue
-        for line in lines:
-            m = LOG_EVENT.match(line)
-            if m and start <= (t := parse_time(m.group(1))) <= end:
-                events.append((t, "lobby" if "大厅" in m.group(2) else "match"))
     return sorted(set(events))
 
 

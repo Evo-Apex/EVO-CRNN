@@ -20,6 +20,7 @@ import sys
 import time
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings  # noqa: E402
@@ -135,47 +136,47 @@ def windowed_checks(out):
         **QUIET, "windowed": True, "windowed_hint": "游戏画面现在是 1600×900，主显示器是 2560×1440。"}
     out["提示条：视频设置里是全屏时不提示"] = game_window.panel_view(lambda: WIN, mode("全屏")) == QUIET
 
-    logs, reads = [], []
+    logs, reads = evo_log_list(), []
 
     def counted():
         reads.append(1)
         return "窗口"
 
     seen = iter([WIN, WIN, ON, WIN, WIN, WIN, WIN, ICON, WIN, ON, ON])
-    watch = game_window.ScreenWatch(logs.append, look=lambda names: next(seen), read_mode=counted)
+    watch = game_window.ScreenWatch(look=lambda names: next(seen), read_mode=counted)
     for _ in range(11):
         watch.check()
     out[f"日志：刚启动时没铺满一两次不写；连续 3 次才写一行，最小化了不算，铺满了再写一行（{logs}）"] = (
-        len(logs) == 2 and logs[0] == "⚠ Apex 的游戏画面没铺满主显示器（Apex 视频设置里是窗口模式；游戏画面 1600×900，"
+        len(logs) == 2 and logs[0] == "Apex 的游戏画面没铺满主显示器（Apex 视频设置里是窗口模式；游戏画面 1600×900，"
         "主显示器 2560×1440）：Evo 按整个屏幕找游戏界面，这时认不出画面、记不到战绩。总览页上有提示"
         and logs[1] == "Apex 的游戏画面铺满了主显示器" and len(reads) == 7)
-    unknown = []
-    watch = game_window.ScreenWatch(unknown.append, look=lambda names: WIN, read_mode=mode(None))
+    unknown = evo_log_list()
+    watch = game_window.ScreenWatch(look=lambda names: WIN, read_mode=mode(None))
     for _ in range(3):
         watch.check()
     out["视频设置读不到：照样写，说明是\"多半是窗口模式\""] = (
         len(unknown) == 1 and "多半是窗口模式，Apex 的视频设置没读到" in unknown[0])
-    fine = []
-    watch = game_window.ScreenWatch(fine.append, look=lambda names: WIN, read_mode=mode("全屏"))
+    fine = evo_log_list()
+    watch = game_window.ScreenWatch(look=lambda names: WIN, read_mode=mode("全屏"))
     for _ in range(5):
         watch.check()
     out["视频设置里是全屏：一直没铺满也不写"] = fine == []
 
 
 def watch_checks(out):
-    logs, seen = [], iter([None, ON, ON, OFF, OFF, ON, OFF])
-    watch = game_window.ScreenWatch(logs.append, look=lambda names: next(seen))
+    logs, seen = evo_log_list(), iter([None, ON, ON, OFF, OFF, ON, OFF])
+    watch = game_window.ScreenWatch(look=lambda names: next(seen))
     for _ in range(7):
         watch.check()
     out[f"日志只在变了时写：第一次看到窗口、挪到副屏、挪回来（{logs}）"] = (
-        len(logs) == 4 and "一共 2 块显示器" in logs[0] and logs[1].startswith("⚠ Apex 的窗口在副屏上（1920×1080，主显示器 2560×1440）")
+        len(logs) == 4 and "一共 2 块显示器" in logs[0] and logs[1].startswith("Apex 的窗口在副屏上（1920×1080，主显示器 2560×1440）")
         and logs[2] == "Apex 的窗口回到了主显示器上" and "副屏" in logs[3])
     watch.reset()
     watch.look = lambda names: OFF
     watch.check()
     out["游戏关了从头算：下次开在副屏上再写一次"] = len(logs) == 5 and "副屏" in logs[4]
-    alone = []
-    single = game_window.ScreenWatch(alone.append, look=lambda names: ALONE)
+    alone = evo_log_list()
+    single = game_window.ScreenWatch(look=lambda names: ALONE)
     single.check()
     out["只有一块显示器：不写"] = alone == []
 
@@ -202,7 +203,7 @@ def tray_checks(out):
     handler = Catch()
     logging.getLogger("evo").addHandler(handler)
     try:
-        rec = evo_app.Recorder(log=lambda text: None)
+        rec = evo_app.Recorder()
         rec.screen = Watch()
         rec._watch_screen(False)
         rec._watch_screen(True)
@@ -416,8 +417,8 @@ def offset_and_shifted_fullscreen_checks(out):
         and "窗口位置有偏移" in hint
         and hint != "游戏画面现在是 1920×1080，主显示器是 1920×1080。"
     )
-    logs_win = []
-    watch_win = game_window.ScreenWatch(logs_win.append, look=lambda names: shifted, read_mode=lambda: "窗口")
+    logs_win = evo_log_list()
+    watch_win = game_window.ScreenWatch(look=lambda names: shifted, read_mode=lambda: "窗口")
     for _ in range(game_window.WINDOWED_CHECKS):
         watch_win.check()
     log_win_ok = (
@@ -425,9 +426,8 @@ def offset_and_shifted_fullscreen_checks(out):
         and "+0, +31 px" in logs_win[0]
         and "同为 1920×1080" in logs_win[0]
     )
-    logs_fs = []
+    logs_fs = evo_log_list()
     watch_fs = game_window.ScreenWatch(
-        logs_fs.append,
         look=lambda names: shifted,
         read_mode=lambda: "全屏",
         in_front=lambda: True,

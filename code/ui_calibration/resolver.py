@@ -3,6 +3,7 @@
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from math import isfinite
 
 import game_aspect
 import game_lang
@@ -69,10 +70,13 @@ def detect_target_aspect(resolution, *, runtime_aspect=None, video_config_size=N
 
 
 def matches_profile_aspect(profile, aspect) -> bool:
-    if aspect is None:
+    if aspect is None or profile.page_type == "pack":
         return True
     if profile.game_aspect is None:
-        return profile.page_type == "pack" or is_official_aspect(aspect)
+        fitted = profile.metadata.get("fitted_aspect")
+        if type(fitted) in (int, float) and isfinite(fitted) and fitted > 0:
+            return abs(fitted - aspect) < layout.SAME_ASPECT
+        return is_official_aspect(aspect)
     return abs(profile.game_aspect - aspect) < layout.SAME_ASPECT
 
 
@@ -392,10 +396,6 @@ class RoiResolver:
             if page == "pack":
                 return False
             if not matches_environment(p, page, size, language or p.language, aspect, bars):
-                continue
-            fitted = p.metadata.get("fitted_aspect", size[0] / size[1])
-            if (p.game_aspect is None and aspect and type(fitted) in (int, float)
-                    and abs(fitted - aspect) >= layout.SAME_ASPECT):
                 continue
             return False
         return True

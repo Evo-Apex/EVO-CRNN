@@ -1,6 +1,8 @@
 """Shared path bootstrap helpers for tests."""
 
 from pathlib import Path
+from contextlib import contextmanager
+import logging
 import sys
 import threading
 import time
@@ -86,3 +88,42 @@ def track_inflight_waiters(flight, count: int) -> threading.Event:
 
     event.wait = tracked_wait
     return ready
+
+
+@contextmanager
+def capture_evo_logs(level=logging.DEBUG, *, formatted=False, target=None):
+    """捕获 evo 日志器，替代旧的 log=列表回调；默认返回消息正文，formatted=True 时带统一前缀。"""
+    ensure_path(CODE)
+    import evo_log
+
+    evo_log.reset_rate_limits()
+    logger = logging.getLogger("evo")
+    old_handlers, old_level, old_propagate = logger.handlers[:], logger.level, logger.propagate
+    lines = [] if target is None else target
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            lines.append(self.format(record) if formatted else record.getMessage())
+
+    handler = _Capture(level)
+    if formatted:
+        handler.setFormatter(evo_log.EvoFormatter())
+    logger.handlers = [handler]
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    try:
+        yield lines
+    finally:
+        logger.handlers = old_handlers
+        logger.setLevel(old_level)
+        logger.propagate = old_propagate
+
+
+_evo_capture = None
+
+
+def evo_log_list(level=logging.DEBUG):
+    """测试用日志列表：安装捕获处理器并返回列表；下一次创建新列表时切换到新列表。"""
+    global _evo_capture
+    _evo_capture = capture_evo_logs(level)
+    return _evo_capture.__enter__()

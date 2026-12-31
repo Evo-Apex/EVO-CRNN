@@ -24,7 +24,6 @@
 数据库里记的截图路径是相对于 DATA_DIR 的，整个数据文件夹搬家后照样能找到（不在数据文件夹里的截图记完整路径）。
 """
 
-import logging
 import os
 import sys
 import tempfile
@@ -32,17 +31,14 @@ import time
 import uuid
 from pathlib import Path
 
+from evo_log import EVO_LOGW
+
 FROZEN = getattr(sys, "frozen", False)  # 是不是打包后的 Evo.exe
 APP_DIR = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parent.parent  # 源码：本文件在 code/ 里，上一层是项目文件夹
 EXE_DIR = Path(sys.executable).resolve().parent if FROZEN else APP_DIR  # Evo.exe 所在的文件夹
 DATA_NAME = "Evo Tracker Data"  # 程序旁边的默认位置、设置页里自己选的位置，都叫这个名字（2026-10-20 用户决定）
 POINTER_NAME = "data_location.txt"
 LOCAL_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Evo"  # 0.3.4 及以前的默认位置；现在放"指路文件"
-
-
-def _log():
-    """写进 Evo 的运行记录（托盘程序的 logger）。"""
-    return logging.getLogger("evo").info
 
 
 def norm_path(path):
@@ -99,7 +95,7 @@ def local_drive_absolute(text):
     return len(Path(str(text).strip().strip('"')).drive) == 2
 
 
-def read_pointer(path, log=None):
+def read_pointer(path):
     r"""读一个 data_location.txt，返回里面写的文件夹；没有这个文件（或是空的）返回 None。
     写成 `D:\Games` 这样的完整路径就认，网络盘（`\\NAS\Evo`）也认（2026-12-06：别拦掉玩家本来就在用的位置）。
     只有 `\\?\`、`\\.\` 开头的设备路径、相对路径和带 `..` 的段当没写（那几种会按当前目录乱走，或者绕过后面对
@@ -112,7 +108,7 @@ def read_pointer(path, log=None):
     if not text:
         return None
     if not local_absolute(text):
-        (log or _log())(f"数据文件夹：{Path(path)} 里写的不是完整的路径（要 D:\\Games 这样，{text[:200]}），当没写，用默认位置")
+        EVO_LOGW("paths", f"数据文件夹：{Path(path)} 里写的不是完整的路径（要 D:\\Games 这样，{text[:200]}），当没写，用默认位置")
         return None
     return Path(text)
 

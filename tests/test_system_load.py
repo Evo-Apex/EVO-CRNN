@@ -17,6 +17,7 @@
 
 from types import SimpleNamespace
 
+from _bootstrap import capture_evo_logs
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import live_collect
@@ -158,15 +159,16 @@ def watch_checks():
     bad = system_load.Watch(root=2, snap=lambda: (_ for _ in ()).throw(OSError("测试")), gpu=bad_gpu)
     out["出了想不到的错：返回空、以后不再写，计数器关掉"] = bad.text() == "" and bad.broken and bad_gpu.closed and bad.text() == ""
 
-    lines = []
-    lines_plain = []
     shown = SimpleNamespace(started=0, text=lambda: "电脑：可用内存 2.1 GB（共 15.7 GB）")
     shown.start = lambda: setattr(shown, "started", shown.started + 1)
-    usage = live_collect.Usage(lines.append, watch=shown)
-    plain = live_collect.Usage(lines_plain.append)
-    for u in (usage, plain):
-        u.mark = (live_collect.perf_counter() - 400, live_collect.process_time())
-        u.tick(10, True)
+    usage = live_collect.Usage(watch=shown)
+    plain = live_collect.Usage()
+    usage.mark = (live_collect.perf_counter() - 400, live_collect.process_time())
+    with capture_evo_logs() as lines:
+        usage.tick(10, True)
+    plain.mark = (live_collect.perf_counter() - 400, live_collect.process_time())
+    with capture_evo_logs() as lines_plain:
+        plain.tick(10, True)
     out[f"记录程序每 5 分钟：「占用」下面附一行「电脑：」合成单条多行块，开始记录时先读一次；不给 Watch 照旧只有一行（{lines}）"] = (
         shown.started == 1 and len(lines) == 1
         and lines[0].splitlines()[0].startswith("占用：")
@@ -244,14 +246,15 @@ def alert_checks():
     out[f"每 5 分钟那一行顺便记下哪样快满了、内置 OBS 在不在（{watch.full}，{watch.recording}）"] = (
         set(watch.full) == {"memory", "vram"} and watch.recording)
 
-    lines, sent = [], []
     shown = SimpleNamespace(start=lambda: None, text=lambda: "电脑：可用内存 0.7 GB", full={"memory": 0.7 * GB},
                             recording=False)
-    usage = live_collect.Usage(lines.append, watch=shown,
+    sent = []
+    usage = live_collect.Usage(watch=shown,
                                alert=system_load.FullAlert(add=lambda *a, **k: sent.append(a) or True))
-    for _ in range(2):
-        usage.mark = (live_collect.perf_counter() - 400, live_collect.process_time())
-        usage.tick(10, True)
+    with capture_evo_logs() as lines:
+        for _ in range(2):
+            usage.mark = (live_collect.perf_counter() - 400, live_collect.process_time())
+            usage.tick(10, True)
     out[f"记录程序：连着两次快满，消息中心记一条，日志里写一句（{lines[-1]}）"] = (
         len(sent) == 1 and lines[-1].splitlines()[-1] == "           已在消息中心提醒玩家：对局中内存快用完了")
     return out

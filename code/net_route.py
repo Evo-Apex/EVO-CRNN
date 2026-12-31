@@ -26,7 +26,6 @@ primary() 里用 urlopen 时，"直连"已经包括了香港：顺序是 直连 
 
 import errno
 import http.client
-import logging
 import socket
 import ssl
 import sys
@@ -38,6 +37,7 @@ import zlib
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import app_settings
+from evo_log import EVO_LOGI
 
 DIRECT, RELAY = "direct", "relay"
 COS_SUFFIX = ".myqcloud.com"
@@ -62,7 +62,6 @@ HK_PREFER_SECONDS = 30 * 60  # 走过一次香港，这么久以内先走香港�
 CONNECT_TIMEOUT = 5  # 秒：第一次直连"连上 + 握手"最多等这么久（用户定的；原来有的地方要等 15 秒）
 IPV4_PREFER_SECONDS = 30 * 60
 
-log = logging.getLogger("evo")
 _state_lock = threading.Lock()
 _ipv4_prefer: dict[str, float] = {}  # 此处有意为之 仅在纯内存字典按主机缓存 IPv4 偏好 不落盘 app_settings
 
@@ -268,7 +267,7 @@ def set_remote(on):
             app_settings.set_value(HK_REMOTE_KEY, on)
         except OSError:
             return
-    log.info("联网：开发者%s了远程开关，%s", "打开" if on else "关上", "先走香港备用线路（cnevo.cn）" if on else "照常先直连 evotracker.cn")
+    EVO_LOGI("net_route", "联网：开发者%s了远程开关，%s", "打开" if on else "关上", "先走香港备用线路（cnevo.cn）" if on else "照常先直连 evotracker.cn")
 
 
 def _mark(reason, backup):
@@ -279,7 +278,7 @@ def _mark(reason, backup):
         except OSError:
             return
     if not was:
-        log.info("联网：%s，改走香港备用线路（%s）；%d 分钟内先走香港", reason, urlparse(backup).hostname,
+        EVO_LOGI("net_route", "联网：%s，改走香港备用线路（%s）；%d 分钟内先走香港", reason, urlparse(backup).hostname,
                  HK_PREFER_SECONDS // 60)
 
 
@@ -291,7 +290,7 @@ def _clear(reason):
             app_settings.set_value(HK_PREFER_KEY, None)
         except OSError:
             return
-    log.info("联网：%s，又能直连 evotracker.cn 了，照常先直连", reason)
+    EVO_LOGI("net_route", "联网：%s，又能直连 evotracker.cn 了，照常先直连", reason)
 
 
 class RedirectBlocked(urllib.error.URLError):
@@ -434,7 +433,7 @@ def _connect_pair(conn, step_connect, *, tls, host):
             # 此处有意为之 无 IPv4 记录时重抛首次 IPv6 异常 保留真实失败原因
             raise first_err from None
         if _mark_ipv4(host):
-            log.info("联网：%s 的 IPv6 握手失败，已切换 IPv4", conn.host)
+            EVO_LOGI("net_route", "联网：%s 的 IPv6 握手失败，已切换 IPv4", conn.host)
 
 
 def _connect_with_fallback(conn, parent_connect, *, tls, quick):

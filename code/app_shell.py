@@ -6,7 +6,6 @@
 """
 
 import ctypes
-import logging
 import os
 import re
 import subprocess
@@ -15,6 +14,7 @@ import time
 import winreg
 from ctypes import wintypes
 from pathlib import Path
+from evo_log import EVO_LOGW
 
 BROWSERS = (
     ("Edge", "msedge.exe", (
@@ -481,7 +481,7 @@ def pick_folder(start="", title="选择文件夹"):
         try:
             result[0] = _pick_folder_sta(start, title)
         except Exception as exc:  # noqa: BLE001 对话框调用异常记日志并降级为空取消不炸面板
-            logging.getLogger("evo").warning("弹出原生选目录对话框失败：%s", exc)
+            EVO_LOGW("app_shell", "弹出原生选目录对话框失败：%s", exc)
             result[0] = None
 
     try:
@@ -584,7 +584,7 @@ def pick_file(start="", title="选择视频文件", filters=(("MP4 视频 (*.mp4
         try:
             result[0] = _pick_file_sta(start, title, filters)
         except Exception as exc:  # noqa: BLE001 对话框调用异常记日志并降级为空取消不炸面板
-            logging.getLogger("evo").warning("弹出原生选文件对话框失败：%s", exc)
+            EVO_LOGW("app_shell", "弹出原生选文件对话框失败：%s", exc)
             result[0] = None
 
     try:
@@ -676,7 +676,7 @@ def save_file(start="", default_name="", title="保存复盘包", filters=(("Evo
         try:
             result[0] = _save_file_sta(start, default_name, title, filters)
         except Exception as exc:  # noqa: BLE001 对话框调用异常记日志并降级为空取消不炸面板
-            logging.getLogger("evo").warning("弹出原生保存文件对话框失败：%s", exc)
+            EVO_LOGW("app_shell", "弹出原生保存文件对话框失败：%s", exc)
             result[0] = None
 
     try:

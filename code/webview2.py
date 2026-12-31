@@ -29,6 +29,7 @@ import webbrowser
 import winreg
 from pathlib import Path
 
+from evo_log import EVO_LOGI, EVO_LOGW, WindowLogHandler
 from paths import APP_DIR, DATA_DIR, EXE_DIR, FROZEN
 
 SETUP_NAME = "MicrosoftEdgeWebview2Setup.exe"
@@ -285,7 +286,7 @@ def install():
     return False, f"WebView2 安装程序结束了（返回 {result.returncode}），但还是找不到 WebView2"
 
 
-def unblock(log, root=APP_DIR):
+def unblock(root=APP_DIR):
     """去掉窗口要用的 DLL 上"从网上下载的"标记（见本文件开头），去掉了、去不掉都写进日志。返回去掉了几个。"""
     removed, failed = 0, []
     for folder in NET_FOLDERS:
@@ -299,32 +300,17 @@ def unblock(log, root=APP_DIR):
             except OSError:  # 程序文件夹不能写入（如 C:\Program Files）、被杀毒软件拦住
                 failed.append(path)
     if removed:
-        log(f"去掉了 {removed} 个文件上\"从网上下载的\"标记（Windows 自带的解压缩会加上，带着它 Evo 窗口打不开）")
+        EVO_LOGI("webview2", f"去掉了 {removed} 个文件上\"从网上下载的\"标记（Windows 自带的解压缩会加上，带着它 Evo 窗口打不开）")
     if failed:
-        log(f"{len(failed)} 个文件去不掉\"从网上下载的\"标记，Evo 窗口可能打不开、改用浏览器：{failed[0]} 等")
+        EVO_LOGW("webview2", f"{len(failed)} 个文件去不掉\"从网上下载的\"标记，Evo 窗口可能打不开、改用浏览器：{failed[0]} 等")
     return removed
 
 
-class _WindowLogHandler(logging.Handler):
-    """把独立窗口子进程写进 evo 日志器的记录通过既有队列转发回托盘主进程。"""
-
-    def __init__(self, queue):
-        super().__init__(logging.INFO)
-        self.queue = queue
-        self.setFormatter(logging.Formatter("%(message)s"))
-
-    def emit(self, record):
-        try:
-            self.queue.put(("log", (record.levelno, self.format(record))))
-        except Exception:  # noqa: BLE001 窗口日志转发失败不能阻断界面交互
-            pass
-
-
-def install_portable(*, progress=True, log=None):
+def install_portable(*, progress=True):
     """下载免安装版 WebView2 运行时到程序目录或数据目录。返回 (ok, detail, runtime_dir 或 None)。"""
     import webview2_dl
 
-    return webview2_dl.download_and_install(progress=progress, log=log)
+    return webview2_dl.download_and_install(progress=progress)
 
 
 def run_window(url, focus, queue):
@@ -334,10 +320,10 @@ def run_window(url, focus, queue):
     pwv_logger = logging.getLogger("pywebview")
     old_level, old_propagate = evo_logger.level, evo_logger.propagate
     old_pwv_level, old_pwv_propagate = pwv_logger.level, pwv_logger.propagate
-    q_handler = _WindowLogHandler(queue)
-    pwv_handler = _WindowLogHandler(queue)
+    q_handler = WindowLogHandler(queue)
+    pwv_handler = WindowLogHandler(queue)
     pwv_handler.setLevel(logging.WARNING)
-    evo_logger.setLevel(logging.INFO)
+    evo_logger.setLevel(logging.DEBUG)
     evo_logger.propagate = False
     evo_logger.addHandler(q_handler)
     pwv_logger.setLevel(logging.WARNING)
@@ -347,7 +333,7 @@ def run_window(url, focus, queue):
         installed_dir = None
         if not available():
             state, _, _, reason = _inspect_details()
-            evo_logger.warning("WebView2 体检未通过：%s", reason)
+            EVO_LOGW("webview2", "WebView2 体检未通过：%s", reason)
             if state == "no_netfx":
                 # 此处有意为之 缺少 .NET 4.6.2 时下载免安装 WebView2 也无法启动窗口 直接切独立窗口
                 queue.put(("no-webview2", f"{reason}，直接改用独立窗口"))
@@ -355,7 +341,7 @@ def run_window(url, focus, queue):
             if not ask():
                 queue.put(("no-webview2", f"用户选了先不装（{reason}）"))
                 return
-            ok, detail, installed_dir = install_portable(log=evo_logger.info)
+            ok, detail, installed_dir = install_portable()
             if not ok:
                 if detail != "用户取消了组件下载":
                     tell_failed(detail)

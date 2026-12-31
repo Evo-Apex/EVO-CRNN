@@ -19,6 +19,7 @@ import winreg
 from pathlib import Path
 from unittest import mock
 
+from _bootstrap import evo_log_list
 from fake_game import ROOT, report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings  # noqa: E402
@@ -75,8 +76,8 @@ def module_checks():
         out["打开：成功"] = autostart.enable()
         out["启动项写的是 \"Evo.exe\" --background，状态是开着"] = (
             run_value() == f'"{EXE}" --background' and autostart.status()["on"])
-        logs = []
-        autostart.after_start(logs.append)
+        logs = evo_log_list()
+        autostart.after_start()
         out["打开 Evo 时日志写\"开机自启：已开启\"，启动项不变"] = logs == ["开机自启：已开启"] and run_value() == f'"{EXE}" --background'
 
         turn_off_in_windows()
@@ -93,16 +94,16 @@ def module_checks():
         set_run(f'"{OTHER}" --background')
         now = autostart.status()
         out["启动项指向另一个还在的 Evo：显示关，写出那个位置"] = not now["on"] and now["other"] == str(OTHER)
-        logs = []
-        autostart.after_start(logs.append)
+        logs = evo_log_list()
+        autostart.after_start()
         out["那个 Evo 还在：打开时不改它"] = run_value() == f'"{OTHER}" --background' and "另一个位置" in logs[0]
         out["关掉：不动另一个 Evo 的启动项"] = autostart.disable() and run_value() == f'"{OTHER}" --background'
         out["打开：换成现在这个"] = autostart.enable() and autostart.status()["on"]
 
         gone = ROOT / "_autostart_gone" / "Evo.exe"
         set_run(f'"{gone}" --background')
-        logs = []
-        autostart.after_start(logs.append)
+        logs = evo_log_list()
+        autostart.after_start()
         out["程序换了位置（原来的 Evo.exe 不在了）：打开时改成现在这个，写进日志"] = (
             run_value() == f'"{EXE}" --background' and "已经不在了" in logs[0] and logs[-1] == "开机自启：已开启")
 
@@ -111,8 +112,8 @@ def module_checks():
             out["写不进去（安全软件拒绝）：没开成"] = not autostart.enable() and run_value() is None
         with mock.patch.object(autostart, "_write", lambda exe: None):
             out["写了没生效（安全软件悄悄拦住）：读回来核对，没开成"] = not autostart.enable()
-        logs = []
-        autostart.after_start(logs.append)
+        logs = evo_log_list()
+        autostart.after_start()
         out["关着时打开 Evo：什么都不改、日志不写"] = logs == [] and run_value() is None
     return out
 
@@ -264,15 +265,15 @@ def takeover_checks():
         out["这个不是安装版：不接"] = not autostart.takes_over(old, me=evo("zip2/Evo"), data_dir=data)
         out["那个也是安装版：不接（免得两个来回抢）"] = not autostart.takes_over(
             evo("inst2/Evo", installed=True), me=me, data_dir=data)
-        logs = []
+        logs = evo_log_list()
         set_run(autostart.command(old))
         with mock.patch.object(autostart, "EXE", me), mock.patch.object(paths, "DATA_DIR", data):
-            autostart.after_start(logs.append)
+            autostart.after_start()
         out["打开安装版时：启动项改成安装版，日志写原因"] = (
             autostart.target(run_value()) == me and any("压缩包版" in line for line in logs))
         set_run(autostart.command(old))
         with mock.patch.object(autostart, "EXE", me), mock.patch.object(paths, "DATA_DIR", root / "别的数据"):
-            autostart.after_start(logs.append)
+            autostart.after_start()
         out["数据不一样时：启动项不动"] = autostart.target(run_value()) == old
     return out
 

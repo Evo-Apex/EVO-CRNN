@@ -48,6 +48,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings
@@ -166,7 +167,7 @@ class App:
         self.dir.mkdir()
         self.game = False
         self.quit_called = threading.Event()
-        self.logs = []
+        self.logs = evo_log_list()
         no_latest = (FOLDER / "no-latest.json").as_uri()  # 不放在测试服务器上：免得混进 Handler.requests
         self.patches = [mock.patch.multiple(updater, FROZEN=True, EXE_DIR=self.dir, UPDATE_DIR=self.dir / "_update"),
                         mock.patch.object(update_check, "TEST_HOST", "127.0.0.1"),
@@ -176,7 +177,7 @@ class App:
     def __enter__(self):
         for p in self.patches:
             p.start()
-        updater.connect(game_running=lambda: self.game, quit_app=self.quit_called.set, log=self.logs.append)
+        updater.connect(game_running=lambda: self.game, quit_app=self.quit_called.set)
         return self
 
     def __exit__(self, *_exc):
@@ -684,7 +685,7 @@ def replace_checks():
     target, new = FOLDER / "replace" / "app", FOLDER / "replace" / "new"
     make_tree(target, old_files)
     make_tree(new, new_files)
-    updater.replace_files(target, new, log=lambda _m: None)
+    updater.replace_files(target, new)
     out["换好：Evo.exe、_internal、许可证、使用说明都是新的，旧的 _internal 文件没有了"] = (
         (target / "Evo.exe").read_bytes() == b"new exe" and (target / "_internal" / "new.txt").exists()
         and not (target / "_internal" / "old.txt").exists() and (target / "licenses" / "README.txt").exists()
@@ -705,7 +706,7 @@ def replace_checks():
         return real_copy2(src, dst, *args, **kwargs)
 
     with mock.patch.object(shutil, "copy2", flaky_copy2):
-        ok = raises(lambda: updater.replace_files(target2, new, log=lambda _m: None), "已恢复原来的版本")
+        ok = raises(lambda: updater.replace_files(target2, new), "已恢复原来的版本")
     out["复制到一半出错：报错，恢复原来的版本（旧文件回来、新文件删掉）"] = (
         ok and (target2 / "Evo.exe").read_bytes() == b"old exe" and (target2 / "_internal" / "old.txt").exists()
         and not (target2 / "_internal" / "new.txt").exists() and not (target2 / "licenses").exists()
@@ -740,7 +741,7 @@ def replace_checks():
             mock.patch.object(update_install, "remove_path", flaky_remove), \
             mock.patch.object(update_install.os, "replace", flaky_replace), \
             mock.patch.object(update_install.time, "sleep", lambda _s: None):
-        ok_retry = raises(lambda: update_install.replace_files(target_retry, new, log=lambda _m: None, unlock_wait=1.0),
+        ok_retry = raises(lambda: update_install.replace_files(target_retry, new, unlock_wait=1.0),
                           "已恢复原来的版本")
     out["回滚阶段短暂占用：删除新文件与挪回旧文件重试后恢复成功"] = (
         ok_retry and not fail_remove_once[0] and not fail_restore_once[0]
@@ -764,7 +765,7 @@ def replace_checks():
     with mock.patch.object(shutil, "copy2", flaky_copy_a), \
             mock.patch.object(update_install, "remove_path", stuck_remove), \
             mock.patch.object(update_install.time, "sleep", lambda _s: None):
-        ok_aside = raises(lambda: update_install.replace_files(target_aside, new, log=lambda _m: None, unlock_wait=0.0),
+        ok_aside = raises(lambda: update_install.replace_files(target_aside, new, unlock_wait=0.0),
                           "已恢复原来的版本")
     aside_left = list(target_aside.glob(f"{update_install.FAILED_PREFIX}*"))
     kept_aside = bool(aside_left) and all(update_install.kept(p.name) for p in aside_left)
@@ -804,12 +805,12 @@ def after_checks():
     with App("after") as app:
         work = app.dir / "_update"
         work.mkdir()
-        logs = []
+        logs = evo_log_list()
         (work / "result.json").write_text(json.dumps({"from": "0.3.1", "to": storage.APP_VERSION, "ok": True}),
                                           encoding="utf-8")
         (work / "install.log").write_text("安装完成\n", encoding="utf-8")
         with mock.patch.object(updater, "cleanup", lambda: None):
-            updater.after_start(logs.append)
+            updater.after_start()
         first, second = updater.take_result(), updater.take_result()
         out['装上了：面板顶部说一次"已更新到"，日志里有安装记录，结果文件删掉'] = (
             first == {"ok": True, "version": storage.APP_VERSION, "from": "0.3.1"} and second is None
@@ -817,7 +818,7 @@ def after_checks():
 
         (work / "pending.json").write_text(json.dumps({"from": storage.APP_VERSION, "to": "9.9.9"}), encoding="utf-8")
         with mock.patch.object(updater, "cleanup", lambda: None):
-            updater.after_start(logs.append)
+            updater.after_start()
         result = updater.take_result()
         out["安装程序没做完（被拦住了）：说没装上"] = (
             result["ok"] is False and result["version"] == "9.9.9" and "杀毒软件" in result["error"])
@@ -926,11 +927,11 @@ def start_guard_checks(base):
     """点"立即更新"时原来的同步检查照旧：不能更新的当场报错，不建任务。"""
     out = {}
     latest = latest_for(base, "/guard.zip", package(GOOD_FILES), "9.9.9")
-    with App("guard") as app:
+    with App("guard"):
         updater._hooks = None
         out["没接上托盘程序时点立即更新：报错，不能下"] = raises(
             lambda: updater.start_download(latest), "不能在 Evo 里更新")
-        updater.connect(game_running=lambda: False, quit_app=lambda: None, log=app.logs.append)
+        updater.connect(game_running=lambda: False, quit_app=lambda: None)
         with mock.patch.object(updater, "FROZEN", False):
             out["用源码运行时点立即更新：报错，不能下"] = raises(
                 lambda: updater.start_download(latest), "不能在 Evo 里更新")
@@ -1373,7 +1374,8 @@ def ipv4_fallback_download_checks():
                                 server_hostname=server_hostname, session=session)
 
     part_path = FOLDER / "dl-ipv4-fallback.zip.part"
-    logs, mirrors_seen = [], []
+    evo_log_list()
+    mirrors_seen = []
     ok = False
     try:
         if use_v4_mapped:
@@ -1390,7 +1392,6 @@ def ipv4_fallback_download_checks():
                     [f"https://dl.evotracker.cn:{v4_port}/Evo-9.9.9-ipv4.zip"],
                     part,
                     app_version="0.8.5",
-                    log=logs.append,
                     on_mirror=mirrors_seen.append,
                     retry_pause=0.05,
                 )
@@ -1532,7 +1533,7 @@ def redirect_checks():
                 part = update_download.Part(f, len(payload), threading.Event(), lambda _done: None)
                 line = {"url": f"{origin_base}/pkg-evil.zip", "host": "127.0.0.1", "main": True, "turns": 0, "speed": None}
                 try:
-                    update_download.pull(line, part, lambda: False, app_version="0.8.5", log=lambda _m: None)
+                    update_download.pull(line, part, lambda: False, app_version="0.8.5")
                 except net_route.RedirectBlocked:
                     pull_blocked = True
 
@@ -1545,7 +1546,6 @@ def redirect_checks():
                         [f"{origin_base}/pkg-evil.zip"],
                         part,
                         app_version="0.8.5",
-                        log=lambda _m: None,
                         on_mirror=lambda _m: None,
                         retry_pause=0.01,
                     )
@@ -1555,7 +1555,7 @@ def redirect_checks():
             with open(part_path, "wb") as f:
                 part = update_download.Part(f, len(payload), threading.Event(), lambda _done: None)
                 line = {"url": f"{origin_base}/pkg-ok.zip", "host": "127.0.0.1", "main": True, "turns": 0, "speed": None}
-                update_download.pull(line, part, lambda: False, app_version="0.8.5", log=lambda _m: None)
+                update_download.pull(line, part, lambda: False, app_version="0.8.5")
                 pull_ok = part.done == len(payload) and part.digest.hexdigest() == payload_sha
 
         class _FakeTask:
@@ -1569,7 +1569,7 @@ def redirect_checks():
             try:
                 update_download.mirror_get(
                     FOLDER, bad_pkg, part_path, "9.9.8", _FakeTask(),
-                    app_version="0.8.5", log=lambda _m: None, set_job=lambda *_a, **_kw: None, retry_pause=0.01,
+                    app_version="0.8.5", set_job=lambda *_a, **_kw: None, retry_pause=0.01,
                 )
             except net_route.RedirectBlocked:
                 mirror_blocked = True
@@ -1577,7 +1577,7 @@ def redirect_checks():
             ok_pkg = {"url": f"{origin_base}/pkg-ok.zip", "sha256": payload_sha, "size": len(payload), "update_type": "full"}
             update_download.mirror_get(
                 FOLDER, ok_pkg, part_path, "9.9.8", _FakeTask(),
-                app_version="0.8.5", log=lambda _m: None, set_job=lambda *_a, **_kw: None, retry_pause=0.01,
+                app_version="0.8.5", set_job=lambda *_a, **_kw: None, retry_pause=0.01,
             )
             mirror_ok = part_path.read_bytes() == payload
 

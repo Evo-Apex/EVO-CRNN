@@ -47,6 +47,7 @@ VARIANT_PCA_FAST = "pca_fast"
 VARIANT_AUTO = "auto"
 
 DEFAULT_BG_DIST_NAMES = (
+    "conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx",
     "conv_ctc_v2_15ch_bg_dist_zpad.onnx",
     "conv_ctc_v2_bg_dist_zpad.onnx",
 )
@@ -382,7 +383,15 @@ def normalize_logits_to_tbc(logits: np.ndarray) -> np.ndarray:
     raise ValueError(f"Unsupported logits shape: {logits.shape}")
 
 
-def _build_mask(kind: str, charset: str) -> np.ndarray:
+_FIELD_MASK_CACHE: dict[tuple[str, str], np.ndarray] = {}
+
+
+def _get_field_mask(kind: str, charset: str) -> np.ndarray:
+    """获取或缓存指定字段类型的字符对数掩码"""
+    key = (kind, charset)
+    cached = _FIELD_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
     c2i, _ = charset_maps(charset)
     mask = np.full((len(charset) + 1,), -1e9, dtype=np.float32)
     mask[BLANK_INDEX] = 0.0
@@ -391,7 +400,51 @@ def _build_mask(kind: str, charset: str) -> np.ndarray:
         idx = c2i.get(ch)
         if idx is not None:
             mask[idx] = 0.0
+    _FIELD_MASK_CACHE[key] = mask
     return mask
+
+
+def _build_mask(kind: str, charset: str) -> np.ndarray:
+    return _get_field_mask(kind, charset).copy()
+
+
+def _greedy_span_decode_fast(
+    indices: list[int],
+    top_probs: list[float],
+    blank_probs: list[float],
+    i2c: dict[int, str],
+) -> tuple[str, float]:
+    """单趟游程扫描解码时间序列 返回文本与最弱跨度置信度"""
+    chars: list[str] = []
+    min_conf = 2.0
+    prev = -1
+    run_peak = 0.0
+    run_blank_prod = 1.0
+    for idx, p, pb in zip(indices, top_probs, blank_probs):
+        if idx != prev:
+            if prev > 0:
+                sc = run_peak * (1.0 - run_blank_prod)
+                if sc < min_conf:
+                    min_conf = sc
+            if idx != 0:
+                chars.append(i2c[idx])
+                run_peak = p
+                run_blank_prod = pb
+            else:
+                run_peak = 0.0
+                run_blank_prod = 1.0
+            prev = idx
+        elif idx != 0:
+            if p > run_peak:
+                run_peak = p
+            run_blank_prod *= pb
+    if prev > 0:
+        sc = run_peak * (1.0 - run_blank_prod)
+        if sc < min_conf:
+            min_conf = sc
+    if not chars:
+        return "", 0.0
+    return "".join(chars), float(min_conf)
 
 
 def _greedy_span_decode(
@@ -400,34 +453,13 @@ def _greedy_span_decode(
     i2c: dict[int, str],
 ) -> tuple[str, float]:
     indices = log_probs.argmax(axis=1)
-    chars: list[str] = []
-    span_confs: list[float] = []
-    previous: int | None = None
-    run_peak = 0.0
-    run_blank_prod = 1.0
-    for t in range(len(indices)):
-        idx = int(indices[t])
-        p = float(probs[t, idx])
-        p_blank = float(probs[t, BLANK_INDEX])
-        if idx != previous:
-            if previous is not None and previous != BLANK_INDEX:
-                span_confs.append(run_peak * (1.0 - run_blank_prod))
-            if idx != BLANK_INDEX:
-                chars.append(i2c[idx])
-                run_peak = p
-                run_blank_prod = p_blank
-            else:
-                run_peak = 0.0
-                run_blank_prod = 1.0
-        elif idx != BLANK_INDEX:
-            if p > run_peak:
-                run_peak = p
-            run_blank_prod *= p_blank
-        previous = idx
-    if previous is not None and previous != BLANK_INDEX:
-        span_confs.append(run_peak * (1.0 - run_blank_prod))
-    conf = float(min(span_confs)) if span_confs else 0.0
-    return "".join(chars), conf
+    t_idx = np.arange(len(indices))
+    return _greedy_span_decode_fast(
+        indices.tolist(),
+        probs[t_idx, indices].tolist(),
+        probs[:, BLANK_INDEX].tolist(),
+        i2c,
+    )
 
 
 def _grammar_valid(kind: str, text: str) -> bool:
@@ -452,43 +484,44 @@ def decode_batch_v2(
     max_grammar_penalty: float = 4.5,
     enforce_grammar: bool = True,
 ) -> list[DecodedField]:
+    """批量字段掩码解码 采用对数和指数代数消元与单趟向量化提速"""
     tbc = normalize_logits_to_tbc(logits).astype(np.float32, copy=False)
     _, batch_size, _ = tbc.shape
+    if batch_size == 0:
+        return []
     charset = resolve_charset(charset)
     _, i2c = charset_maps(charset)
     field_list = fields if fields is not None else [None] * batch_size
 
     if valid_logits is not None:
         v_flat = np.asarray(valid_logits, dtype=np.float32).reshape(-1)
-        v_probs = 1.0 / (1.0 + np.exp(-np.clip(v_flat, -40.0, 40.0)))
+        v_probs = (1.0 / (1.0 + np.exp(-np.clip(v_flat, -40.0, 40.0)))).tolist()
     else:
-        v_probs = np.ones((batch_size,), dtype=np.float32)
+        v_probs = [1.0] * batch_size
 
-    mask_cache: dict[str, np.ndarray] = {}
+    kinds = [field_kind_for_name(field_list[b]) for b in range(batch_size)]
+    masks_bc = np.stack([_get_field_mask(k, charset) for k in kinds], axis=0)
+    masked_tbc = tbc + masks_bc[None, :, :]
+
+    # 空白类恒允许故掩码最大值即选中类原始对数几率 直接求出语法偏移与最大类概率
+    raw_max_tb = tbc.max(axis=2)
+    chosen_tb = masked_tbc.argmax(axis=2)
+    m_max_tb = masked_tbc.max(axis=2)
+    grammar_deltas = (m_max_tb - raw_max_tb).sum(axis=0).tolist()
+
+    m_exp = np.exp(masked_tbc - m_max_tb[:, :, None])
+    top_probs_tb = 1.0 / np.maximum(m_exp.sum(axis=2), 1e-12)
+    blank_probs_tb = m_exp[:, :, BLANK_INDEX] * top_probs_tb
+
+    chosen_bt = chosen_tb.T.tolist()
+    top_bt = top_probs_tb.T.tolist()
+    blank_bt = blank_probs_tb.T.tolist()
+
     outputs: list[DecodedField] = []
     for b in range(batch_size):
-        kind = field_kind_for_name(field_list[b])
-        if kind not in mask_cache:
-            mask_cache[kind] = _build_mask(kind, charset)
-        raw_lg = tbc[:, b, :]
-        raw_shift = raw_lg - raw_lg.max(axis=1, keepdims=True)
-        raw_exp = np.exp(raw_shift)
-        raw_sum = np.maximum(raw_exp.sum(axis=1, keepdims=True), 1e-12)
-        free_lp = raw_shift - np.log(raw_sum)
-        free_best = float(free_lp.max(axis=1).sum())
-
-        masked_lg = raw_lg + mask_cache[kind][None, :]
-        m_shift = masked_lg - masked_lg.max(axis=1, keepdims=True)
-        m_exp = np.exp(m_shift)
-        m_sum = np.maximum(m_exp.sum(axis=1, keepdims=True), 1e-12)
-        m_probs = m_exp / m_sum
-        m_lp = m_shift - np.log(m_sum)
-
-        text, conf = _greedy_span_decode(m_lp, m_probs, i2c)
-        chosen_idx = m_lp.argmax(axis=1)
-        chosen_in_free = float(free_lp[np.arange(len(chosen_idx)), chosen_idx].sum())
-        grammar_delta = chosen_in_free - free_best
-        grammar_ok = _grammar_valid(kind, text)
+        text, conf = _greedy_span_decode_fast(chosen_bt[b], top_bt[b], blank_bt[b], i2c)
+        grammar_delta = float(grammar_deltas[b])
+        grammar_ok = _grammar_valid(kinds[b], text)
         v_prob = float(v_probs[b])
         rejected = (
             (not text)
@@ -975,7 +1008,7 @@ _CANONICAL_FIELD_MAP = {
 class CanonicalHudCropper:
     """585x120 规范画布 + 6 图标梯度锚点裁剪器 与 EVO-CRNN 训练分布严格对齐。"""
 
-    def __init__(self, assets_dir: Path | None = None) -> None:
+    def __init__(self, assets_dir: Path | None = None, *, dynamic_remaining_squads: bool = True) -> None:
         root = Path(assets_dir) if assets_dir is not None else (CONFIG_DIR / "crnn_hud")
         cfg_path = root / "hud_layout.json"
         if not cfg_path.is_file():
@@ -985,7 +1018,8 @@ class CanonicalHudCropper:
         self.width = int(canvas["width"])
         self.height = int(canvas["height"])
         self.min_aspect = float(canvas.get("min_aspect_ratio", 4.0))
-        self.max_aspect = float(canvas.get("max_aspect_ratio", 6.8))
+        self.max_aspect = float(canvas.get("max_aspect_ratio", 9.0))
+        self.dynamic_remaining_squads = bool(dynamic_remaining_squads)
         matcher = self.cfg["matcher"]
         self.blur_ksize = int(matcher.get("blur_ksize", 7))
         self.sobel_ksize = int(matcher.get("sobel_ksize", 3))
@@ -1042,16 +1076,31 @@ class CanonicalHudCropper:
                 anchors_hit[name] = (best_xy[0], best_xy[1], best_score)
 
         crops: dict[str, np.ndarray] = {}
+        locate_squads = None
+        if self.dynamic_remaining_squads:
+            try:
+                from replay_vision.squads_locator import locate_remaining_squads_bbox
+                locate_squads = locate_remaining_squads_bbox
+            except Exception:
+                locate_squads = None
         for fspec in self.cfg["fields"]:
             aname = fspec["anchor"]
             if aname not in anchors_hit:
                 continue
             ax, ay, _ = anchors_hit[aname]
             ox1, oy1, ox2, oy2 = fspec["bbox"]
-            x1 = max(0, min(self.width, ax + int(ox1)))
-            y1 = max(0, min(self.height, ay + int(oy1)))
-            x2 = max(x1, min(self.width, ax + int(ox2)))
-            y2 = max(y1, min(self.height, ay + int(oy2)))
+            if fspec["name"] == "remaining_squads" and locate_squads is not None:
+                x1, y1, x2, y2 = locate_squads(
+                    canonical,
+                    ax,
+                    ay,
+                    default_bbox=(int(ox1), int(oy1), int(ox2), int(oy2)),
+                )
+            else:
+                x1 = max(0, min(self.width, ax + int(ox1)))
+                y1 = max(0, min(self.height, ay + int(oy1)))
+                x2 = max(x1, min(self.width, ax + int(ox2)))
+                y2 = max(y1, min(self.height, ay + int(oy2)))
             if x2 - x1 < 4 or y2 - y1 < 4:
                 continue
             mapped = _CANONICAL_FIELD_MAP.get(fspec["name"], fspec["name"])

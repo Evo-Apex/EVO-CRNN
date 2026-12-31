@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "code"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 先设临时数据目录 不碰真实 data
 
 import calibration
@@ -245,7 +246,7 @@ def legacy_upgrade_first_detect_checks(out, folder):
         legacy_id = storage.accounts(conn)[0]["id"]
         platform_account.set_enabled(True)
         try:
-            sess = game_accounts.PlatformSession(conn, log=lambda _: None, detector=lambda: ident_a)
+            sess = game_accounts.PlatformSession(conn, detector=lambda: ident_a)
             sess._game_pids = lambda: (101,)
             first_acct, first_ident, _ = sess.refresh(force=True, player_name=None)
             mid_count = len(storage.accounts(conn))
@@ -265,7 +266,7 @@ def legacy_upgrade_first_detect_checks(out, folder):
         legacy_id = storage.accounts(conn)[0]["id"]
         platform_account.set_enabled(True)
         try:
-            sess = game_accounts.PlatformSession(conn, log=lambda _: None, detector=lambda: ident_b)
+            sess = game_accounts.PlatformSession(conn, detector=lambda: ident_b)
             sess._game_pids = lambda: (102,)
             sess.refresh(force=True, player_name=None)
             new_acct, _, _ = sess.refresh(player_name="NewAltName")
@@ -282,7 +283,7 @@ def legacy_upgrade_first_detect_checks(out, folder):
         legacy_id = storage.accounts(conn)[0]["id"]
         platform_account.set_enabled(True)
         try:
-            sess = game_accounts.PlatformSession(conn, log=lambda _: None, detector=lambda: ident_c)
+            sess = game_accounts.PlatformSession(conn, detector=lambda: ident_c)
             sess._game_pids = lambda: (103,)
             sess.refresh(force=True, player_name=None)
             resolved = sess.ensure_resolved(None)
@@ -435,8 +436,8 @@ def collector_session_checks(out, folder):
     platform_account.set_enabled(True)
     try:
         with closing(storage.connect(db)) as conn:
-            pm = post_match.PostMatch(conn, log=lambda _: None)
-            sess = game_accounts.PlatformSession(conn, log=lambda _: None, clock=lambda: now_t[0], detector=fake_detect)
+            pm = post_match.PostMatch(conn)
+            sess = game_accounts.PlatformSession(conn, clock=lambda: now_t[0], detector=fake_detect)
             sess._game_pids = lambda: current_pids[0]
             a1, _, ch1 = sess.refresh(in_match=False, force=True)
             pm.set_account_id(a1)
@@ -457,8 +458,8 @@ def collector_session_checks(out, folder):
             a_none, ident_none, ch_none = sess.refresh(in_match=False)
             pm.set_account_id(a_none)
             # 写库抛 sqlite3.Error 时吞掉并记日志不崩采集循环
-            logs = []
-            sess_err = game_accounts.PlatformSession(conn, log=logs.append, clock=lambda: 100.0, detector=lambda: id_a)
+            logs = evo_log_list()
+            sess_err = game_accounts.PlatformSession(conn, clock=lambda: 100.0, detector=lambda: id_a)
             sess_err._game_pids = lambda: (3003,)
             with patch.object(game_accounts, "resolve_platform_account", side_effect=sqlite3.OperationalError("locked")):
                 err_acct, err_ident, err_ch = sess_err.refresh(force=True)
@@ -538,13 +539,13 @@ def audit_regression_checks(out, folder):
 
         platform_account.set_enabled(True)
         try:
-            sess = game_accounts.PlatformSession(conn, log=lambda _: None, detector=lambda: id_1)
+            sess = game_accounts.PlatformSession(conn, detector=lambda: id_1)
             locked_once, _, _ = sess.refresh(force=True, player_name="Twin")
             platform_account.set_enabled(False)
             cleared_acct, cleared_ident, cleared_changed = sess.refresh(player_name="Twin")
         finally:
             platform_account.set_enabled(False)
-        pm = post_match.PostMatch(conn, log=lambda _: None)
+        pm = post_match.PostMatch(conn)
         pm.set_account_id(acct_1)
         pm.player_name = "Twin"
         pm.set_account_id(None)
@@ -695,7 +696,7 @@ def panel_isolation_and_edge_checks(out, folder):
             "score": ranks.score("白金", "I", 50),
         }
         storage.save_lobby(conn, null_reading)
-        calibration.calibrate(conn, null_reading, log=lambda _m: None)
+        calibration.calibrate(conn, null_reading)
         adj = calibration.adjustments(storage.lobby_readings(conn), storage.all_matches(conn))
         m1_after = storage.get_match(conn, m1)
         out["多账号下未归属歧义大厅读数不串算他号也不回写他号段位"] = (
@@ -1061,7 +1062,7 @@ def cloud_merge_same_game_checks(out, folder):
         _match(conn, "Alpha", "2026-12-10 10:00:00")
         _match(conn, "Beta", "2026-12-10 11:00:00")
         storage.accounts(conn)
-        pm = post_match.PostMatch(conn, log=lambda *_: None)
+        pm = post_match.PostMatch(conn)
         strict = pm._last_match(datetime(2026, 12, 10, 11, 5))
         last = pm._last_match(datetime(2026, 12, 10, 11, 5), unknown_name_ok=True)
         out["两个号 刚启动还没读到名字 也找得到上一局"] = (

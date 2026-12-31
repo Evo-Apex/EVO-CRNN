@@ -7,7 +7,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 
-from _bootstrap import CODE, ensure_path
+from _bootstrap import CODE, ensure_path, evo_log_list
 
 ensure_path(CODE)
 
@@ -21,7 +21,7 @@ import layout
 import match_recording
 
 
-def _make_watcher(state, logs, weapon_ticks):
+def _make_watcher(state, weapon_ticks):
     class _FakeHud:
         cfg = {"top_right": {"keep": 5}, "teammates": {"name_left": True}}
         legends = SimpleNamespace(name=lambda key: key)
@@ -69,7 +69,7 @@ def _make_watcher(state, logs, weapon_ticks):
         identify=lambda *_a: (None, 0.0),
     )
     return in_match.InMatchWatcher(
-        _FakeHud(), post, logs.append,
+        _FakeHud(), post,
         {"places": {"hud": {"roi": [0, 0, 1, 1]}}, "max_hud_reads": 0},
         weapons=weapons,
     )
@@ -122,7 +122,6 @@ def _make_recorder(tmp, clock, *, gate=None, use_t0=True):
         return rec
 
     rec_mgr = match_recording.MatchRecorder(
-        lambda _msg: None,
         settings=lambda: {"recording_enabled": True, "recording_size": "1080p", "recording_start": "select"},
         data_dir=tmp,
         factory=factory,
@@ -146,7 +145,7 @@ def _wait_bg(rec_mgr):
 class KnockedDebounceTest(unittest.TestCase):
     def test_spectator_before_first_portrait_blocks_knocks_until_own_view(self):
         state = {"own": None, "knocked": False, "spectating": False}
-        watcher = _make_watcher(state, [], [0])
+        watcher = _make_watcher(state, [0])
         watcher.hud.knock = lambda frame: frame[0]
         watcher.hud.knock_assist = lambda frame, x: frame[1]
         watcher.hud.kp_snip = lambda frame: frame
@@ -190,7 +189,7 @@ class KnockedDebounceTest(unittest.TestCase):
 
     def test_spectator_lock_does_not_start_a_match_or_survive_next_banner(self):
         state = {"own": None, "knocked": False, "spectating": True}
-        watcher = _make_watcher(state, [], [0])
+        watcher = _make_watcher(state, [0])
         now = datetime(2026, 12, 17)
         watcher.update(None, None, now)
         self.assertFalse(watcher.active or watcher.spectator_view or watcher.saw_game)
@@ -204,10 +203,10 @@ class KnockedDebounceTest(unittest.TestCase):
         self.assertFalse(watcher.active)
 
     def test_in_match_filters_single_frame_flash_and_menu_gap_without_pausing_weapons(self):
-        logs = []
+        logs = evo_log_list()
         weapon_ticks = [0]
         state = {"own": "pathfinder", "knocked": False, "spectating": False}
-        watcher = _make_watcher(state, logs, weapon_ticks)
+        watcher = _make_watcher(state, weapon_ticks)
         t0 = datetime(2026, 12, 17, 10, 0, 0)
 
         watcher.update("match_start", None, t0)
@@ -436,10 +435,10 @@ class KnockedDebounceTest(unittest.TestCase):
             (681.576, 681.885),
         ]
         clock = [0.0]
-        logs = []
+        evo_log_list()
         weapon_ticks = [0]
         state = {"own": "pathfinder", "knocked": False, "spectating": False}
-        watcher = _make_watcher(state, logs, weapon_ticks)
+        watcher = _make_watcher(state, weapon_ticks)
         t0 = datetime(2026, 12, 16, 7, 22, 32)
         with TemporaryDirectory() as tmp:
             rec_mgr, made = _make_recorder(Path(tmp), lambda: clock[0])
@@ -531,7 +530,7 @@ class KnockedDebounceTest(unittest.TestCase):
         self.assertTrue(got, (b_red, n_red, hp_white, got))
 
     def test_in_match_weapon_holding_vetoes_low_hp_red_flash_without_duplicate_mask(self):
-        logs = []
+        logs = evo_log_list()
         state = {"own": "pathfinder", "knocked": True, "spectating": False, "armed": True}
         mask_calls = [0]
 
@@ -584,7 +583,7 @@ class KnockedDebounceTest(unittest.TestCase):
             identify=lambda m: ("car", 0.92) if int(np.count_nonzero(m)) > 0 else (None, 0.0),
         )
         watcher = in_match.InMatchWatcher(
-            _FakeHud(), post, logs.append,
+            _FakeHud(), post,
             {"places": {"hud": {"roi": [0, 0, 1, 1]}}, "max_hud_reads": 0},
             weapons=weapons,
         )

@@ -22,6 +22,7 @@ from pathlib import Path
 
 import app_settings
 import paths
+from evo_log import EVO_LOGI
 
 VALUE_NAME = "Evo Tracker"
 # 测试时换成别的位置，不碰真正的开机启动项
@@ -163,7 +164,7 @@ def takes_over(other, me=None, data_dir=None):
     return _same(theirs, data_dir or paths.DATA_DIR)
 
 
-def after_start(log):
+def after_start():
     """每次打开 Evo 时：启动项指向的 Evo.exe 已经不在了（程序文件夹换了位置），或者是和这个安装版用同一份数据的压缩包版，
     改成现在这个；把开机自启的状态写进日志。"""
     if unavailable():
@@ -178,13 +179,13 @@ def after_start(log):
     if why:
         try:
             _write(EXE)
-            log(f"开机自启：{why}，改成现在的 {EXE}")
+            EVO_LOGI("autostart", f"开机自启：{why}，改成现在的 {EXE}")
         except OSError as e:
-            log(f"开机自启：{why}，想改成现在的 {EXE}，没改成（{e}）")
+            EVO_LOGI("autostart", f"开机自启：{why}，想改成现在的 {EXE}，没改成（{e}）")
     now = status()
     if now["on"]:
-        log("开机自启：已开启")
+        EVO_LOGI("autostart", "开机自启：已开启")
     elif now["off_in_windows"]:
-        log("开机自启：在 Windows 的启动应用里被关掉了")
+        EVO_LOGI("autostart", "开机自启：在 Windows 的启动应用里被关掉了")
     elif now["other"]:
-        log(f"开机自启：开机打开的是另一个位置的 Evo（{now['other']}）")
+        EVO_LOGI("autostart", f"开机自启：开机打开的是另一个位置的 Evo（{now['other']}）")

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import app_settings
 from update_common import RestoreError, UpdateError, read_json, read_text, version_tuple, write_json
+from evo_log import EVO_LOGE, EVO_LOGI, EVO_LOGW, format_prefix
 
 OLD_DIR = "_old_version"  # 安装时旧文件先挪到这里，装好后删掉；出错就挪回去
 FAILED_PREFIX = ".evo-failed-"  # 回滚时残缺新文件被占着删不掉：先改名腾出原路径，下次启动由 cleanup 删掉
@@ -133,7 +134,7 @@ def remove_path(path):
         path.unlink()
 
 
-def replace_files(target, new, log=print, *, unlock_wait=UNLOCK_WAIT):
+def replace_files(target, new, *, unlock_wait=UNLOCK_WAIT, install_log=None):
     """把 new（新版本的 Evo 文件夹）里的东西换进 target（程序文件夹）。旧的先挪进 target/_old_version，
     全部复制好才算装上；中途出错就删掉复制了一半的新文件、把旧的挪回来，抛出 UpdateError。
     连恢复都失败时抛出 RestoreError。"""
@@ -151,7 +152,9 @@ def replace_files(target, new, log=print, *, unlock_wait=UNLOCK_WAIT):
             if (target / name).exists():
                 retry_locked(os.replace, target / name, old / name, unlock_wait=unlock_wait)  # 旧的 Evo 刚退出时，文件可能还被占着几秒
                 moved.append(name)
-        log(f"旧文件已挪进 {old.name}：{'、'.join(moved)}")
+        message = f"旧文件已挪进 {old.name}：{'、'.join(moved)}"
+        EVO_LOGI("update_install", message)
+        _append_install_log(install_log, message)
         for name in names:
             copied.append(name)
             src, dst = new / name, target / name
@@ -159,9 +162,13 @@ def replace_files(target, new, log=print, *, unlock_wait=UNLOCK_WAIT):
                 shutil.copytree(src, dst)
             else:
                 shutil.copy2(src, dst)
-        log(f"新文件已复制：{'、'.join(names)}")
+        message = f"新文件已复制：{'、'.join(names)}"
+        EVO_LOGI("update_install", message)
+        _append_install_log(install_log, message)
     except Exception as e:
-        log(f"出错了，恢复原来的版本：{e!r}")
+        message = f"出错了，恢复原来的版本：{e!r}"
+        EVO_LOGE("update_install", message)
+        _append_install_log(install_log, message, level="ERROR")
         try:
             for i, name in enumerate(copied):
                 p = target / name
@@ -173,7 +180,9 @@ def replace_files(target, new, log=print, *, unlock_wait=UNLOCK_WAIT):
                     # 残缺新文件被杀软锁住删不掉时先改名腾出原路径，优先把旧版本还原回去；下次启动由 cleanup 清理
                     aside = target / f"{FAILED_PREFIX}{name}-{int(time.time())}-{i}"
                     retry_locked(os.replace, p, aside, unlock_wait=unlock_wait)
-                    log(f"残缺新文件 {name} 暂时删不掉，已先改名为 {aside.name} 避让")
+                    message = f"残缺新文件 {name} 暂时删不掉，已先改名为 {aside.name} 避让"
+                    EVO_LOGW("update_install", message)
+                    _append_install_log(install_log, message, level="WARN")
             for name in moved:
                 retry_locked(os.replace, old / name, target / name, unlock_wait=unlock_wait)
         except OSError as restore_error:
@@ -190,14 +199,18 @@ def message_box(text):
         print(text)
 
 
-def file_log(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    def log(msg):
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
-
-    return log
+def _append_install_log(path, message, *, level="INFO"):
+    """更新安装进程的独立过程记录；主进程启动后会读回 evo.log，平时不经过主日志器。"""
+    if path is None:
+        return
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        prefix = format_prefix(time.monotonic(), level=level, module="update_install")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{prefix} {message}\n")
+    except OSError:
+        pass
 
 
 def apply_update(
@@ -216,41 +229,52 @@ def apply_update(
     等旧的 Evo 退出，换掉程序文件，打开换好的 Evo。结果写进程序文件夹的 _update/result.json，过程写进 install.log。"""
     target = Path(target).resolve()
     work = target / "_update"
-    log = file_log(work / "install.log")
-    log(f"开始安装 {app_version}（原来是 {from_version}）：{exe_dir} → {target}")
+    install_log = work / "install.log"
+    message = f"开始安装 {app_version}（原来是 {from_version}）：{exe_dir} → {target}"
+    EVO_LOGI("update_install", message)
+    _append_install_log(install_log, message)
     (work / "started").write_text("", encoding="utf-8")  # 告诉旧的 Evo：已经跑起来了，可以退出了
     result = {"from": from_version, "to": app_version, "ok": False}
     try:
         if not wait_exit(wait_pid, old_exit_wait):
             raise _OldStillRunning("原来的 Evo 2 分钟内没有退出，没有安装")
-        replace_files(target, exe_dir, log, unlock_wait=unlock_wait)
+        replace_files(target, exe_dir, unlock_wait=unlock_wait, install_log=install_log)
         result["ok"] = True
-        log("安装完成")
+        EVO_LOGI("update_install", "安装完成")
+        _append_install_log(install_log, "安装完成")
     except _OldStillRunning as e:  # 旧的还开着：什么也没动，也不能再开一个
         result["error"] = str(e)
-        log(str(e))
+        EVO_LOGW("update_install", str(e))
+        _append_install_log(install_log, str(e), level="WARN")
         finish(work, result)
         message_box_fn(f"Evo 更新没有完成：{e}。请右键托盘图标退出 Evo，再重新打开。")
         return
     except RestoreError as e:  # 程序文件夹可能缺东西，打不开了
         result["error"] = str(e)
-        log(f"没装上，也没能恢复：\n{traceback.format_exc()}")
+        message = f"没装上，也没能恢复：\n{traceback.format_exc()}"
+        EVO_LOGE("update_install", message)
+        _append_install_log(install_log, message, level="ERROR")
         finish(work, result)
         message_box_fn(f"{e}\n\n请去官网 evotracker.cn 重新下载 Evo。你的战绩数据不受影响。")
         return
     except Exception as e:  # noqa: BLE001 不管什么错都要写结果、把 Evo 重新打开（已经恢复成原来的版本）
         result["error"] = str(e) or type(e).__name__
-        log(f"没装上：\n{traceback.format_exc()}")
+        message = f"没装上：\n{traceback.format_exc()}"
+        EVO_LOGE("update_install", message)
+        _append_install_log(install_log, message, level="ERROR")
     finish(work, result)
-    log("重新打开 Evo")  # 先写：新打开的 Evo 会读完、删掉这份记录，打开以后再写就可能留下一个删不掉的新文件
+    EVO_LOGI("update_install", "重新打开 Evo")  # 先写：新打开的 Evo 会读完、删掉这份记录，打开以后再写就可能留下一个删不掉的新文件
+    _append_install_log(install_log, "重新打开 Evo")
     try:
         spawn_fn([str(target / "Evo.exe")], target)
     except OSError as e:
-        log(f"重新打开 Evo 失败：{e}")
+        message = f"重新打开 Evo 失败：{e}"
+        EVO_LOGE("update_install", message)
+        _append_install_log(install_log, message, level="ERROR")
         message_box_fn(f"Evo {'已更新到 ' + app_version if result['ok'] else '更新没装上'}，但没能自动打开。请双击 {target / 'Evo.exe'} 打开。")
 
 
-def after_start(log, *, update_dir, app_version, cleanup_fn, cleanup_delay=CLEANUP_DELAY):
+def after_start(*, update_dir, app_version, cleanup_fn, cleanup_delay=CLEANUP_DELAY):
     """打包好的 Evo 启动时调用：上次一键更新的结果写进日志、交给面板显示一次；1 分钟后清理装过的版本。
     返回这次是不是刚一键更新好（压缩包版这时原地变成安装版，见 installed.py）。"""
     result, pending = read_json(update_dir / "result.json"), read_json(update_dir / "pending.json")
@@ -261,13 +285,13 @@ def after_start(log, *, update_dir, app_version, cleanup_fn, cleanup_delay=CLEAN
         if info.get("to") == app_version:  # 现在运行的就是要装的版本：装上了
             message = {"ok": True, "version": app_version, "from": info.get("from")}
             updated = True
-            log(f"一键更新：已从 {info.get('from')} 更新到 {app_version}")
+            EVO_LOGI("update_install", f"一键更新：已从 {info.get('from')} 更新到 {app_version}")
         else:
             error = (result or {}).get("error") or "安装程序没有做完，可能被杀毒软件拦住了"
             message = {"ok": False, "version": info.get("to"), "error": error}
-            log(f"一键更新：{info.get('to')} 没装上（{error}）")
+            EVO_LOGW("update_install", f"一键更新：{info.get('to')} 没装上（{error}）")
         if details:
-            log("安装记录：\n" + details.rstrip())
+            EVO_LOGI("update_install", "安装记录：\n" + details.rstrip())
         app_settings.set_value(RESULT_KEY, message)
     for name in ("result.json", "pending.json", "install.log", "started"):
         (update_dir / name).unlink(missing_ok=True)

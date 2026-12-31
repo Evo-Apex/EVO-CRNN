@@ -13,6 +13,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from _bootstrap import evo_log_list
 from fake_game import TEST_SEASONS, report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import calibration  # noqa: E402
@@ -56,14 +57,14 @@ def calibration_checks():
     """大厅校准（calibration.py）：两次大厅中间换了赛季（段位重置）不核对；上个赛季没有段位的局不补新赛季的段位。"""
     out = {}
     conn = storage.connect(":memory:")
-    log = []
+    log = evo_log_list()
 
     def lobby(when, tier, division, progress):
         from ranks import score
         reading = {"read_at": when, "player_name": "Me", "rank_tier": tier, "rank_division": division,
                    "rank_progress": progress, "score": score(tier, division, progress)}
         storage.save_lobby(conn, reading)
-        calibration.calibrate(conn, reading, log.append)
+        calibration.calibrate(conn, reading)
 
     lobby("2026-11-02 20:00:00", "钻石", "II", 900)
     a = storage.insert_match(conn, {"ended_at": "2026-11-02 20:30:00", "player_name": "Me", "mode": "ranked", "rp_delta": 10,

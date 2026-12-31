@@ -21,6 +21,7 @@ import ctypes
 import threading
 import time
 from ctypes import wintypes
+from evo_log import EVO_LOGI
 
 DEFAULT_COMBO = "Ctrl+Alt+E"
 SETTING_KEY = "open_hotkey"
@@ -185,10 +186,9 @@ class Hotkey:
     start() 之后用 wait(秒) 等注册结果：True = 注册上了；False = 没注册上，原因在 error 里（一句人话）。
     stop() 注销并让消息线程退出。注册不上不影响 Evo 别的功能（双击图标、托盘菜单照样能打开面板）。"""
 
-    def __init__(self, combo=DEFAULT_COMBO, on_press=None, log=None):
+    def __init__(self, combo=DEFAULT_COMBO, on_press=None):
         self.raw = combo
         self.on_press = on_press
-        self.log = log or (lambda _msg: None)
         self.error = None
         self.presses = 0
         self.handle = None
@@ -255,7 +255,7 @@ class Hotkey:
                     if self.on_press is not None:
                         self.on_press()
                 except Exception as e:
-                    self.log(f"打开面板的快捷键：按下去要做的动作出错了（{type(e).__name__}: {e}）")
+                    EVO_LOGI("hotkey", f"打开面板的快捷键：按下去要做的动作出错了（{type(e).__name__}: {e}）")
                 finally:
                     self.presses += 1
                 return 0
@@ -300,7 +300,7 @@ class Hotkey:
                     err_msg = reason(ctypes.get_last_error())
                     self.error = err_msg
             if err_msg is not None:
-                self.log(f"打开面板的快捷键 {self.text} 没注册上：{err_msg}")
+                EVO_LOGI("hotkey", f"打开面板的快捷键 {self.text} 没注册上：{err_msg}")
                 self._ready.set()
                 _u32.DestroyWindow(hwnd)
                 return
@@ -334,12 +334,12 @@ class Hotkey:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=3)
             if thread.is_alive():
-                self.log("打开面板的快捷键：消息线程没退出，先不管它了")
+                EVO_LOGI("hotkey", "打开面板的快捷键：消息线程没退出，先不管它了")
 
 
 def main():
     """单独试：按 Ctrl+Alt+E 打印一行，Ctrl+C 退出。"""
-    key = Hotkey(DEFAULT_COMBO, lambda: print("按下了！（真的要做的动作是打开 Evo 面板）"), log=print)
+    key = Hotkey(DEFAULT_COMBO, lambda: print("按下了！（真的要做的动作是打开 Evo 面板）"))
     key.start()
     if not key.wait(3):
         print(f"{key.text} 没注册上：{key.error}")

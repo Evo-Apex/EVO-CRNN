@@ -1,7 +1,6 @@
 """双视角复盘的外部本地视频句柄登记表 仅存进程内存 绝不向前端暴露磁盘路径。"""
 
 import json
-import logging
 import secrets
 import stat
 import threading
@@ -14,6 +13,7 @@ from typing import Callable
 
 import paths
 import recorder
+from evo_log import EVO_LOGW
 
 
 class ExternalVideoError(Exception):
@@ -88,7 +88,7 @@ def _run_cleanups(callbacks):
         try:
             cb()
         except Exception as exc:  # noqa: BLE001 清理异常记日志不阻断登记或释放流程
-            logging.getLogger("evo").warning("清理外部录像临时资源失败：%s", exc)
+            EVO_LOGW("recording_duo_ext", "清理外部录像临时资源失败：%s", exc)
 
 
 def register(

@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 from fractions import Fraction
+from math import isfinite
 
 import layout
 
@@ -27,7 +28,8 @@ def tag_auto_profile(profile, target_aspect=None):
     fitted = profile.metadata.get("fitted_aspect", profile.game_aspect)
     ratio = fitted if is_official_aspect(target_aspect) else target_aspect
     if is_official_aspect(ratio):
-        return replace(profile, game_aspect=None)
+        aspect = round(ratio, 6) if type(ratio) in (int, float) and isfinite(ratio) and ratio > 0 else None
+        return replace(profile, game_aspect=aspect)
     fraction = Fraction(ratio).limit_denominator(20)
     tag = (f"{fraction.numerator}x{fraction.denominator}" if abs(fraction - ratio) < 0.0000005
            else f"{ratio:.6f}")

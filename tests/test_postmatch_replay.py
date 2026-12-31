@@ -166,6 +166,42 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertEqual(gray_steps[2].cum_x_px, 0.0)
         self.assertEqual(gray_steps[2].method, "anchor")
 
+    def test_minimap_vo_rotating_rigid_lk_bridges_compass_dropout(self):
+        import cv2
+        import minimap_vo as mvo
+
+        rng = np.random.default_rng(123)
+        world = np.full((240, 240), 75, dtype=np.uint8)
+        for _ in range(90):
+            x, y = int(rng.integers(20, 220)), int(rng.integers(20, 220))
+            w, h = int(rng.integers(6, 18)), int(rng.integers(6, 18))
+            val = int(rng.integers(120, 210))
+            cv2.rectangle(world, (x, y), (x + w, y + h), val, -1)
+        world = cv2.GaussianBlur(world, (3, 3), 0.8)
+        cx, cy = 120.0, 120.0
+        # 模拟旋转小地图：第 1 步移动并右转 +20°，第 2 步指南针丢帧 (None) 继续右转 +12°
+        poses = [(0.0, 0.0, 0.0), (2.5, -1.5, 20.0), (5.0, -3.0, 32.0)]
+        frames = []
+        for dx, dy, hdg in poses:
+            mat = cv2.getRotationMatrix2D((cx + dx, cy + dy), float(hdg), 1.0)
+            mat[0, 2] += mvo.VO_CENTER - (cx + dx)
+            mat[1, 2] += mvo.VO_CENTER - (cy + dy)
+            patch = cv2.warpAffine(world, mat, (mvo.VO_SIZE, mvo.VO_SIZE), flags=cv2.INTER_LINEAR)
+            frames.append(patch)
+
+        steps = mvo.estimate_trajectory_odometry(
+            frames,
+            [0.0, 0.5, 1.0],
+            [0, 0, 0],
+            headings_deg=[0.0, 20.0, None],
+            minimap_rotate=True,
+        )
+        self.assertEqual(steps[1].method, "lk_rigid")
+        self.assertEqual(steps[2].method, "lk_rigid")
+        self.assertNotEqual(steps[2].state, "lost")
+        self.assertAlmostEqual(steps[2].cum_x_px, 5.0, delta=1.5)
+        self.assertAlmostEqual(steps[2].cum_y_px, -3.0, delta=1.5)
+
     def test_discard_leaves_no_artifacts(self):
         with tempfile.TemporaryDirectory() as td:
             out_root = Path(td)
@@ -174,9 +210,1332 @@ class TestPostMatchReplay(unittest.TestCase):
             frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
             buf.record_tick(1.0, frame, hud, state=STATE_ALIVE)
             self.assertTrue(buf.is_recording)
+            self.assertGreaterEqual(buf.buffered_minimap_frames, 1)
             buf.discard()
             self.assertFalse(buf.is_recording)
+            self.assertEqual(buf.buffered_minimap_frames, 0)
             self.assertIsNone(ra.load_latest_replay(out_root))
+
+    def test_hotpath_minimap_vo_buffer_and_respawn_reset(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            hud = hud_mod.Hud(engine=None)
+            stub = _StubInferencer({})
+            buf = mrb.SealedMatchBuffer(out_root=out_root, inferencer=stub, heartbeat_sec=0.5)
+
+            rng = np.random.default_rng(7)
+            tex = rng.integers(30, 190, size=(320, 320, 3), dtype=np.uint8)
+
+            def make_frame(shift_x: int, *, with_minimap: bool = True) -> np.ndarray:
+                f = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+                if with_minimap:
+                    f[48:290, 49:293] = tex[20:262, 20 + shift_x : 264 + shift_x]
+                    f[48, 49:293] = 240
+                    f[289, 49:293] = 240
+                    f[48:290, 292] = 240
+                f[50:120, 1500:1880] = 180 + shift_x
+                return f
+
+            buf.record_tick(9.0, make_frame(0, with_minimap=False), hud, state=STATE_ALIVE)
+            buf.record_tick(10.0, make_frame(0), hud, state=STATE_ALIVE)
+            buf.record_tick(11.0, make_frame(8), hud, state=STATE_ALIVE)
+            buf.record_tick(12.0, make_frame(16), hud, state=STATE_DEAD, spectating=True)
+            buf.record_tick(14.0, make_frame(0), hud, state=STATE_ALIVE)
+            buf.record_tick(15.0, make_frame(8), hud, state=STATE_ALIVE)
+
+            self.assertGreaterEqual(buf.buffered_minimap_frames, 5)
+            published = buf.seal_and_publish("summary", hud=hud)
+            self.assertIsNotNone(published)
+            assert published is not None
+            _, payload = published
+            self.assertTrue(payload["summary"]["has_trajectory"])
+            self.assertEqual(payload["summary"]["trajectory_mode"], "vo_relative")
+            # 无小地图边框的跳伞帧必须诚实标为 skydive 且不污染 VO 累计坐标
+            self.assertEqual(payload["samples"][0]["minimap_state"], "skydive")
+            self.assertNotIn("vo_cum_x_px", payload["samples"][0])
+            # 确认复活后的 segment_id 累计里程计已从 0 重置
+            seg_groups = {}
+            for s in payload["samples"]:
+                if s.get("vo_cum_x_px") is not None:
+                    seg_groups.setdefault(s["segment_id"], []).append(s["vo_cum_x_px"])
+            self.assertGreaterEqual(len(seg_groups), 2)
+            for seg_id, xs in seg_groups.items():
+                self.assertEqual(xs[0], 0.0, f"segment {seg_id} should reset vo_cum_x_px at start")
+
+    @staticmethod
+    def _make_synthetic_fullmap_frame(seed: int = 2026) -> np.ndarray:
+        """构造贴近实机特征的 1080p M 键大地图帧（居中中暗地形纹理 + 底部纯黑按键栏与白字提示）。"""
+        rng = np.random.default_rng(seed)
+        fm = np.full((1080, 1920, 3), 6, dtype=np.uint8)
+        map_h = int(round(1080 * 0.935))
+        x0 = (1920 - map_h) // 2
+        fm[0:map_h, x0 : x0 + map_h] = rng.integers(32, 118, size=(map_h, map_h, 3), dtype=np.uint8)
+        # 底部纯黑按键条 + 约 6% 面积白色按键提示文字
+        fm[map_h:, :] = 0
+        fm[1040:1058, 300:620] = 225
+        fm[1040:1058, 920:1140] = 225
+        return fm
+
+    def test_has_minimap_frame_and_fullmap_vs_tab_backpack(self):
+        import cv2
+
+        rng = np.random.default_rng(2026)
+
+        # 1. 正常对局帧（含小地图白框）
+        gameplay = np.full((1080, 1920, 3), 50, dtype=np.uint8)
+        gameplay[48:290, 49:293] = rng.integers(30, 160, size=(242, 244, 3), dtype=np.uint8)
+        gameplay[48, 49:293] = 240
+        gameplay[289, 49:293] = 240
+        gameplay[48:290, 292] = 240
+        self.assertTrue(ra.has_minimap_frame(gameplay))
+        self.assertFalse(ra.is_fullmap_open(gameplay))
+
+        # 2. 纯黑过场帧
+        black = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        self.assertFalse(ra.has_minimap_frame(black))
+        self.assertFalse(ra.is_fullmap_open(black))
+
+        # 3. M 键全屏大地图帧（无小地图 + 底部纯黑含白字按键栏 + 中央地图地形纹理）
+        fullmap = self._make_synthetic_fullmap_frame(2026)
+        self.assertFalse(ra.has_minimap_frame(fullmap))
+        self.assertTrue(ra.is_fullmap_open(fullmap))
+
+        # 4. Tab 背包帧（中央含高亮装备卡片/标签条 -> 必须拦截）
+        tab_frame = fullmap.copy()
+        tab_frame[180:360, 620:1300] = 245
+        self.assertFalse(ra.is_fullmap_open(tab_frame))
+
+        # 5. M 键 512x512 BGR 内存 JPEG Q88 编码校验
+        jpg = ra.extract_fullmap_512_jpeg(fullmap)
+        self.assertIsNotNone(jpg)
+        assert jpg is not None
+        decoded = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertIsNotNone(decoded)
+        assert decoded is not None
+        self.assertEqual(decoded.shape, (512, 512, 3))
+
+    def test_fullmap_hotpath_buffer_rate_limit_and_cap(self):
+        fullmap = self._make_synthetic_fullmap_frame(11)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            hud = hud_mod.Hud(engine=None)
+            buf = mrb.SealedMatchBuffer(out_root=out_root)
+            # 1 秒间隔连发 6 帧：受 5s 限流仅应存下 t=0 和 t=5 两帧
+            for sec in range(6):
+                buf.record_tick(float(sec), fullmap, hud, state=STATE_ALIVE)
+            self.assertEqual(buf.buffered_fullmap_frames, 2)
+            # 按 6 秒间隔再送 20 帧：硬上限必须严格 <= MAX_FULLMAP_FRAMES=16（偶数抽稀保留后期 M 帧），且零落盘
+            for k in range(1, 21):
+                buf.record_tick(10.0 + k * 6.0, fullmap, hud, state=STATE_ALIVE)
+            self.assertLessEqual(buf.buffered_fullmap_frames, ra.MAX_FULLMAP_FRAMES)
+            self.assertGreaterEqual(buf.buffered_fullmap_frames, ra.MAX_FULLMAP_FRAMES // 2)
+            self.assertGreater(buf._fullmap_frames[-1]["t"], 100.0)
+            self.assertEqual(list(ra.replays_root(out_root).glob("*")), [])
+            buf.discard()
+            self.assertEqual(buf.buffered_fullmap_frames, 0)
+
+    def test_map_calibration_and_pluggable_map_register_integration(self):
+        import types
+        import cv2
+
+        self.assertEqual(ra.resolve_map_info({"match": {"map_code": "mp_rr_divided_moon_mu1"}}), ("broken_moon", "残月"))
+        self.assertEqual(ra.resolve_map_info({"match": {"map_code": "mp_rr_district_mu1"}}), ("e_district", "电力区域"))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td)
+            maps_dir = out_root / "maps"
+            maps_dir.mkdir(parents=True, exist_ok=True)
+            atlas = np.full((256, 256, 3), 80, dtype=np.uint8)
+            cv2.imwrite(str(maps_dir / "worlds_edge.png"), atlas)
+            calib = {
+                "schema_version": 1,
+                "maps": {
+                    "worlds_edge": {
+                        "map_code": "mp_rr_desertlands_mu5",
+                        "map_name": "World's Edge",
+                        "image_size": [256, 256],
+                        "minimap_m_per_px96": 6.2,
+                    }
+                },
+            }
+            (maps_dir / "map_calibration.json").write_text(json.dumps(calib), encoding="utf-8")
+            loaded_calib = ra.load_map_calibration("worlds_edge", base_dir=out_root)
+            self.assertIsNotNone(loaded_calib)
+            assert loaded_calib is not None
+            self.assertEqual(loaded_calib["map_code"], "mp_rr_desertlands_mu5")
+
+            # 注入符合 4 个约定签名的 stub map_register，验证热插拔联动与 safe_zone=None 诚实保留
+            calls = {"extract": 0, "mosaic": 0, "fuse": 0}
+            stub_mod = types.ModuleType("map_register")
+
+            def _extract_fullmap_anchor(fullmap_512, t_sec, segment_id, map_atlas_bgr, map_calib):
+                calls["extract"] += 1
+                return {
+                    "t": t_sec,
+                    "segment_id": segment_id,
+                    "player_xy": [0.42, 0.58],
+                    "teammates_xy": [[0.45, 0.55]],
+                    "safe_zone": None,  # 未观测到毒圈边缘时诚实输出 None
+                    "zoomed": False,
+                    "conf": 0.96,
+                }
+
+            def _register_vo_mosaic_to_map(frames_96, vo_steps, map_atlas_bgr, map_calib, *, max_anchors=6):
+                calls["mosaic"] += 1
+                return [{"t": vo_steps[-1].t, "segment_id": vo_steps[-1].segment_id, "player_xy": [0.44, 0.56], "safe_zone": None}]
+
+            def _fuse_vo_and_anchors(vo_steps, anchors, map_calib, *, skydive_mask=None):
+                calls["fuse"] += 1
+                out = []
+                for idx, st in enumerate(vo_steps):
+                    is_sky = bool(skydive_mask[idx]) if skydive_mask is not None else False
+                    out.append(
+                        {
+                            "t": st.t,
+                            "segment_id": st.segment_id,
+                            "minimap_xy": [0.40 + idx * 0.01, 0.55],
+                            "minimap_conf": 0.92 if not is_sky else 0.5,
+                            "minimap_state": "skydive" if is_sky else "locked",
+                        }
+                    )
+                return out
+
+            stub_mod.extract_fullmap_anchor = _extract_fullmap_anchor
+            stub_mod.register_vo_mosaic_to_map = _register_vo_mosaic_to_map
+            stub_mod.fuse_vo_and_anchors = _fuse_vo_and_anchors
+
+            rng = np.random.default_rng(99)
+            tex = rng.integers(30, 190, size=(320, 320, 3), dtype=np.uint8)
+            gameplay = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+            gameplay[48:290, 49:293] = tex[20:262, 20:264]
+            gameplay[48, 49:293] = 240
+            gameplay[289, 49:293] = 240
+            gameplay[48:290, 292] = 240
+            gameplay[50:120, 1500:1880] = 200
+
+            skydive_f = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+            skydive_f[50:120, 1500:1880] = 170
+
+            fullmap = self._make_synthetic_fullmap_frame(99)
+
+            ra.set_map_register_module(stub_mod)
+            try:
+                hud = hud_mod.Hud(engine=None)
+                buf = mrb.SealedMatchBuffer(out_root=out_root, inferencer=_StubInferencer({}), heartbeat_sec=0.5)
+                buf.record_tick(1.0, skydive_f, hud, state=STATE_ALIVE)
+                buf.record_tick(2.0, gameplay, hud, state=STATE_ALIVE)
+                buf.record_tick(3.0, fullmap, hud, state=STATE_ALIVE)
+                buf.record_tick(4.0, gameplay, hud, state=STATE_ALIVE)
+
+                self.assertEqual(buf.buffered_fullmap_frames, 1)
+                published = buf.seal_and_publish(
+                    "summary",
+                    hud=hud,
+                    match_meta={"map_code": "mp_rr_desertlands_mu5"},
+                )
+                self.assertIsNotNone(published)
+                assert published is not None
+                _, payload = published
+                self.assertEqual(calls, {"extract": 1, "mosaic": 1, "fuse": 1})
+                self.assertEqual(payload["map_slug"], "worlds_edge")
+                self.assertEqual(payload["summary"]["trajectory_mode"], "world_xy")
+                self.assertEqual(len(payload["fullmap_anchors"]), 1)
+                self.assertIsNone(payload["fullmap_anchors"][0]["safe_zone"])
+                self.assertEqual(payload["fullmap_anchors"][0]["teammates_xy"], [[0.45, 0.55]])
+                self.assertEqual(payload["samples"][0]["minimap_state"], "skydive")
+                self.assertEqual(payload["samples"][1]["minimap_state"], "locked")
+                self.assertEqual(payload["samples"][1]["minimap_xy"], [0.41, 0.55])
+            finally:
+                ra.set_map_register_module(False)
+
+    def test_offline_video_dual_path_map_scan(self):
+        import cv2
+
+        rng = np.random.default_rng(77)
+        tex = rng.integers(30, 190, size=(320, 320, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as td:
+            vid = Path(td) / "synthetic.avi"
+            writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"MJPG"), 1.0, (1920, 1080))
+            if not writer.isOpened():
+                self.skipTest("OpenCV VideoWriter MJPG unavailable")
+            try:
+                # 第 0 帧跳伞(无小地图)，第 1-2 帧带小地图平移，第 3 帧按 M 开大地图
+                sky = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+                writer.write(sky)
+                for shift in (0, 8):
+                    gp = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+                    gp[48:290, 49:293] = tex[20:262, 20 + shift : 264 + shift]
+                    gp[48, 49:293] = 240
+                    gp[289, 49:293] = 240
+                    gp[48:290, 292] = 240
+                    writer.write(gp)
+                fm = self._make_synthetic_fullmap_frame(77)
+                writer.write(fm)
+            finally:
+                writer.release()
+
+            payload = ra.analyze_video_to_replay(
+                vid,
+                inferencer=_StubInferencer({}),
+                fps=1.0,
+                with_map_track=True,
+                map_fps=1.0,
+                map_slug="worlds_edge",
+                base_dir=Path(td),
+                write_sidecar=False,
+            )
+            self.assertTrue(payload["sealed"])
+            self.assertEqual(payload["map_slug"], "worlds_edge")
+            self.assertEqual(payload["game_priors"]["fullmap_frames_buffered"], 1)
+            self.assertTrue(payload["summary"]["has_trajectory"])
+            self.assertEqual(payload["summary"]["trajectory_mode"], "vo_relative")
+            states = [s.get("minimap_state") for s in payload["samples"]]
+            self.assertIn("skydive", states)
+            self.assertIn("locked", states)
+
+    def test_audio_spectral_events_prototype_and_silence_honesty(self):
+        import replay_audio_events as rae
+
+        sr = rae.AUDIO_SAMPLE_RATE
+        # 1. 纯静音诚实返回空列表
+        silent = np.zeros(sr * 3, dtype=np.float32)
+        self.assertEqual(rae.detect_audio_events_from_pcm(silent, sample_rate=sr), [])
+
+        # 2. 合成三类典型声学事件：破甲(1.0s)、拉电(3.5s, 2.0s)、缩圈警报(8.0s, 1.8s)
+        total_sec = 11.0
+        t = np.arange(int(sr * total_sec), dtype=np.float32) / float(sr)
+        sig = np.zeros_like(t)
+
+        # 破甲：高频瞬态晶体尖峰 (3.8 kHz + 5.1 kHz, 0.14s)
+        m_crack = (t >= 1.0) & (t < 1.14)
+        env_c = np.exp(-18.0 * (t[m_crack] - 1.0))
+        sig[m_crack] += 0.45 * env_c * (np.sin(2 * np.pi * 3800.0 * t[m_crack]) + 0.7 * np.sin(2 * np.pi * 5100.0 * t[m_crack]))
+
+        # 拉电：中高频持续窄带充能嗡鸣 (1.65 kHz, 2.0s)
+        m_heal = (t >= 3.5) & (t < 5.5)
+        sig[m_heal] += 0.25 * np.sin(2 * np.pi * 1650.0 * t[m_heal])
+
+        # 缩圈警报：中低频谐波警报 (540 Hz + 810 Hz, 1.8s)
+        m_ring = (t >= 8.0) & (t < 9.8)
+        sig[m_ring] += 0.25 * (np.sin(2 * np.pi * 540.0 * t[m_ring]) + 0.4 * np.sin(2 * np.pi * 810.0 * t[m_ring]))
+
+        evs = rae.detect_audio_events_from_pcm(sig, sample_rate=sr)
+        by_type = {e["type"]: e for e in evs}
+        self.assertIn("shield_crack", by_type)
+        self.assertIn("shield_heal", by_type)
+        self.assertIn("ring_alert", by_type)
+        self.assertAlmostEqual(by_type["shield_crack"]["t"], 1.0, delta=0.15)
+        self.assertAlmostEqual(by_type["shield_heal"]["t"], 3.5, delta=0.2)
+        self.assertAlmostEqual(by_type["ring_alert"]["t"], 8.0, delta=0.2)
+        self.assertEqual(by_type["shield_crack"]["label"], "破甲")
+
+        # 3. 流式 s16le 分块喂入与整段结果一致，且支持可选 .npy 模板目录
+        pcm_bytes = (np.clip(sig, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        with tempfile.TemporaryDirectory() as td:
+            tpl_dir = Path(td) / "audio_templates"
+            tpl_dir.mkdir(parents=True, exist_ok=True)
+            tpl_vec = np.zeros(rae.STFT_NFFT // 2 + 1, dtype=np.float32)
+            tpl_vec[120:165] = 1.0
+            np.save(tpl_dir / "shield_crack.npy", tpl_vec)
+
+            scanner = rae.SpectralEventScanner(sample_rate=sr, templates=rae.load_audio_templates(Path(td)))
+            for pos in range(0, len(pcm_bytes), 4096):
+                scanner.feed_pcm_bytes(pcm_bytes[pos : pos + 4096])
+            streamed = scanner.finish()
+            s_map = {e["type"]: e for e in streamed}
+            self.assertEqual(set(s_map.keys()), {"shield_crack", "shield_heal", "ring_alert"})
+            self.assertEqual(s_map["shield_crack"]["source"], "spectral_template")
+
+        # 4. 缺失录像或无 ffmpeg 诚实返回空列表
+        self.assertEqual(rae.detect_audio_events_from_video(Path("Z:/nonexistent_demo.mp4"), ffmpeg=""), [])
+
+    def test_real_map_register_module_and_calibration_e2e(self):
+        import cv2
+        import map_register as mr
+
+        # 1. 验证随仓同步的官方 6 图统一标定表（含诸王峡谷、完整世界坐标与精准圈半径）
+        calib_all = ra.load_map_calibration()
+        self.assertIsNotNone(calib_all)
+        assert calib_all is not None
+        self.assertEqual(
+            set((calib_all.get("maps") or {}).keys()),
+            {"worlds_edge", "olympus", "storm_point", "broken_moon", "e_district", "kings_canyon"},
+        )
+        self.assertIsNotNone(calib_all["maps"]["broken_moon"]["world_x_min"])
+        self.assertIsNotNone(calib_all["maps"]["kings_canyon"]["world_x_min"])
+        self.assertEqual(calib_all["maps"]["worlds_edge"]["units_per_px4k"], 22.0)
+        self.assertEqual(ra.resolve_map_info({"match": {"map_code": "mp_rr_canyonlands_hu_avt"}}), ("kings_canyon", "诸王峡谷"))
+        self.assertEqual(ra.resolve_map_info({"match": {"map_code": "mp_rr_district_mu1_night"}}), ("e_district__night", "电力区域"))
+        # 变体 slug 可正常回查母图官方标定
+        night_calib = ra.load_map_calibration("e_district__night")
+        self.assertIsNotNone(night_calib)
+        assert night_calib is not None
+        self.assertEqual(night_calib["map_slug"], "e_district")
+
+        # 1.5 验证 6 模板圈号识别器能无误识别 1..6 并拒识缩圈/纯黑帧
+        tpl_pack = np.load(ra.RING_PHASE_TEMPLATES_PATH, allow_pickle=False)
+        for rnd_idx, tpl in zip(tpl_pack["rounds"], tpl_pack["templates_u8"]):
+            badge = np.full((32, 32), 25, dtype=np.uint8)
+            yy, xx = np.ogrid[:32, :32]
+            rr = np.hypot(xx - 16.0, yy - 16.0)
+            badge[(rr >= 9.4) & (rr <= 11.8)] = 235
+            badge[10:23, 11:22] = tpl
+            got_rnd, got_sc = ra.read_ring_phase_badge_crop(badge)
+            self.assertEqual(got_rnd, int(rnd_idx), f"ring badge {rnd_idx} score={got_sc}")
+        self.assertEqual(ra.read_ring_phase_badge(np.zeros((1080, 1920, 3), dtype=np.uint8), ring_closing=True), (None, 0.0))
+        # 1.6 验证 resolve_bars 在 4:3 与全黑加载帧（find_bars 返回 '?'）下绝不报错
+        asp_r, bars_r = mr.resolve_bars(np.zeros((720, 1280, 3), dtype=np.uint8), aspect="4:3", bars="auto")
+        self.assertAlmostEqual(asp_r, 4.0 / 3.0, places=4)
+        self.assertIsNone(bars_r)
+
+        # 2. 用真实 code/map_register.py 对结构化底图做 M 帧缩放配准 + 玩家箭头 + 双向平滑闭环测试
+        rng = np.random.default_rng(20261230)
+        atlas = np.full((1024, 1024, 3), 55, dtype=np.uint8)
+        for _ in range(260):
+            x, y = int(rng.integers(20, 980)), int(rng.integers(20, 980))
+            w, h = int(rng.integers(14, 72)), int(rng.integers(14, 72))
+            col = [int(rng.integers(25, 130)) for _ in range(3)]
+            cv2.rectangle(atlas, (x, y), (x + w, y + h), col, -1)
+        atlas = cv2.GaussianBlur(atlas, (3, 3), 0.7)
+
+        # 裁出 2x 滚轮放大视口 [0.25..0.75, 0.25..0.75] 并在归一化 (0.45, 0.55) 处画黄绿玩家箭头
+        view = cv2.resize(atlas[256:768, 256:768].copy(), (512, 512), interpolation=cv2.INTER_LINEAR)
+        px_in_view = int(round((0.45 - 0.25) / 0.50 * 512))
+        py_in_view = int(round((0.55 - 0.25) / 0.50 * 512))
+        cv2.circle(view, (px_in_view, py_in_view), 5, (30, 235, 220), -1)  # BGR 黄绿色箭头色块
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            maps_dir = root / "maps"
+            maps_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(maps_dir / "worlds_edge.png"), atlas)
+            ok, jpg = cv2.imencode(".jpg", view, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            self.assertTrue(ok)
+
+            import minimap_vo as mvo
+            vo_steps = [
+                mvo.VoStep(t=0.0, segment_id=0, dx_px=None, dy_px=None, cum_x_px=0.0, cum_y_px=0.0, method="anchor", state="locked", confidence=1.0, inliers=0, psr=0.0, dt=0.0),
+                mvo.VoStep(t=10.0, segment_id=0, dx_px=2.0, dy_px=0.0, cum_x_px=2.0, cum_y_px=0.0, method="lk_ransac", state="locked", confidence=0.95, inliers=30, psr=20.0, dt=10.0),
+            ]
+            fused_pts, reg_anchors = ra.register_sealed_trajectory(
+                frames_96=[],
+                vo_steps=vo_steps,
+                fullmap_frames=[{"t": 0.0, "segment_id": 0, "jpeg": jpg.tobytes()}],
+                skydive_mask=[False, False],
+                map_slug="worlds_edge",
+                base_dir=root,
+            )
+            self.assertEqual(len(reg_anchors), 1)
+            self.assertTrue(reg_anchors[0]["zoomed"])
+            self.assertIsNotNone(reg_anchors[0]["player_xy"])
+            self.assertAlmostEqual(reg_anchors[0]["player_xy"][0], 0.45, delta=0.015)
+            self.assertAlmostEqual(reg_anchors[0]["player_xy"][1], 0.55, delta=0.015)
+            self.assertIsNone(reg_anchors[0]["safe_zone"])  # 未画安全区时必须诚实返回 None
+            self.assertEqual(len(fused_pts), 2)
+            self.assertEqual(fused_pts[0]["minimap_state"], "locked")
+            self.assertAlmostEqual(fused_pts[0]["minimap_xy"][0], 0.45, delta=0.015)
+            self.assertIsNotNone(mr.MapAtlasPyramid)
+
+    def test_p0_seed_anchors_rotate_inheritance_nearby_minimap_and_width128(self):
+        import types
+        import cv2
+        import minimap_vo as mvo
+
+        captured: dict[str, object] = {"extract_calls": [], "mosaic_calls": [], "infer_widths": []}
+
+        class _WidthSpyInferencer(_StubInferencer):
+            def infer_crops(self, crops_bgr, *, fields=None, width=96, **kwargs):
+                captured["infer_widths"].append(width)
+                return super().infer_crops(crops_bgr, fields=fields, width=width, **kwargs)
+
+        stub_mod = types.ModuleType("map_register")
+
+        def _extract(fullmap_512, t_sec, segment_id, atlas, calib, *, nearby_minimap_96=None, nearby_heading_deg=None, minimap_rotate=False):
+            captured["extract_calls"].append(
+                {
+                    "t": t_sec,
+                    "has_nearby": nearby_minimap_96 is not None,
+                    "nearby_hdg": nearby_heading_deg,
+                    "rotate": minimap_rotate,
+                }
+            )
+            return {"t": t_sec, "segment_id": segment_id, "player_xy": [0.3, 0.4], "safe_zone": None}
+
+        def _mosaic(frames_96, vo_steps, atlas, calib, *, headings_deg=None, minimap_rotate=None, seed_anchors=None, max_anchors=16):
+            captured["mosaic_calls"].append(
+                {
+                    "rotate": minimap_rotate,
+                    "seed_count": len(seed_anchors or ()),
+                }
+            )
+            return [{"t": vo_steps[-1].t, "segment_id": 0, "xy": [0.6, 0.7], "conf": 0.9, "source": "minimap_global"}]
+
+        def _fuse(vo_steps, anchors, calib, *, skydive_mask=None):
+            return [{"t": s.t, "segment_id": s.segment_id, "minimap_xy": [0.5, 0.5], "minimap_conf": 0.9, "minimap_state": "locked"} for s in vo_steps]
+
+        stub_mod.extract_fullmap_anchor = _extract
+        stub_mod.register_vo_mosaic_to_map = _mosaic
+        stub_mod.fuse_vo_and_anchors = _fuse
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            maps_dir = root / "maps"
+            maps_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(maps_dir / "worlds_edge.png"), np.full((128, 128, 3), 60, dtype=np.uint8))
+
+            vo_steps = [
+                mvo.VoStep(t=0.0, segment_id=0, dx_px=0.0, dy_px=0.0, cum_x_px=0.0, cum_y_px=0.0, method="anchor", state="locked", confidence=1.0, inliers=0, psr=0.0, dt=0.0, heading_deg=45.0, minimap_rotate=True),
+                mvo.VoStep(t=60.0, segment_id=0, dx_px=1.0, dy_px=0.0, cum_x_px=1.0, cum_y_px=0.0, method="lk_rigid", state="locked", confidence=0.95, inliers=20, psr=0.0, dt=60.0, heading_deg=90.0, minimap_rotate=True),
+            ]
+            frames_96 = [np.full((96, 96, 3), 80, dtype=np.uint8), np.full((96, 96), 80, dtype=np.uint8)]
+            ok, jpg = cv2.imencode(".jpg", np.full((512, 512, 3), 50, dtype=np.uint8))
+            self.assertTrue(ok)
+            fm_frames = [
+                {"t": 2.0, "segment_id": 0, "jpeg": jpg.tobytes()},
+                {"t": 10.0, "segment_id": 0, "jpeg": jpg.tobytes()},
+            ]
+
+            ra.set_map_register_module(stub_mod)
+            try:
+                ra.register_sealed_trajectory(
+                    frames_96=frames_96,
+                    vo_steps=vo_steps,
+                    fullmap_frames=fm_frames,
+                    skydive_mask=[False, False],
+                    minimap_rotate=None,
+                    map_slug="worlds_edge",
+                    base_dir=root,
+                )
+            finally:
+                ra.set_map_register_module(False)
+
+            # 1. 开局 2 个 M 锚点时仍必须运行小地图配准，且作为 seed_anchors 透传
+            self.assertEqual(len(captured["mosaic_calls"]), 1)
+            self.assertEqual(captured["mosaic_calls"][0]["seed_count"], 2)
+            # 2. minimap_rotate=None 未被强转 False，正确继承 vo_steps[0].minimap_rotate=True
+            self.assertIs(captured["mosaic_calls"][0]["rotate"], True)
+            self.assertTrue(captured["extract_calls"][0]["rotate"])
+            # 3. t=2s 命中 ±6s 邻近小地图 (t=0s)，t=10s 超出 ±6s 为 False
+            self.assertTrue(captured["extract_calls"][0]["has_nearby"])
+            self.assertEqual(captured["extract_calls"][0]["nearby_hdg"], 45.0)
+            self.assertFalse(captured["extract_calls"][1]["has_nearby"])
+
+            # 4. 验证终局批量推理使用 width=128、每 8s 保留 BGR 关键帧及异步双缓冲不串局
+            hud = hud_mod.Hud(engine=None)
+            spy = _WidthSpyInferencer({})
+            buf = mrb.SealedMatchBuffer(out_root=root, inferencer=spy, heartbeat_sec=0.5)
+            rng = np.random.default_rng(314)
+            tex = rng.integers(30, 190, size=(320, 320, 3), dtype=np.uint8)
+            gp = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+            gp[48:290, 49:293] = tex[20:262, 20:264]
+            gp[48, 49:293] = 240
+            gp[289, 49:293] = 240
+            gp[48:290, 292] = 240
+            gp[50:120, 1500:1880] = 200
+
+            buf.record_tick(0.0, gp, hud, state=STATE_ALIVE)
+            buf.record_tick(2.0, gp, hud, state=STATE_ALIVE)
+            buf.record_tick(9.0, gp, hud, state=STATE_ALIVE)
+            # t=0s 和 t=9s 应为 BGR (3D)，t=2s 为灰度 (2D)
+            dims = [mf["frame_96"].ndim for mf in buf._minimap_frames]
+            self.assertEqual(dims, [3, 2, 3])
+
+            done_flag = []
+            queued = buf.seal_and_publish_async(
+                "summary",
+                hud=hud,
+                match_meta={"map": "风暴点"},
+                on_done=lambda p, _pl: done_flag.append(p),
+            )
+            self.assertTrue(queued)
+            self.assertFalse(buf.is_recording)
+            # 切槽后立刻开下一局录制，绝不与上一局串局
+            buf.record_tick(100.0, gp, hud, state=STATE_ALIVE)
+            self.assertTrue(buf.is_recording)
+            buf.wait_pending(5.0)
+            self.assertEqual(len(done_flag), 1)
+            self.assertTrue(all(w == ra.CRNN_INFER_WIDTH for w in captured["infer_widths"]))
+            buf.discard()
+
+    def test_p1_audio_game_track_selection_and_crack_damage_cross_check(self):
+        import replay_audio_events as rae
+
+        with tempfile.TemporaryDirectory() as td:
+            vid = Path(td) / "match.mp4"
+            vid.write_bytes(b"")
+            sidecar = vid.with_suffix(".json")
+            sidecar.write_text(json.dumps({"audio": {"tracks": ["mix", "game", "mic"]}}), encoding="utf-8")
+            self.assertEqual(rae.resolve_game_audio_stream(vid), "0:a:1")
+            sidecar.write_text(json.dumps({"audio": {"tracks": ["mix", "mic"]}}), encoding="utf-8")
+            self.assertEqual(rae.resolve_game_audio_stream(vid), "0:a:0")
+
+        # 破甲与缩圈警报音画交叉校验
+        raw_ticks = [
+            {"t": 10.0, "segment_id": 0, "damage": 100, "ring_clock_sec": 30, "ring_closing": False},
+            {"t": 11.0, "segment_id": 0, "damage": 210, "ring_clock_sec": 29, "ring_closing": False},
+            {"t": 40.0, "segment_id": 0, "damage": 210, "ring_clock_sec": 120, "ring_closing": True},
+            {"t": 41.0, "segment_id": 0, "damage": 210, "ring_clock_sec": 119, "ring_closing": True},
+            {"t": 90.0, "segment_id": 0, "damage": 210, "ring_clock_sec": 70, "ring_closing": True},
+        ]
+        audio_events = [
+            {"t": 10.5, "type": "shield_crack", "label": "破甲", "confidence": 0.9},
+            {"t": 40.0, "type": "shield_crack", "label": "破甲", "confidence": 0.85},
+            {"t": 42.0, "type": "shield_heal", "label": "拉电", "confidence": 0.8},
+            {"t": 45.0, "type": "ring_alert", "label": "缩圈警报", "confidence": 0.8},
+            {"t": 90.0, "type": "ring_alert", "label": "缩圈警报", "confidence": 0.8},  # 远离缩圈切换窗 -> 剔除
+        ]
+        payload = ra.build_replay_payload(
+            raw_ticks=raw_ticks,
+            segments=[{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 100.0}],
+            audio_events=audio_events,
+        )
+        kept = [(e["type"], e["t"]) for e in payload["audio_events"]]
+        self.assertEqual(kept, [("shield_crack", 10.5), ("shield_heal", 42.0), ("ring_alert", 45.0)])
+        self.assertEqual(payload["audio_events"][0].get("kind"), "enemy_shield_crack")
+        self.assertTrue(payload["audio_events"][0].get("verified"))
+        self.assertTrue(payload["audio_events"][2].get("verified"))
+
+    def test_normalize_and_fixture_security_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sample_fixture = {
+                "schema_version": 1,
+                "sealed": True,
+                "ended_at": "2026-12-30T10:00:00",
+                "model_meta": {"release_version": "liveapi-test", "map_name": "Storm Point"},
+                "segments": [
+                    {"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 100.0},
+                    {"segment_id": 1, "state": "alive", "t_start": 120.0, "t_end": 200.0},
+                ],
+                "samples": [
+                    {"t": 0.0, "segment_id": 0, "damage": 0, "kills": 0, "assists": 0, "minimap_xy": [0.2, 0.3], "minimap_state": "locked"},
+                    {"t": 199.0, "segment_id": 1, "damage": 1250, "kills": 4, "assists": 2, "minimap_xy": [0.6, 0.5], "minimap_state": "locked"},
+                ],
+                "fights": [{"fight_id": 1, "segment_id": 0, "t_start": 50.0, "t_last": 55.0, "total_damage": 320, "peak_dps_3s": 90.0}],
+                "fullmap_anchors": [{"t": 0.0, "segment_id": 0, "player_xy": [0.2, 0.3], "safe_zone": {"cx": 0.5, "cy": 0.5, "r": 0.3}}],
+                "events": [{"t": 54.0, "type": "kill", "segment_id": 0, "xy": [0.25, 0.35]}],
+            }
+            (root / "demo.replay.json").write_text(json.dumps(sample_fixture), encoding="utf-8")
+            (root / "unsealed.replay.json").write_text(json.dumps({**sample_fixture, "sealed": False}), encoding="utf-8")
+
+            import os
+            prev = os.environ.get("EVO_REPLAY_FIXTURES_DIR")
+            os.environ["EVO_REPLAY_FIXTURES_DIR"] = str(root)
+            try:
+                listed = ra.list_dev_fixtures()
+                self.assertEqual([x["name"] for x in listed], ["demo.replay.json"])
+                self.assertEqual(listed[0]["map_label"], "风暴点")
+                self.assertEqual(listed[0]["final_damage"], 1250)
+                self.assertEqual(listed[0]["segments_count"], 2)
+
+                loaded = ra.load_dev_fixture("demo.replay.json")
+                self.assertIsNotNone(loaded)
+                assert loaded is not None
+                self.assertEqual(loaded["map_slug"], "storm_point")
+                self.assertEqual(loaded["duration"], 200.0)
+                self.assertTrue(loaded["summary"]["has_trajectory"])
+                self.assertEqual(loaded["summary"]["trajectory_mode"], "world_xy")
+
+                # 路径穿越与未封存拦截
+                self.assertIsNone(ra.load_dev_fixture("../demo.replay.json"))
+                self.assertIsNone(ra.load_dev_fixture("unsealed.replay.json"))
+                self.assertIsNone(ra.find_map_backdrop("../evil", root))
+            finally:
+                if prev is None:
+                    os.environ.pop("EVO_REPLAY_FIXTURES_DIR", None)
+                else:
+                    os.environ["EVO_REPLAY_FIXTURES_DIR"] = prev
+
+    def test_optional_env_liveapi_fixtures_contract(self):
+        import os
+
+        if not os.environ.get("EVO_REPLAY_FIXTURES_DIR"):
+            self.skipTest("EVO_REPLAY_FIXTURES_DIR not set")
+        listed = ra.list_dev_fixtures()
+        self.assertGreaterEqual(len(listed), 1)
+        for item in listed:
+            data = ra.load_dev_fixture(item["name"])
+            self.assertIsNotNone(data, item["name"])
+            assert data is not None
+            self.assertTrue(data["sealed"])
+            self.assertTrue(data["summary"]["has_trajectory"])
+            self.assertGreater(data["duration"], 0)
+            self.assertTrue(data.get("map_slug"))
+            self.assertTrue(data.get("map_label"))
+            if "respawn" in item["name"]:
+                self.assertGreaterEqual(len(data["segments"]), 2)
+
+    def test_p1_micro_hud_diagnosis_and_zero_db_by_match_index(self):
+        import inmatch_micro_hud as mh
+        import map_register as mr
+
+        # 1) 平稳帧差辅助函数（静止帧通过，大幅变动帧拒识）
+        g0 = np.full((96, 96), 80, dtype=np.uint8)
+        g1 = np.full((96, 96), 82, dtype=np.uint8)
+        g2 = np.full((96, 96), 160, dtype=np.uint8)
+        self.assertTrue(ra.is_minimap_steady(g0, g1))
+        self.assertFalse(ra.is_minimap_steady(g0, g2))
+
+        # 2) M7-2/M7-4 血甲换血与 3 秒客观死因速诊标签（零假数据）
+        vticks = [
+            mh.SquadVitalsTick(t=10.0, segment_id=0, self_hp=100, self_shield=25, shield_tier=1, valid=True),
+            mh.SquadVitalsTick(t=11.0, segment_id=0, self_hp=100, self_shield=25, shield_tier=1, valid=True),
+            mh.SquadVitalsTick(t=12.0, segment_id=0, self_hp=40, self_shield=0, shield_tier=0, valid=True),
+            mh.SquadVitalsTick(t=13.0, segment_id=0, self_hp=10, self_shield=0, shield_tier=0, valid=True),
+            mh.SquadVitalsTick(t=14.0, segment_id=0, self_hp=0, self_shield=0, shield_tier=0, valid=True),
+        ]
+        fights = [{"fight_id": 1, "t_start": 10.5, "t_last": 14.0, "total_damage": 35}]
+        fused_objs = [
+            mr.MapTrackPoint(t=13.5, segment_id=0, minimap_xy=(0.80, 0.80), minimap_conf=0.9, minimap_state="locked", safe_zone={"cx": 0.45, "cy": 0.45, "r": 0.15}),
+        ]
+        micro = ra.synthesize_micro_hud_analytics(
+            vitals_ticks=vticks,
+            fights=fights,
+            fused_objs=fused_objs,
+            map_calib=ra.load_map_calibration("worlds_edge"),
+            events=[{"t": 14.0, "type": "dead"}],
+        )
+        self.assertIsNotNone(micro["vitals_summary"])
+        self.assertEqual(micro["vitals_summary"]["valid_count"], 5)
+        kinds = {d["kind"] for d in micro["death_diagnosis"]}
+        self.assertIn("final_trade", kinds)
+        self.assertIn("low_entry_shield", kinds)
+        self.assertIn("outside_safe_zone", kinds)
+        for d in micro["death_diagnosis"]:
+            self.assertIsInstance(d.get("t"), float)
+
+        # 3) 零 evo.db 改动：by_match/<match_id>.json 原子索引、读回与批量检查
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            buf = mrb.SealedMatchBuffer(out_root=root, inferencer=_StubInferencer({}))
+            hud = hud_mod.Hud(engine=None)
+            frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            buf.record_tick(100.0, frame, hud, state=STATE_ALIVE)
+            # 先于封存调用 link_last_sealed_to_match 也应安全记录 pending 并在封存后自动落盘
+            self.assertIsNone(buf.link_last_sealed_to_match(42))
+            res = buf.seal_and_publish("summary", hud=hud, match_meta={"map": "世界尽头"})
+            self.assertIsNotNone(res)
+            assert res is not None
+            out_path, _ = res
+            self.assertTrue((root / "replays" / "by_match" / "42.json").is_file())
+            loaded = ra.load_replay_by_match_id(42, base_dir=root)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertTrue(loaded["sealed"])
+            self.assertEqual(loaded["map_slug"], "worlds_edge")
+            self.assertEqual(ra.match_replay_links([42, 99, {"match_id": 42}], base_dir=root), {42: True})
+            # 封存后再关联另一条 match_id 直接写盘
+            self.assertIsNotNone(buf.link_last_sealed_to_match(43))
+            self.assertTrue((root / "replays" / "by_match" / "43.json").is_file())
+            self.assertIsNone(ra.load_replay_by_match_id(0, base_dir=root))
+            self.assertIsNone(ra.load_replay_by_match_id(-5, base_dir=root))
+
+    def test_apex_metrics_summary_and_ui_copy_de_jargon(self):
+        # 验证 Apex 实战指标汇总与无 DPS 黑话的 combat_tags
+        raw_ticks = [
+            {"t": 10.0, "segment_id": 0, "damage": 0, "kills": 0, "assists": 0},
+            {"t": 11.5, "segment_id": 0, "damage": 220, "kills": 1, "assists": 0},
+            {"t": 12.0, "segment_id": 0, "damage": 220, "kills": 1, "assists": 0},
+            {"t": 40.0, "segment_id": 0, "damage": 220, "kills": 1, "assists": 0},
+            {"t": 41.5, "segment_id": 0, "damage": 300, "kills": 1, "assists": 1},
+            {"t": 42.0, "segment_id": 0, "damage": 300, "kills": 1, "assists": 1},
+        ]
+        payload = ra.build_replay_payload(
+            raw_ticks=raw_ticks,
+            segments=[{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 60.0}],
+            events=[{"t": 11.8, "kind": "knock"}, {"t": 12.0, "kind": "kill"}],
+            audio_events=[{"t": 11.5, "type": "shield_crack", "label": "破甲"}],
+        )
+        # 注入血甲换血数据再规范化
+        payload["fights"][0]["damage_taken"] = 110
+        payload["fights"][1]["damage_taken"] = 90
+        payload["vitals_summary"] = {"self_shield_breaks": [11.9, 41.5], "valid_count": 20}
+        norm = ra.normalize_replay_payload(payload)
+        s = norm["summary"]
+        self.assertEqual(s["avg_fight_damage"], 150)
+        self.assertEqual(s["total_damage_taken"], 200)
+        self.assertEqual(s["overall_trade_ratio"], 1.5)
+        self.assertEqual(s["enemy_shield_cracks"], 1)
+        self.assertEqual(s["self_shield_breaks"], 2)
+        self.assertEqual(s["knocks_count"], 1)
+        self.assertEqual(s["productive_fights"], 1)
+        for tag in norm["combat_tags"]:
+            self.assertNotIn("DPS", tag["detail"])
+
+        # 验证面向用户的模板与脚本不再出现已清理的内部黑话
+        repo_root = Path(__file__).resolve().parent.parent
+        checked_files = [
+            repo_root / "panel" / "templates" / "recordings_replay.html",
+            repo_root / "panel" / "templates" / "recordings_watch.html",
+            repo_root / "panel" / "static" / "replay_tactical_map.js",
+            repo_root / "panel" / "static" / "recording_combat_timeline.js",
+        ]
+        banned_phrases = ("终局 3 秒速诊", "latest.json", "峰值 DPS", "赛后战斗显微镜", "声学事件轨")
+        for fp in checked_files:
+            txt = fp.read_text(encoding="utf-8")
+            for bad in banned_phrases:
+                self.assertNotIn(bad, txt, f"{fp.name} still contains jargon: {bad}")
+
+    def test_async_replay_analyze_manager_single_slot_and_completion(self):
+        import threading
+        import time
+        import panel_recordings as pr
+
+        mgr = pr._ReplayAnalyzeManager()
+        self.assertEqual(mgr.snapshot()["state"], "idle")
+
+        gate = threading.Event()
+        orig_fn = ra.analyze_video_to_replay
+
+        def fake_analyze(path, **kwargs):
+            cb = kwargs.get("progress_cb")
+            if cb:
+                cb("map", "正在扫描小地图…", 55)
+            gate.wait(2.0)
+            return {"sealed": True, "duration": 120.0, "summary": {"final_damage": 321, "has_trajectory": True}}
+
+        ra.analyze_video_to_replay = fake_analyze
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p1 = Path(td) / "a.mp4"
+                p2 = Path(td) / "b.mp4"
+                p1.write_bytes(b"")
+                p2.write_bytes(b"")
+                ok, code, body = mgr.start("2026-12/a", p1, title="局A", weapon_holds=[], base_dir=Path(td))
+                self.assertTrue(ok)
+                self.assertEqual(code, 202)
+                self.assertEqual(body["state"], "running")
+
+                # 并发启动另一局必须返回 409
+                ok2, code2, body2 = mgr.start("2026-12/b", p2, title="局B", weapon_holds=[], base_dir=Path(td))
+                self.assertFalse(ok2)
+                self.assertEqual(code2, 409)
+                self.assertEqual(body2["state"], "busy_other")
+
+                gate.set()
+                deadline = time.monotonic() + 3.0
+                snap = mgr.snapshot("2026-12/a")
+                while snap["state"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    snap = mgr.snapshot("2026-12/a")
+                self.assertEqual(snap["state"], "done")
+                self.assertEqual(snap["pct"], 100)
+                self.assertEqual(snap["replay"]["summary"]["final_damage"], 321)
+        finally:
+            ra.analyze_video_to_replay = orig_fn
+
+    def test_gps_tunnel_skydive_classification_and_short_gap_bridging(self):
+        import minimap_vo as mvo
+
+        # 构造段 0：0..8s 段首真正跳伞 -> 10..20s 正常落地 -> 21..22s 局内开背包短遮挡(2s) -> 23..25s 正常落地 -> 26..35s 跳塔长无小地图(9s)
+        times = [0.0, 4.0, 8.0, 10.0, 15.0, 20.0, 21.0, 22.0, 23.0, 25.0, 26.0, 30.0, 35.0, 36.0]
+        raw_no_mm = [True, True, True, False, False, False, True, True, False, False, True, True, True, False]
+        steps = [
+            mvo.VoStep(t=t, segment_id=0, dx_px=0.0, dy_px=0.0, cum_x_px=0.0, cum_y_px=0.0, method="lk", state="locked", confidence=0.9, inliers=10, psr=0.0, dt=1.0)
+            for t in times
+        ]
+        classified = ra._classify_true_skydive_mask(steps, raw_no_mm, min_mid_skydive_sec=6.0)
+        assert classified is not None
+        # 段首 0..8s 仍为真跳伞
+        self.assertEqual(classified[:3], [True, True, True])
+        # 局中 21..22s 短遮挡不再误标为跳伞
+        self.assertEqual(classified[6:8], [False, False])
+        # 局中 26..35s 长无小地图仍标为跳伞
+        self.assertEqual(classified[10:13], [True, True, True])
+
+        # 验证 GPS 隧道估算：短空洞平滑补齐为 estimated，段首跳伞与超长空洞绝不强行编造
+        pts = [
+            {"t": 0.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "skydive", "minimap_conf": 0.0},
+            {"t": 10.0, "segment_id": 0, "minimap_xy": [0.40, 0.50], "minimap_state": "locked", "minimap_conf": 0.9},
+            {"t": 11.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "minimap_conf": 0.0},
+            {"t": 12.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "minimap_conf": 0.0},
+            {"t": 13.0, "segment_id": 0, "minimap_xy": [0.43, 0.53], "minimap_state": "locked", "minimap_conf": 0.9},
+            {"t": 35.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "minimap_conf": 0.0},
+            {"t": 50.0, "segment_id": 0, "minimap_xy": [0.70, 0.70], "minimap_state": "locked", "minimap_conf": 0.9},
+        ]
+        ra._bridge_gps_tunnel_estimates(pts)
+        # 段首跳伞保持 None
+        self.assertIsNone(pts[0]["minimap_xy"])
+        # 11s / 12s 被平滑估算为 estimated，不消失不断线
+        self.assertEqual(pts[2]["minimap_state"], "estimated")
+        self.assertEqual(pts[3]["minimap_state"], "estimated")
+        self.assertAlmostEqual(pts[2]["minimap_xy"][0], 0.41, delta=1e-4)
+        self.assertAlmostEqual(pts[3]["minimap_xy"][1], 0.52, delta=1e-4)
+        # 超过 15s (13..50s) 的真长空洞保持 lost 不乱猜
+        self.assertIsNone(pts[5]["minimap_xy"])
+        self.assertEqual(pts[5]["minimap_state"], "lost")
+
+    def test_pressure_defense_reset_swap_guards_and_3p_upgrade(self):
+        import replay_pressure as rp
+
+        # 验证护甲上限包络 瞬换甲 吃毒过滤 拉起零甲免疫 同人重复碎甲与三人L3自动升级
+        ticks = [
+            # 开局紫甲满状态
+            {"t": 10.0, "segment_id": 0, "self_hp": 100, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 15.0, "segment_id": 0, "self_hp": 100, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            # 吃毒过滤 有甲时仅掉白血绝不触发敌方承压
+            {"t": 16.0, "segment_id": 0, "self_hp": 90, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 17.5, "segment_id": 0, "self_hp": 80, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            # 第 1 波 本人碎甲后零点八秒瞬换满紫甲并在两秒半内保持稳态 -> L2 reset_success + armor_swap
+            {"t": 30.0, "segment_id": 0, "self_hp": 90, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 31.0, "segment_id": 0, "self_hp": 85, "self_shield": 0, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 31.8, "segment_id": 0, "self_hp": 85, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 33.0, "segment_id": 0, "self_hp": 85, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 35.0, "segment_id": 0, "self_hp": 85, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            # 第 2 波 本人反复碎甲两次 不应误升 L3 仍为 L2 且 rebreak_count == 1
+            {"t": 60.0, "segment_id": 0, "self_hp": 100, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 61.0, "segment_id": 0, "self_hp": 80, "self_shield": 0, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 64.0, "segment_id": 0, "self_hp": 80, "self_shield": 25, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 65.0, "segment_id": 0, "self_hp": 75, "self_shield": 0, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 71.0, "segment_id": 0, "self_hp": 80, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 74.0, "segment_id": 0, "self_hp": 80, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            # 第 3 波 本人与 mate1 双人碎甲 -> 自动解锁 L3 随后一起拉满重整
+            {"t": 100.0, "segment_id": 0, "self_hp": 100, "self_shield": 100, "mate1_hp": 100, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 101.0, "segment_id": 0, "self_hp": 85, "self_shield": 0, "mate1_hp": 90, "mate1_shield": 0, "mate1_state": "alive"},
+            {"t": 107.0, "segment_id": 0, "self_hp": 85, "self_shield": 100, "mate1_hp": 90, "mate1_shield": 100, "mate1_state": "alive"},
+            {"t": 110.0, "segment_id": 0, "self_hp": 85, "self_shield": 100, "mate1_hp": 90, "mate1_shield": 100, "mate1_state": "alive"},
+            # 第 4 波 队友拔线空槽不计减员 本人无互换先倒 -> L4_unanswered 随后拉起十二秒内零甲免疫
+            {"t": 140.0, "segment_id": 0, "self_hp": 100, "self_shield": 100, "mate1_hp": None, "mate1_shield": None, "mate1_state": None},
+            {"t": 141.0, "segment_id": 0, "self_hp": 60, "self_shield": 0, "mate1_hp": None, "mate1_shield": None, "mate1_state": None},
+            {"t": 143.0, "segment_id": 0, "self_hp": 0, "self_shield": 0, "self_state": "knocked", "mate1_hp": None, "mate1_shield": None, "mate1_state": None},
+            {"t": 150.0, "segment_id": 0, "self_hp": 30, "self_shield": 0, "self_state": "alive", "mate1_hp": None, "mate1_shield": None, "mate1_state": None},
+            {"t": 155.0, "segment_id": 0, "self_hp": 30, "self_shield": 0, "self_state": "alive", "mate1_hp": None, "mate1_shield": None, "mate1_state": None},
+            {"t": 180.0, "segment_id": 0, "self_hp": 100, "self_shield": 100, "self_state": "alive", "mate1_hp": None, "mate1_shield": None, "mate1_state": None},
+        ]
+        res = rp.solve_pressure_analytics(vitals_ticks=ticks, duration=180.0)
+        self.assertEqual(res["squad_vitals_scope"], "full_3p_shields")
+        self.assertNotIn("mate_shields_pending", res["known_blindspots"])
+        def_eps = [e for e in res["episodes"] if e["side"] == "defense"]
+        self.assertEqual(len(def_eps), 4)
+        # 波次 1 瞬换甲重整
+        self.assertEqual(def_eps[0]["peak_level"], "L2")
+        self.assertEqual(def_eps[0]["outcome"], "reset_success")
+        self.assertTrue(def_eps[0]["armor_swap"])
+        self.assertEqual(res["summary"]["armor_swaps"], 1)
+        # 波次 2 同人反复碎甲保持 L2
+        self.assertEqual(def_eps[1]["peak_level"], "L2")
+        self.assertEqual(def_eps[1]["rebreak_count"], 1)
+        # 波次 3 双人碎甲解锁 L3
+        self.assertEqual(def_eps[2]["peak_level"], "L3")
+        self.assertEqual(def_eps[2]["outcome"], "reset_success")
+        # 波次 4 无互换先倒且拉起零甲未误报新碎甲
+        self.assertEqual(def_eps[3]["peak_level"], "L4")
+        self.assertEqual(def_eps[3]["l4_subtype"], "L4_unanswered")
+
+        # 额外验证 五秒大电拉满不误判瞬换甲 短于三秒半的倒地扶起抖动不误判L4
+        bat_ticks = [
+            {"t": 10.0, "segment_id": 0, "self_hp": 100, "self_shield": 100},
+            {"t": 11.0, "segment_id": 0, "self_hp": 70, "self_shield": 0},
+            {"t": 15.0, "segment_id": 0, "self_hp": 70, "self_shield": 0},
+            {"t": 16.0, "segment_id": 0, "self_hp": 70, "self_shield": 100},
+            {"t": 19.0, "segment_id": 0, "self_hp": 70, "self_shield": 100},
+            {"t": 30.0, "segment_id": 0, "self_hp": 100, "self_shield": 100},
+            {"t": 31.0, "segment_id": 0, "self_hp": 100, "self_shield": 100},
+            {"t": 33.0, "segment_id": 0, "self_hp": 100, "self_shield": 100},
+        ]
+        flicker_evs = [
+            {"t": 30.5, "type": "knocked"},
+            {"t": 32.0, "type": "revived"},
+        ]
+        res_bat = rp.solve_pressure_analytics(vitals_ticks=bat_ticks, events=flicker_evs, duration=40.0)
+        self.assertEqual(res_bat["summary"]["armor_swaps"], 0)
+        self.assertNotIn("L4", res_bat["summary"]["defense_by_level"])
+
+        # 验证有蓝甲时血量为零的界面遮挡与单帧全队骤降弹回不误判减员
+        occ_ticks = [
+            {"t": 10.0, "segment_id": 0, "self_hp": 100, "self_shield": 75, "mate1_hp": 98, "mate2_hp": 98},
+            {"t": 11.0, "segment_id": 0, "self_hp": 0, "self_shield": 75, "mate1_hp": 0, "mate2_hp": 0},
+            {"t": 12.0, "segment_id": 0, "self_hp": 100, "self_shield": 75, "mate1_hp": 98, "mate2_hp": 98},
+            {"t": 20.0, "segment_id": 0, "self_hp": 100, "self_shield": 75, "mate1_hp": 98, "mate2_hp": 98},
+            {"t": 21.0, "segment_id": 0, "self_hp": 8, "self_shield": 75, "mate1_hp": 0, "mate2_hp": 0},
+            {"t": 22.0, "segment_id": 0, "self_hp": 100, "self_shield": 75, "mate1_hp": 98, "mate2_hp": 98},
+        ]
+        res_occ = rp.solve_pressure_analytics(vitals_ticks=occ_ticks, duration=30.0)
+        self.assertEqual(res_occ["episodes"], [])
+        self.assertEqual(res_occ["summary"]["defense_by_level"], {})
+
+    def test_continuous_telemetry_stabilization_no_flicker(self):
+        # 验证连续态补全 清除跳伞误报缩圈 负一秒每秒倒计时锁相 队伍人数不闪烁与朝向圆弧补全
+        samples = [
+            {"t": 0.0, "segment_id": 0, "minimap_state": "skydive", "ring_phase": 1, "ring_closing": True, "ring_clock_sec": 101},
+            {"t": 10.0, "segment_id": 0, "minimap_state": "locked", "ring_phase": None, "ring_closing": False, "ring_clock_sec": None, "squads_left": 18, "players_left": 52, "damage": 0, "heading_deg": 350.0},
+            {"t": 11.0, "segment_id": 0, "minimap_state": "locked", "ring_phase": 1, "ring_closing": False, "ring_clock_sec": 120, "squads_left": None, "players_left": None, "damage": None, "heading_deg": None},
+            {"t": 12.0, "segment_id": 0, "minimap_state": "locked", "ring_phase": None, "ring_closing": False, "ring_clock_sec": None, "squads_left": 20, "players_left": 52, "damage": 40, "heading_deg": 10.0},
+            {"t": 13.0, "segment_id": 0, "minimap_state": "locked", "ring_phase": 1, "ring_closing": False, "ring_clock_sec": 118, "squads_left": 18, "players_left": 51, "damage": None, "heading_deg": 12.0},
+            {"t": 14.0, "segment_id": 0, "minimap_state": "locked", "ring_phase": None, "ring_closing": False, "ring_clock_sec": None, "squads_left": None, "players_left": None, "damage": None, "heading_deg": 14.0},
+        ]
+        norm = ra.normalize_replay_payload({"sealed": True, "samples": samples})
+        out = norm["samples"]
+        # 跳伞误报缩圈已被清除
+        self.assertFalse(out[0]["ring_closing"])
+        self.assertIsNone(out[0]["ring_clock_sec"])
+        # 落地后圈号与倒计时严格按负一秒每秒补齐
+        self.assertEqual([s["ring_phase"] for s in out[1:]], [1, 1, 1, 1, 1])
+        self.assertEqual([s["ring_clock_sec"] for s in out[1:]], [121, 120, 119, 118, 117])
+        self.assertEqual(out[3]["ring_clock"], "01:59")
+        # 队伍人数单调保持 无空洞无单帧上跳毛刺
+        self.assertEqual([s["squads_left"] for s in out[1:]], [18, 18, 18, 18, 18])
+        self.assertEqual([s["players_left"] for s in out[1:]], [52, 52, 52, 51, 51])
+        # 伤害前向保持 朝向跨零度圆弧补全为 0 度
+        self.assertEqual(out[4]["damage"], 40)
+        self.assertAlmostEqual(out[2]["heading_deg"], 0.0, delta=0.2)
+
+    def test_pressure_offense_commit_poke_push_sync_and_counter_relief(self):
+        import replay_pressure as rp
+
+        # 构造三段进攻 1) 远程哨兵刷甲 poke 2) 中近距破甲并同步前压击倒 knock_push 3) L2承压下反打化解并重整 counter_relief
+        ticks = [
+            {"t": 100.0, "segment_id": 0, "self_hp": 100, "self_shield": 100},
+            {"t": 101.0, "segment_id": 0, "self_hp": 80, "self_shield": 0},
+            {"t": 107.0, "segment_id": 0, "self_hp": 85, "self_shield": 100},
+            {"t": 110.0, "segment_id": 0, "self_hp": 85, "self_shield": 100},
+            {"t": 130.0, "segment_id": 0, "self_hp": 100, "self_shield": 100},
+        ]
+        samples = [
+            {"t": 10.0, "segment_id": 0, "damage": 0, "minimap_xy": [0.40, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+            {"t": 11.0, "segment_id": 0, "damage": 88, "minimap_xy": [0.40, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+            {"t": 15.0, "segment_id": 0, "damage": 88, "minimap_xy": [0.401, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+            {"t": 50.0, "segment_id": 0, "damage": 88, "minimap_xy": [0.40, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+            {"t": 51.0, "segment_id": 0, "damage": 210, "minimap_xy": [0.405, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+            {"t": 54.0, "segment_id": 0, "damage": 268, "minimap_xy": [0.415, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+            {"t": 101.5, "segment_id": 0, "damage": 268, "minimap_xy": [0.42, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+            {"t": 102.5, "segment_id": 0, "damage": 368, "minimap_xy": [0.42, 0.50], "heading_deg": 90.0, "minimap_state": "locked"},
+        ]
+        fights = [
+            {"fight_id": 1, "segment_id": 0, "t_start": 10.5, "t_last": 11.5, "total_damage": 88, "kills_gained": 0, "primary_weapon": "sentinel"},
+            {"fight_id": 2, "segment_id": 0, "t_start": 50.5, "t_last": 54.5, "total_damage": 180, "kills_gained": 1, "primary_weapon": "r99"},
+            {"fight_id": 3, "segment_id": 0, "t_start": 101.8, "t_last": 103.0, "total_damage": 100, "kills_gained": 0, "primary_weapon": "flatline"},
+        ]
+        audio_events = [
+            {"t": 11.0, "type": "shield_crack"},
+            {"t": 51.0, "type": "shield_crack"},
+            {"t": 102.5, "type": "shield_crack"},
+        ]
+        events = [
+            {"t": 52.0, "type": "knock", "segment_id": 0},
+            {"t": 58.0, "type": "kill", "segment_id": 0},
+        ]
+        squad_spread = {
+            "points": [
+                {"t": 51.5, "segment_id": 0, "nearest_mate_m": 20.0, "mates_xy": [[0.40, 0.51]]},
+                {"t": 55.0, "segment_id": 0, "nearest_mate_m": 18.0, "mates_xy": [[0.412, 0.51]]},
+            ]
+        }
+        res = rp.solve_pressure_analytics(
+            vitals_ticks=ticks,
+            samples=samples,
+            fights=fights,
+            events=events,
+            audio_events=audio_events,
+            squad_spread=squad_spread,
+            map_span_meters=2000.0,
+            duration=130.0,
+        )
+        off_eps = [e for e in res["episodes"] if e["side"] == "offense"]
+        self.assertEqual(len(off_eps), 3)
+        # 波次 1 远程哨兵归 poke 不污染团战 commit 转化率
+        self.assertEqual(off_eps[0]["engagement_class"], "poke")
+        self.assertEqual(off_eps[0]["tactic_type"], "poke_pressure")
+        # 波次 2 团战击倒冲点 计算前压同步度与收割耗时
+        self.assertEqual(off_eps[1]["engagement_class"], "commit")
+        self.assertEqual(off_eps[1]["tactic_type"], "knock_push")
+        self.assertEqual(off_eps[1]["outcome"], "finished")
+        self.assertAlmostEqual(off_eps[1]["knock_to_finish_sec"], 6.0, delta=0.1)
+        self.assertIsNotNone(off_eps[1]["push_sync"])
+        self.assertGreater(off_eps[1]["push_sync"], 0.7)
+        # 波次 3 归入第 4 类抗压化解并与 L2 防守回合双向绑定
+        self.assertEqual(off_eps[2]["tactic_type"], "counter_relief")
+        self.assertEqual(off_eps[2]["outcome"], "relief_and_reset")
+        self.assertIsNotNone(off_eps[2]["triggered_by_defense_id"])
+        self.assertEqual(res["summary"]["offense_commit"]["O2_count"], 0)
+        self.assertEqual(res["summary"]["offense_commit"]["O3_count"], 1)
+        self.assertEqual(res["summary"]["counter_relief"]["counter_count"], 1)
+        self.assertEqual(res["summary"]["counter_relief"]["success_rate"], 1.0)
+
+    def test_champion_banner_fullmap_rejection_and_players_left_physical_guard(self):
+        import replay_vision.fullmap_anchor as fma
+
+        # 1) #006 捍卫者展示页顶部纯黑横幅必须被 is_fullmap_open 拦截
+        rng = np.random.default_rng(7)
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # 底部黑条加少量白字，中央有纹理（模拟捍卫者小队页）
+        frame[680:715, 220:420] = 220
+        frame[70:660, 280:1000] = rng.integers(35, 110, size=(590, 720, 3), dtype=np.uint8)
+        # 顶部 1%~6.2% 保持纯黑横幅
+        self.assertFalse(fma.is_fullmap_open(frame, bars=(0, 0, 0, 0)))
+
+        # 2) BR 人数物理守卫：19 队存活时单帧误读 players_left=3 不得锁死后续 26 人
+        raw_ticks = [
+            {"t": 5.0, "segment_id": 0, "squads_left": 19, "players_left": 55},
+            {"t": 20.0, "segment_id": 0, "squads_left": 19, "players_left": 54},
+            {"t": 35.0, "segment_id": 0, "squads_left": 19, "players_left": 3},   # 物理不可能
+            {"t": 200.0, "segment_id": 0, "squads_left": 14, "players_left": 38},
+            {"t": 205.0, "segment_id": 0, "squads_left": 14, "players_left": 37},
+            {"t": 400.0, "segment_id": 0, "squads_left": 9, "players_left": 26},
+            {"t": 405.0, "segment_id": 0, "squads_left": 9, "players_left": 26},
+        ]
+        payload = ra.build_replay_payload(
+            raw_ticks=raw_ticks,
+            segments=[{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 410.0}],
+        )
+        last_s = payload["samples"][-1]
+        self.assertEqual(last_s["squads_left"], 9)
+        self.assertEqual(last_s["players_left"], 26)
+
+    def test_ring_decisions_fight_formations_and_watch_event_collapse(self):
+        import panel_recordings as pr
+
+        # 1) 大圈 R1 未观测诚实标 False；R2 提前占位；R3 缩圈贴边；交火附客观阵型
+        payload = ra.normalize_replay_payload({
+            "schema_version": 1,
+            "sealed": True,
+            "match": {"map": "电力区域"},
+            "segments": [{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 400.0}],
+            "samples": [
+                # R1: 0..150s（无 safe_zone）
+                {"t": 50.0, "segment_id": 0, "ring_phase": 1, "ring_closing": False, "minimap_xy": [0.20, 0.20], "minimap_state": "locked", "heading_deg": 0.0},
+                {"t": 120.0, "segment_id": 0, "ring_phase": 1, "ring_closing": True, "minimap_xy": [0.40, 0.40], "minimap_state": "locked", "heading_deg": 0.0},
+                # R2: 160..280s（圆心 0.50, 0.50, r=0.15 -> 一直在圈内）
+                {"t": 170.0, "segment_id": 0, "ring_phase": 2, "ring_closing": False, "minimap_xy": [0.50, 0.50], "minimap_state": "locked", "heading_deg": 0.0},
+                {"t": 220.0, "segment_id": 0, "ring_phase": 2, "ring_closing": False, "minimap_xy": [0.52, 0.51], "minimap_state": "locked", "heading_deg": 0.0},
+                {"t": 260.0, "segment_id": 0, "ring_phase": 2, "ring_closing": True, "minimap_xy": [0.51, 0.52], "minimap_state": "locked", "heading_deg": 0.0},
+                # R3: 300..400s（圆心 0.70, 0.50, r=0.09 -> 等待期圈外，缩圈中进圈）
+                {"t": 310.0, "segment_id": 0, "ring_phase": 3, "ring_closing": False, "minimap_xy": [0.55, 0.50], "minimap_state": "locked", "heading_deg": 90.0},
+                {"t": 350.0, "segment_id": 0, "ring_phase": 3, "ring_closing": True, "minimap_xy": [0.58, 0.50], "minimap_state": "locked", "heading_deg": 90.0},
+                {"t": 385.0, "segment_id": 0, "ring_phase": 3, "ring_closing": True, "minimap_xy": [0.68, 0.50], "minimap_state": "locked", "heading_deg": 90.0},
+            ],
+            "fullmap_anchors": [
+                {"t": 170.0, "segment_id": 0, "player_xy": None, "safe_zone": {"cx": 0.50, "cy": 0.50, "r": 0.15, "round": 2, "source": "minimap_arc"}},
+                {"t": 305.0, "segment_id": 0, "player_xy": None, "safe_zone": {"cx": 0.70, "cy": 0.50, "r": 0.09, "round": 3, "source": "minimap_arc"}},
+            ],
+            "fights": [
+                {"fight_id": 1, "segment_id": 0, "t_start": 218.0, "t_last": 222.0, "total_damage": 180},
+                {"fight_id": 2, "segment_id": 0, "t_start": 348.0, "t_last": 352.0, "total_damage": 90},
+            ],
+            "squad_spread": {
+                "tracked_frames": 2,
+                "median_nearest_m": 22.0,
+                "points": [
+                    {"t": 220.0, "segment_id": 0, "nearest_mate_m": 20.0, "max_mate_m": 28.0, "tracked_mates": 2, "out_of_range_count": 0, "mates_xy": [[0.53, 0.51], [0.51, 0.52]]},
+                    {"t": 350.0, "segment_id": 0, "nearest_mate_m": 55.0, "max_mate_m": 55.0, "tracked_mates": 1, "out_of_range_count": 0, "mates_xy": [[0.58, 0.53]]},
+                ],
+            },
+        })
+        self.assertGreater(payload.get("map_span_meters") or 0, 2000.0)
+        rds = {d["round"]: d for d in payload["ring_decisions"]}
+        self.assertFalse(rds[1]["observed"])
+        self.assertEqual(rds[1]["tier"], "macro")
+        self.assertTrue(rds[2]["observed"])
+        self.assertEqual(rds[2]["enter_timing"], "提前占位")
+        self.assertEqual(rds[2]["fights_inside"], 1)
+        self.assertTrue(rds[3]["observed"])
+        self.assertEqual(rds[3]["enter_timing"], "缩圈贴边")
+        self.assertEqual(rds[3]["fights_outside"], 1)
+        # 交火阵型：波次 1 紧密抱团，波次 2 朝东 90° 而队友在正南 0.53 -> 侧翼展开
+        self.assertEqual(payload["fights"][0]["formation"]["label"], "紧密抱团")
+        self.assertEqual(payload["fights"][1]["formation"]["label"], "侧翼展开")
+
+        # 2) 播放页事件抖动折叠（不改动原始 events 列表）
+        raw_evs = [
+            {"kind": "knocked", "t": 100.0, "clock": "1:40", "label": "倒地", "css": "knocked"},
+            {"kind": "revived", "t": 102.0, "clock": "1:42", "label": "被扶起", "css": "revived"},
+            {"kind": "knocked", "t": 105.0, "clock": "1:45", "label": "倒地", "css": "knocked"},
+            {"kind": "revived", "t": 108.0, "clock": "1:48", "label": "被扶起", "css": "revived"},
+            {"kind": "kill", "t": 200.0, "clock": "3:20", "label": "击杀", "css": "kill"},
+        ]
+        collapsed = pr._collapse_watch_events(raw_evs)
+        self.assertEqual(len(collapsed), 2)
+        self.assertTrue(collapsed[0]["burst"])
+        self.assertIn("×4", collapsed[0]["label"])
+        self.assertEqual(collapsed[1]["kind"], "kill")
+
+    def test_compass_rotation_mode_import_and_212d3ce_vitals_3p_upgrade(self):
+        import minimap_vo as mvo
+        import inmatch_micro_hud as mh
+        import replay_pressure as rp
+        from replay_vision import compass
+
+        # 1) 验证 detect_minimap_rotation_mode 可直接导入 且 minimap_rotate=None 自动判别不抛 ImportError
+        self.assertTrue(callable(compass.detect_minimap_rotation_mode))
+        rng = np.random.default_rng(7)
+        base_mm = rng.integers(30, 180, size=(96, 96), dtype=np.uint8)
+        frames = [base_mm.copy() for _ in range(5)]
+        steps = mvo.estimate_trajectory_odometry(
+            frames,
+            [0.0, 1.0, 2.0, 3.0, 4.0],
+            [0, 0, 0, 0, 0],
+            headings_deg=[10.0, 40.0, 80.0, 120.0, 160.0],
+            minimap_rotate=None,
+        )
+        self.assertEqual(len(steps), 5)
+
+        # 2) 验证 212d3ce 同步后的 SquadVitalsTick 含全队五字段并自动解锁 full_3p_shields
+        ticks = [
+            mh.SquadVitalsTick(
+                t=10.0, segment_id=0, self_hp=100, self_shield=100, shield_tier=4,
+                mate1_hp=100, mate2_hp=100, valid=True,
+                self_state="alive", mate1_shield=100, mate2_shield=100,
+                mate1_state="alive", mate2_state="alive",
+            ),
+            mh.SquadVitalsTick(
+                t=11.0, segment_id=0, self_hp=80, self_shield=0, shield_tier=0,
+                mate1_hp=90, mate2_hp=100, valid=True,
+                self_state="alive", mate1_shield=0, mate2_shield=100,
+                mate1_state="alive", mate2_state="alive",
+            ),
+            mh.SquadVitalsTick(
+                t=12.0, segment_id=0, self_hp=80, self_shield=0, shield_tier=0,
+                mate1_hp=90, mate2_hp=100, valid=True,
+                self_state="alive", mate1_shield=0, mate2_shield=100,
+                mate1_state="alive", mate2_state="alive",
+            ),
+            mh.SquadVitalsTick(
+                t=16.0, segment_id=0, self_hp=80, self_shield=100, shield_tier=4,
+                mate1_hp=90, mate2_hp=100, valid=True,
+                self_state="alive", mate1_shield=100, mate2_shield=100,
+                mate1_state="alive", mate2_state="alive",
+            ),
+            mh.SquadVitalsTick(
+                t=19.0, segment_id=0, self_hp=80, self_shield=100, shield_tier=4,
+                mate1_hp=90, mate2_hp=100, valid=True,
+                self_state="alive", mate1_shield=100, mate2_shield=100,
+                mate1_state="alive", mate2_state="alive",
+            ),
+        ]
+        solved, breaks, _ = mh.solve_vitals_timeline(ticks)
+        self.assertEqual(len(solved), 5)
+        self.assertEqual(solved[1].mate1_shield, 0)
+        self.assertEqual(solved[1].mate1_state, "alive")
+        self.assertEqual(solved[1].self_state, "alive")
+        self.assertEqual(len(breaks), 1)
+        press = rp.solve_pressure_analytics(vitals_ticks=ticks, duration=30.0)
+        self.assertEqual(press["squad_vitals_scope"], "full_3p_shields")
+        self.assertIn("L3", press["summary"]["defense_by_level"])
+
+    def test_batch_queue_serial_execution_cancel_and_multi_match_report(self):
+        import threading
+        import time
+        import panel_recordings as pr
+        import replay_report as rr
+
+        # 1) 验证串行批量队列 去重与停止剩余队列保留已完成项
+        mgr = pr._ReplayAnalyzeManager()
+        gate = threading.Event()
+        orig_fn = ra.analyze_video_to_replay
+        ran: list[str] = []
+
+        def fake_analyze(path, **kwargs):
+            ran.append(path.stem)
+            if path.stem == "v1":
+                gate.wait(2.0)
+            return {
+                "sealed": True,
+                "analysis_revision": ra.ANALYSIS_REVISION,
+                "map_label": "电力区域",
+                "duration": 100.0,
+                "summary": {"final_damage": 500, "fights_count": 3, "has_trajectory": True},
+                "pressure": {"squad_vitals_scope": "full_3p_shields"},
+            }
+
+        ra.analyze_video_to_replay = fake_analyze
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p1, p2, p3 = Path(td) / "v1.mp4", Path(td) / "v2.mp4", Path(td) / "v3.mp4"
+                for p in (p1, p2, p3):
+                    p.write_bytes(b"")
+                items = [
+                    {"v": "2026-12/v1", "path": p1, "title": "局1", "weapon_holds": [], "base_dir": Path(td), "map_slug": None},
+                    {"v": "2026-12/v2", "path": p2, "title": "局2", "weapon_holds": [], "base_dir": Path(td), "map_slug": None},
+                    {"v": "2026-12/v3", "path": p3, "title": "局3", "weapon_holds": [], "base_dir": Path(td), "map_slug": None},
+                ]
+                ok, code, body = mgr.enqueue_batch(items)
+                self.assertTrue(ok)
+                self.assertEqual(code, 202)
+                self.assertEqual(body["total"], 3)
+                # 重复入队同一批应被去重
+                _, _, dup = mgr.enqueue_batch(items[:2])
+                self.assertEqual(dup["added"], 0)
+                # 停止剩余队列 仅放行正在运行的第 1 局
+                c_res = mgr.cancel_batch()
+                self.assertGreaterEqual(c_res["dropped"], 1)
+                gate.set()
+                deadline = time.monotonic() + 3.0
+                snap = mgr.batch_snapshot()
+                while snap["state"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    snap = mgr.batch_snapshot()
+                self.assertEqual(snap["state"], "cancelled")
+                self.assertEqual(snap["done_count"], 1)
+                self.assertEqual(ran, ["v1"])
+        finally:
+            ra.analyze_video_to_replay = orig_fn
+
+        # 2) 验证多局复盘聚合报告 筛选 导出与零本机路径泄漏
+        sample_payload = ra.normalize_replay_payload({
+            "schema_version": 1,
+            "analysis_revision": ra.ANALYSIS_REVISION,
+            "sealed": True,
+            "ended_at": "2026-12-30T21:00:00",
+            "map_slug": "e_district",
+            "map_label": "电力区域",
+            "match": {"map": "电力区域", "legend_zh": "动力小子"},
+            "duration": 420.0,
+            "segments": [{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 420.0}],
+            "samples": [
+                {"t": 60.0, "segment_id": 0, "damage": 200, "kills": 1, "ring_phase": 1, "ring_closing": False, "minimap_xy": [0.5, 0.5], "minimap_state": "locked", "heading_deg": 0.0},
+                {"t": 240.0, "segment_id": 0, "damage": 520, "kills": 2, "ring_phase": 3, "ring_closing": True, "minimap_xy": [0.52, 0.52], "minimap_state": "locked", "heading_deg": 90.0},
+            ],
+            "fullmap_anchors": [
+                {"t": 60.0, "segment_id": 0, "player_xy": [0.5, 0.5], "safe_zone": {"cx": 0.5, "cy": 0.5, "r": 0.25, "round": 1, "source": "minimap_arc"}},
+                {"t": 240.0, "segment_id": 0, "player_xy": [0.52, 0.52], "safe_zone": {"cx": 0.52, "cy": 0.52, "r": 0.09, "round": 3, "source": "minimap_arc"}},
+            ],
+            "fights": [
+                {"fight_id": 1, "segment_id": 0, "t_start": 58.0, "t_last": 64.0, "total_damage": 200, "damage_taken": 100, "kills_gained": 1},
+                {"fight_id": 2, "segment_id": 0, "t_start": 238.0, "t_last": 244.0, "total_damage": 320, "damage_taken": 160, "kills_gained": 1},
+            ],
+            "squad_spread": {
+                "tracked_frames": 2,
+                "median_nearest_m": 22.0,
+                "points": [
+                    {"t": 60.0, "segment_id": 0, "nearest_mate_m": 18.0, "max_mate_m": 25.0, "tracked_mates": 2, "out_of_range_count": 0, "mates_xy": [[0.51, 0.50]]},
+                    {"t": 240.0, "segment_id": 0, "nearest_mate_m": 55.0, "max_mate_m": 55.0, "tracked_mates": 1, "out_of_range_count": 0, "mates_xy": [[0.52, 0.55]]},
+                ],
+            },
+        })
+        sample_payload["pressure"]["squad_vitals_scope"] = "full_3p_shields"
+        entries = [{
+            "key": "video:2026-12/m1",
+            "source_kind": "video",
+            "video_id": "2026-12/m1",
+            "match_id": None,
+            "title": "动力小子",
+            "when": "12-30 21:00",
+            "sort_ts": "2026-12-30T21:00:00",
+            "map_slug": "e_district",
+            "map_label": "电力区域",
+            "legend": "动力小子",
+            "duration": 420.0,
+            "source": "offline_video",
+            "analysis_revision": ra.ANALYSIS_REVISION,
+            "vitals_scope": "full_3p_shields",
+            "has_trajectory": True,
+            "replay": sample_payload,
+        }]
+        rep = rr.build_multi_match_report(entries, limit=10)
+        self.assertEqual(rep["meta"]["match_count"], 1)
+        self.assertEqual(rep["meta"]["full_3p_count"], 1)
+        self.assertEqual(rep["overview"]["avg_damage"], 520)
+        self.assertEqual(rep["overview"]["overall_trade_ratio"], 2.0)
+        self.assertEqual(rep["ring_decisions"]["macro"]["total_rounds"], 1)
+        self.assertEqual(rep["ring_decisions"]["micro"]["total_rounds"], 1)
+        self.assertGreaterEqual(len(rep["formations"]), 2)
+        md_txt = rr.render_report_markdown(rep)
+        html_txt = rr.render_report_html(rep)
+        self.assertIn("Evo 多局复盘总览报告", md_txt)
+        self.assertIn("<!DOCTYPE html>", html_txt)
+        self.assertNotIn("C:\\Users", md_txt)
+        self.assertNotIn("C:\\Users", html_txt)
 
 
 if __name__ == "__main__":

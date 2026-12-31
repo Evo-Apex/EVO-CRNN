@@ -19,7 +19,7 @@ PACK_FIELD_PAGES = {"pack_title": ("chooser", "batch"), "pack_button": ("chooser
 def calibrate_pack_frame(frame, detector, *, detected=None, discovered_rois=None, bars=None, aspect=None,
                          existing_profile=None, refresh_fields=False) -> CalibrationProfile | None:
     """在有效画幅内回读实际像素框，保留同环境下已经验证过的开箱区域。"""
-    from pack_vision import is_pack_calibration_frame
+    from pack_vision import _pack_view, is_pack_calibration_frame
 
     from .anchors import detect_content_rect
 
@@ -27,7 +27,13 @@ def calibrate_pack_frame(frame, detector, *, detected=None, discovered_rois=None
         return None
     if detected is None:
         detector.last_discovered_rois.clear()
-        detected = detector._read_standard(frame, missing_title=True, missing_single=True)
+        view = _pack_view(frame, detector.cfg, bars=bars, aspect=aspect)
+        detected = detector._read_standard(view.frame, missing_title=True, missing_single=True)
+        if not view.identity and detector.last_discovered_rois:
+            detector.last_discovered_rois = {
+                name: view.to_frame_roi(roi, frame.shape)
+                for name, roi in detector.last_discovered_rois.items()
+            }
     rois = dict(detector.last_discovered_rois if discovered_rois is None else discovered_rois)
     if not is_pack_calibration_frame(detected, rois):
         return None
@@ -38,7 +44,7 @@ def calibrate_pack_frame(frame, detector, *, detected=None, discovered_rois=None
     else:
         bounds = bars_to_content_rect(size, bars)
     if detected.page in ("batch", "single"):
-        detector.discover_reward_rois(frame, detected, bounds, rois)
+        detector.discover_reward_rois(frame, detected, bounds, rois, bars=bars, aspect=aspect)
     fingerprint = packs_rule_fingerprint()
     existing = existing_profile
     if existing is not None and (not existing.verified or not matches_environment(
@@ -60,7 +66,7 @@ def calibrate_pack_frame(frame, detector, *, detected=None, discovered_rois=None
         x, y, w, h = roi
         if not (cx <= x < x + w <= cx + cw and cy <= y < y + h <= cy + ch):
             continue
-        if detector.verify_calibration_roi(frame, name, roi, detected):
+        if detector.verify_calibration_roi(frame, name, roi, detected, bars=bars, aspect=aspect):
             normalized = image_to_normalized(roi, size)
             if name == "pack_heirloom_label":
                 variants[detected.page] = list(normalized)

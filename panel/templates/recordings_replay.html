@@ -1,0 +1,1401 @@
+{% extends "base.html" %}
+{% block title %}对局复盘 · Evo{% endblock %}
+
+{# 独立对局复盘页 宽屏吸顶地图与可定制右侧分析流 支持长按拖拽换位 边缘缩放与录像双向同步 严守局内零泄漏 #}
+
+{% block content %}
+<div class="rpage" id="rpage"
+     data-token="{{ token }}"
+     data-latest-url="{{ url_for('recordings.replay_latest', t=token) }}"
+     data-by-match-url="{{ url_for('recordings.replay_by_match', t=token) }}"
+     data-video-replay-url="{{ url_for('recordings.replay_data', t=token) }}"
+     data-analyze-start-url="{{ url_for('recordings.replay_analyze_start') }}"
+     data-analyze-status-url="{{ url_for('recordings.replay_analyze_status', t=token) }}"
+     data-batch-start-url="{{ url_for('recordings.replay_batch_start') }}"
+     data-batch-status-url="{{ url_for('recordings.replay_batch_status', t=token) }}"
+     data-batch-cancel-url="{{ url_for('recordings.replay_batch_cancel') }}"
+     data-report-url="{{ url_for('recordings.replay_report_page') }}"
+     data-fixture-url="{{ url_for('recordings.replay_fixture', t=token) }}"
+     data-map-image-url="{{ url_for('recordings.replay_map_image', t=token, slug='__SLUG__') }}"
+     data-has-latest="{{ '1' if has_latest else '0' }}"
+     data-has-model="{{ '1' if has_model else '0' }}"
+     data-picked-fixture="{{ picked_fixture }}"
+     data-picked-match-id="{{ picked_match_id }}"
+     data-picked-video="{{ picked_video }}">
+
+  <header class="rpage-top">
+    <div class="rpage-top-left">
+      <a class="btn-text rec-back" href="{{ url_for('recordings.page') }}">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg>
+        录像
+      </a>
+      <div class="rpage-title">
+        <h2>对局复盘</h2>
+        <p class="note" id="rpage-meta">对局结束后自动保存，也可选择本机录像离线分析</p>
+      </div>
+    </div>
+
+    <div class="rpage-top-right">
+      {% if has_latest or local_recordings or picked_match_id %}
+      <div class="rpage-picker-wrap">
+        <select class="rpage-picker" id="rpage-picker" aria-label="选择要复盘的对局">
+          {% if picked_match_id %}
+          <option value="match:{{ picked_match_id }}">战绩 #{{ picked_match_id }} 复盘</option>
+          {% endif %}
+          {% if has_latest %}
+          <option value="latest">上一局对局</option>
+          {% endif %}
+          {% if local_recordings %}
+          <optgroup label="本机录像（{{ local_recordings | length }} 局）">
+            {% for r in local_recordings %}
+            <option value="video:{{ r.id }}">
+              {{ '✓ ' if r.analyzed else '○ ' }}{{ r.when }} · {{ r.title }}{% if r.map %} · {{ r.map }}{% endif %} · {{ r.clock }}{{ '' if r.analyzed else '（未分析）' }}
+            </option>
+            {% endfor %}
+          </optgroup>
+          {% endif %}
+        </select>
+      </div>
+      {% endif %}
+      <button type="button" class="btn rec-watch-soft-btn" id="rpage-reset-layout" hidden>重置布局</button>
+      {% if local_recordings and has_model %}
+      <button type="button" class="btn rec-watch-soft-btn" id="rpage-batch-open">批量分析<span class="rpage-batch-badge" id="rpage-batch-badge" hidden>0</span></button>
+      {% endif %}
+      <a class="btn rec-watch-soft-btn" id="rpage-report-link" href="{{ url_for('recordings.replay_report_page') }}">多局报告</a>
+      <a class="btn rec-watch-soft-btn" id="rpage-watch-link" href="#" hidden>观看录像</a>
+      <button type="button" class="btn rec-watch-soft-btn" id="rpage-reanalyze-btn" hidden>重新分析</button>
+    </div>
+  </header>
+
+  <section class="rpage-batch-bar" id="rpage-batch-bar" hidden aria-label="批量分析进度">
+    <div class="rpage-batch-bar-main">
+      <strong id="rpage-batch-bar-title">批量分析中</strong>
+      <progress id="rpage-batch-bar-prog" max="100" value="0"></progress>
+      <span class="note num" id="rpage-batch-bar-text" role="status" aria-live="polite"></span>
+    </div>
+    <div class="rpage-batch-bar-acts">
+      <button type="button" class="btn rec-watch-soft-btn" id="rpage-batch-bar-detail">查看队列</button>
+      <button type="button" class="btn rec-watch-soft-btn" id="rpage-batch-bar-cancel" hidden>停止剩余</button>
+      <a class="btn btn-primary" id="rpage-batch-bar-report" href="{{ url_for('recordings.replay_report_page') }}" hidden>查看多局报告</a>
+    </div>
+  </section>
+
+  <section class="card rpage-empty" id="rpage-empty"{% if has_latest or local_recordings or fixtures or picked_match_id %} hidden{% endif %}>
+    <p>暂时没有可查看的对局复盘。</p>
+    <p class="note">打完一局并回到大厅后，Evo 会自动保存上一局复盘；也可以在设置里开启录像后，在这里选择任意本机录像进行分析。</p>
+  </section>
+
+  <section class="card rpage-pending" id="rpage-pending" hidden aria-label="离线分析录像">
+    <div class="rpage-pending-head">
+      <div>
+        <h3 id="rpage-pending-title">未分析录像</h3>
+        <p class="note" id="rpage-pending-meta"></p>
+      </div>
+      <div class="rpage-pending-actions">
+        <a class="btn rec-watch-soft-btn" id="rpage-pending-watch" href="#" hidden>先看录像</a>
+        <button type="button" class="btn btn-primary" id="rpage-analyze-btn">开始分析这局</button>
+      </div>
+    </div>
+    <p class="note" id="rpage-pending-hint">完整离线分析会提取本局伤害、交火波次、移动轨迹、安全区与破甲音效，15 分钟录像大约需要 1–2 分钟；分析完成后会保存在本地，下次打开无需等待。</p>
+    <div class="rpage-pending-prog" id="rpage-pending-prog" hidden>
+      <progress id="rpage-pending-bar" max="100" value="0"></progress>
+      <span class="note" id="rpage-pending-status" role="status" aria-live="polite">正在准备分析…</span>
+    </div>
+    <p class="rpage-pending-err" id="rpage-pending-err" role="alert" hidden></p>
+  </section>
+
+  <section class="rpage-diag" id="rpage-diag" hidden aria-label="本局关键点">
+    <span class="rpage-diag-title">本局关键点</span>
+    <ul class="rpage-diag-list" role="list" id="rpage-diag-list"></ul>
+    <span class="note rpage-diag-hint">点击直达时刻</span>
+  </section>
+
+  <div class="rpage-workspace" id="rpage-workspace" hidden>
+    <div class="rpage-left" id="rpage-left" data-rlay-id="map_col">
+      <section class="card rpage-map-card">
+        <div class="rlay-mod-bar" data-rlay-zone="cols">
+          <span class="rlay-mod-k">战术地图</span>
+          <button type="button" class="rlay-grip" data-rlay-grip="cols" aria-label="拖动互换地图与分析栏左右位置 聚焦按 Alt 加左右方向键" title="按住拖动互换左右列 聚焦按 Alt+左右键">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="2.5" r="1.1"/><circle cx="8.5" cy="2.5" r="1.1"/><circle cx="3.5" cy="6" r="1.1"/><circle cx="8.5" cy="6" r="1.1"/><circle cx="3.5" cy="9.5" r="1.1"/><circle cx="8.5" cy="9.5" r="1.1"/></svg>
+          </button>
+        </div>
+        <div class="rpage-upgrade-bar" id="rpage-upgrade-bar" hidden>
+          <span class="note">当前仅包含旧版伤害数据，不含移动轨迹与安全区。</span>
+          <button type="button" class="btn rec-watch-soft-btn" id="rpage-upgrade-btn">补全轨迹分析</button>
+        </div>
+        <div id="rpage-map-host"></div>
+
+        <div class="rpage-player" role="region" aria-label="时间轴播放控制">
+          <button type="button" class="btn btn-primary rpage-play-btn" id="rpage-play" aria-label="播放或暂停">播放</button>
+          <div class="rpage-speeds" role="group" aria-label="回放倍速">
+            <button type="button" class="rpage-spd" data-speed="1" aria-pressed="false">1×</button>
+            <button type="button" class="rpage-spd" data-speed="2" aria-pressed="false">2×</button>
+            <button type="button" class="rpage-spd" data-speed="4" aria-pressed="false">4×</button>
+            <button type="button" class="rpage-spd" data-speed="8" aria-pressed="true">8×</button>
+            <button type="button" class="rpage-spd" data-speed="16" aria-pressed="false">16×</button>
+          </div>
+          <span class="rpage-clock num" id="rpage-clock">0:00 / 0:00</span>
+          <input type="range" class="rpage-scrub" id="rpage-scrub" min="0" max="100" step="any" value="0" aria-label="复盘时间进度">
+          <div class="rpage-segs" id="rpage-segs" hidden></div>
+        </div>
+      </section>
+    </div>
+
+    <div class="rlay-split-v" id="rpage-split-v" data-rlay-splitter role="separator" aria-orientation="vertical" aria-label="拖动调整地图与分析栏宽度 双击复原" tabindex="0" title="拖动调整宽度 双击复原"></div>
+
+    <div class="rpage-right" id="rpage-right" data-rlay-id="data_col">
+      <section class="card rpage-card-sec rpage-overview-card" data-rlay-id="overview">
+        <div class="rlay-mod-head" data-rlay-zone="cards">
+          <h3>本局总览</h3>
+          <button type="button" class="rlay-grip" data-rlay-grip="cards" aria-label="拖动调整本局总览顺序 聚焦按 Alt 加方向键" title="长按标题或拖动此处调序 聚焦按 Alt+上下键">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="2.5" r="1.1"/><circle cx="8.5" cy="2.5" r="1.1"/><circle cx="3.5" cy="6" r="1.1"/><circle cx="8.5" cy="6" r="1.1"/><circle cx="3.5" cy="9.5" r="1.1"/><circle cx="8.5" cy="9.5" r="1.1"/></svg>
+          </button>
+        </div>
+        <div class="rec-combat-stats" id="rpage-stats"></div>
+        <div class="rcpress-host" id="rpage-pressure" hidden></div>
+        <div class="rec-combat-chart-wrap rpage-chart-pane" id="rpage-chart-wrap">
+          <div id="rpage-chart-host"></div>
+          <div class="rlay-resize-h" id="rpage-chart-resize" role="separator" aria-orientation="horizontal" aria-label="拖动调整图表高度 双击复原" tabindex="0" title="拖动调整图表高度 双击复原"></div>
+        </div>
+        <div class="rec-combat-tags" id="rpage-tags"></div>
+      </section>
+
+      <section class="card rpage-card-sec" id="rpage-rings-sec" data-rlay-id="rings" hidden>
+        <div class="rlay-mod-head" data-rlay-zone="cards">
+          <h3><span>进圈节奏</span><span class="note">点选高亮该圈路线，再点恢复</span></h3>
+          <button type="button" class="rlay-grip" data-rlay-grip="cards" aria-label="拖动调整进圈节奏顺序 聚焦按 Alt 加方向键" title="长按标题或拖动此处调序 聚焦按 Alt+上下键">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="2.5" r="1.1"/><circle cx="8.5" cy="2.5" r="1.1"/><circle cx="3.5" cy="6" r="1.1"/><circle cx="8.5" cy="6" r="1.1"/><circle cx="3.5" cy="9.5" r="1.1"/><circle cx="8.5" cy="9.5" r="1.1"/></svg>
+          </button>
+        </div>
+        <div class="rpage-rings" id="rpage-rings"></div>
+      </section>
+
+      <section class="card rpage-card-sec rpage-details-card" id="rpage-details-sec" data-rlay-id="details">
+        <div class="rlay-mod-head rlay-mod-head-tabs" data-rlay-zone="cards">
+          <div class="rlay-tablist" role="tablist" focusgroup="tablist nomemory" aria-label="对局详情视图">
+            <button type="button" class="rlay-tab" role="tab" id="rpage-tab-fights" data-tab="fights" aria-selected="true" focusgroupstart>交火波次 <span class="rlay-tab-n num" id="rpage-tab-fights-n">0</span></button>
+            <button type="button" class="rlay-tab" role="tab" id="rpage-tab-events" data-tab="events" aria-selected="false">事件与音效 <span class="rlay-tab-n num" id="rpage-tab-events-n">0</span></button>
+          </div>
+          <span class="note rlay-tab-hint" id="rpage-tab-hint">点击跳转并在地图高亮</span>
+          <button type="button" class="rlay-grip" data-rlay-grip="cards" aria-label="拖动调整交火与事件顺序 聚焦按 Alt 加方向键" title="长按标题或拖动此处调序 聚焦按 Alt+上下键">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="2.5" r="1.1"/><circle cx="8.5" cy="2.5" r="1.1"/><circle cx="3.5" cy="6" r="1.1"/><circle cx="8.5" cy="6" r="1.1"/><circle cx="3.5" cy="9.5" r="1.1"/><circle cx="8.5" cy="9.5" r="1.1"/></svg>
+          </button>
+        </div>
+
+        <div class="rlay-panels">
+          <div role="tabpanel" aria-labelledby="rpage-tab-fights" data-tab-panel="fights" class="rlay-panel is-active">
+            <div class="rlay-panel-inner">
+              <ol class="rec-combat-fights rpage-fights-scroll" id="rpage-fights"></ol>
+            </div>
+          </div>
+          <div role="tabpanel" aria-labelledby="rpage-tab-events" data-tab-panel="events" class="rlay-panel" hidden="until-found">
+            <div class="rlay-panel-inner rpage-events-pane">
+              <p class="note rpage-ev-note">高频倒地与扶起已自动合并，点击跳转到对应时刻</p>
+              <ol class="rpage-events" id="rpage-events"></ol>
+              <div class="rpage-sub-block" id="rpage-audio-block" hidden>
+                <h4><span>音效标记</span><span class="note">破甲 / 缩圈提示</span></h4>
+                <ol class="rpage-events" id="rpage-audio-events"></ol>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="rlay-resize-h" id="rpage-details-resize" role="separator" aria-orientation="horizontal" aria-label="拖动调整列表区域高度 双击复原" tabindex="0" title="拖动调整列表高度 双击复原"></div>
+      </section>
+    </div>
+  </div>
+
+  {% if fixtures %}
+  <details class="rpage-dev-fixtures" id="rpage-dev-fixtures"{% if picked_fixture %} open{% endif %}>
+    <summary>开发测试样例（{{ fixtures | length }}）</summary>
+    <div class="rpage-dev-list" role="region" aria-label="开发测试样例切换">
+      {% for f in fixtures %}
+      <button type="button" class="rpage-src-btn" data-fixture-name="{{ f.name }}" aria-pressed="false">
+        <strong>{{ f.map_label }}{% if f.segments_count > 1 %} <span class="rpage-respawn-tag">有复活</span>{% endif %}</strong>
+        <span class="note num">伤害 {{ f.final_damage if f.final_damage is not none else '—' }} · {{ f.fights_count }} 波交火</span>
+      </button>
+      {% endfor %}
+    </div>
+  </details>
+  {% endif %}
+
+  {% if local_recordings and has_model %}
+  <dialog class="rpage-batch-dialog" id="rpage-batch-dialog" closedby="any" aria-labelledby="rpage-bd-title">
+    <div class="rpage-bd-head">
+      <h1 id="rpage-bd-title">批量离线分析</h1>
+      <form method="dialog"><button type="submit" class="btn-text" aria-label="关闭窗口">关闭</button></form>
+    </div>
+    <div class="rpage-bd-body">
+      <p class="note" id="rpage-bd-desc">单线程顺序分析所选录像，不卡界面也不争抢 CPU；关闭窗口后队列仍会在后台继续运行。</p>
+      <div class="rpage-bd-presets" role="group" aria-label="快捷筛选">
+        <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-pick-new">仅未分析</button>
+        <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-pick-up">未分析 + 可升级</button>
+        <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-pick-all">全选</button>
+        <button type="button" class="btn-text" id="rpage-bd-pick-none">清空</button>
+      </div>
+      <ul class="rpage-bd-list" id="rpage-bd-list" role="list"></ul>
+      <div id="rpage-bd-live" hidden>
+        <p class="note num" id="rpage-bd-live-note"></p>
+        <ul class="rpage-bd-results" id="rpage-bd-results" role="list"></ul>
+      </div>
+      <p class="rpage-pending-err" id="rpage-bd-err" role="alert" hidden></p>
+    </div>
+    <div class="rpage-bd-foot">
+      <span class="note num" id="rpage-bd-sel-count">已选 0 局</span>
+      <div class="rpage-batch-bar-acts">
+        <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-cancel" hidden>停止剩余队列</button>
+        <a class="btn rec-watch-soft-btn" id="rpage-bd-go-report" href="{{ url_for('recordings.replay_report_page') }}" hidden>查看多局报告</a>
+        <button type="button" class="btn btn-primary" id="rpage-bd-start" autofocus>开始批量分析</button>
+      </div>
+    </div>
+  </dialog>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='replay_tactical_map.js', v=asset_tag) }}"></script>
+<script src="{{ url_for('static', filename='replay_combat_chart.js', v=asset_tag) }}"></script>
+<script src="{{ url_for('static', filename='replay_layout_customizer.js', v=asset_tag) }}"></script>
+<script>
+(function () {
+  "use strict";
+  var root = document.getElementById("rpage");
+  if (!root || !window.EvoReplayMap) return;
+
+  var localRecs = {{ (local_recordings or []) | tojson }};
+  var recById = {};
+  for (var ri = 0; ri < localRecs.length; ri++) {
+    recById[localRecs[ri].id] = localRecs[ri];
+  }
+
+  var metaEl = document.getElementById("rpage-meta");
+  var pickerEl = document.getElementById("rpage-picker");
+  var watchLinkEl = document.getElementById("rpage-watch-link");
+  var reanalyzeBtn = document.getElementById("rpage-reanalyze-btn");
+  var emptyEl = document.getElementById("rpage-empty");
+  var pendingEl = document.getElementById("rpage-pending");
+  var pendingTitleEl = document.getElementById("rpage-pending-title");
+  var pendingMetaEl = document.getElementById("rpage-pending-meta");
+  var pendingWatchEl = document.getElementById("rpage-pending-watch");
+  var analyzeBtn = document.getElementById("rpage-analyze-btn");
+  var pendingProgEl = document.getElementById("rpage-pending-prog");
+  var pendingBarEl = document.getElementById("rpage-pending-bar");
+  var pendingStatusEl = document.getElementById("rpage-pending-status");
+  var pendingErrEl = document.getElementById("rpage-pending-err");
+  var upgradeBarEl = document.getElementById("rpage-upgrade-bar");
+  var upgradeBtn = document.getElementById("rpage-upgrade-btn");
+
+  var diagEl = document.getElementById("rpage-diag");
+  var diagListEl = document.getElementById("rpage-diag-list");
+  var wsEl = document.getElementById("rpage-workspace");
+  var mapHost = document.getElementById("rpage-map-host");
+  var chartHost = document.getElementById("rpage-chart-host");
+  var playBtn = document.getElementById("rpage-play");
+  var clockEl = document.getElementById("rpage-clock");
+  var scrubEl = document.getElementById("rpage-scrub");
+  var statsEl = document.getElementById("rpage-stats");
+  var pressureEl = document.getElementById("rpage-pressure");
+  var segsEl = document.getElementById("rpage-segs");
+  var tagsEl = document.getElementById("rpage-tags");
+  var ringsSecEl = document.getElementById("rpage-rings-sec");
+  var ringsEl = document.getElementById("rpage-rings");
+  var fightsEl = document.getElementById("rpage-fights");
+  var eventsEl = document.getElementById("rpage-events");
+  var audioBlockEl = document.getElementById("rpage-audio-block");
+  var audioEventsEl = document.getElementById("rpage-audio-events");
+  var tabFightsN = document.getElementById("rpage-tab-fights-n");
+  var tabEventsN = document.getElementById("rpage-tab-events-n");
+  var tabHintEl = document.getElementById("rpage-tab-hint");
+  var detailsSecEl = document.getElementById("rpage-details-sec");
+  var resetLayoutBtn = document.getElementById("rpage-reset-layout");
+  var leftColEl = document.getElementById("rpage-left");
+  var rightColEl = document.getElementById("rpage-right");
+  var splitVEl = document.getElementById("rpage-split-v");
+  var chartWrapEl = document.getElementById("rpage-chart-wrap");
+  var chartResizeEl = document.getElementById("rpage-chart-resize");
+  var detailsResizeEl = document.getElementById("rpage-details-resize");
+  var speedBtns = Array.prototype.slice.call(root.querySelectorAll(".rpage-spd"));
+  var fixtureBtns = Array.prototype.slice.call(root.querySelectorAll("[data-fixture-name]"));
+
+  var fmtClock = window.EvoReplayMap.fmtClock;
+  var hasModel = root.dataset.hasModel === "1";
+  var EVENT_ZH = {
+    kill: "击杀", knock: "击倒", assist: "助攻", assist_knock: "助攻击倒",
+    dead: "成盒", respawned: "复活", champion: "冠军", knocked: "倒地", revived: "被扶起"
+  };
+  var AUDIO_META = {
+    shield_crack: { label: "破甲" },
+    shield_heal: { label: "拉电" },
+    ring_alert: { label: "缩圈提示" }
+  };
+
+  var replay = null;
+  var duration = 0;
+  var curT = 0;
+  var playing = false;
+  var speed = 8;
+  var lastFrameMs = 0;
+  var rafId = 0;
+  var fightBtnRefs = [];
+  var lastActiveFightId = null;
+  var currentVideoId = null;
+  var pollTimer = 0;
+
+  var mapWidget = window.EvoReplayMap.mount(mapHost, {
+    mapImageUrlTemplate: root.dataset.mapImageUrl,
+    legendCatalog: {{ (legend_catalog or {}) | tojson }},
+    onSeek: function (t) { seekTo(t); }
+  });
+
+  var chartWidget = window.EvoReplayCombatChart
+    ? window.EvoReplayCombatChart.mount(chartHost, { onSeek: function (t) { seekTo(t); } })
+    : null;
+
+  if (window.EvoReplayLayout) {
+    window.EvoReplayLayout.initTabs(detailsSecEl, {
+      onChange: function (tabKey) {
+        if (tabHintEl) {
+          tabHintEl.textContent = tabKey === "events" ? "点击事件跳转对应时刻" : "点击跳转并在地图高亮";
+        }
+      }
+    });
+    window.EvoReplayLayout.initCustomizer({
+      storageKey: "evo-replay-layout-v1",
+      scopeEl: root,
+      resetBtn: resetLayoutBtn,
+      groups: [
+        { id: "cols", container: wsEl, axis: "x", swapClass: "is-cols-swapped", preserveSplitters: true },
+        { id: "cards", container: rightColEl, axis: "y" }
+      ],
+      resizers: [
+        {
+          id: "splitV",
+          handle: splitVEl,
+          axis: "x",
+          targetVar: "--rpage-left-w",
+          min: 340,
+          max: 760,
+          defaultVal: 490,
+          isInverted: function () { return root.classList.contains("is-cols-swapped"); },
+          measure: function () { return leftColEl ? leftColEl.getBoundingClientRect().width : 490; }
+        },
+        {
+          id: "chartH",
+          handle: chartResizeEl,
+          axis: "y",
+          targetEl: chartHost,
+          targetVar: "--rcchart-plot-h",
+          min: 118,
+          max: 290,
+          defaultVal: 138,
+          measure: function () { return chartWrapEl ? Math.max(118, chartWrapEl.getBoundingClientRect().height - 46) : 138; },
+          onResize: function () { if (chartWidget && chartWidget.redraw) chartWidget.redraw(); }
+        },
+        {
+          id: "detailsH",
+          handle: detailsResizeEl,
+          axis: "y",
+          targetEl: detailsSecEl,
+          targetVar: "--rpage-list-h",
+          min: 180,
+          max: 620,
+          defaultVal: 360,
+          measure: function () { return fightsEl ? Math.max(180, fightsEl.getBoundingClientRect().height) : 360; }
+        }
+      ]
+    });
+  }
+
+  function stopPoll() {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = 0;
+    }
+  }
+
+  function makeChip(text, cls) {
+    var span = document.createElement("span");
+    span.className = "rec-fchip" + (cls ? " " + cls : "");
+    span.textContent = text;
+    return span;
+  }
+
+  function updateWatchHref() {
+    if (!watchLinkEl) return;
+    if (!currentVideoId || !recById[currentVideoId]) {
+      watchLinkEl.hidden = true;
+      return;
+    }
+    var base = recById[currentVideoId].watch_url;
+    var sep = base.indexOf("?") === -1 ? "?" : "&";
+    watchLinkEl.href = curT > 1 ? base + sep + "t=" + Math.floor(curT) : base;
+    watchLinkEl.hidden = false;
+  }
+
+  function setPlaying(on) {
+    playing = Boolean(on);
+    playBtn.textContent = playing ? "暂停" : "播放";
+    if (playing) {
+      if (curT >= duration - 0.1) curT = 0;
+      lastFrameMs = performance.now();
+      if (!rafId) rafId = requestAnimationFrame(tick);
+    } else if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+
+  function tick(now) {
+    rafId = 0;
+    if (!playing || !replay) return;
+    var dt = Math.min(0.1, Math.max(0, (now - lastFrameMs) / 1000));
+    lastFrameMs = now;
+    curT += dt * speed;
+    if (curT >= duration) {
+      curT = duration;
+      syncTimeUI(true);
+      setPlaying(false);
+      return;
+    }
+    syncTimeUI(true);
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function seekTo(t) {
+    curT = Math.max(0, Math.min(duration || 0, Number(t) || 0));
+    syncTimeUI();
+  }
+
+  var lastClockStr = "";
+  function syncTimeUI(immediate) {
+    scrubEl.value = String(curT);
+    var nextClk = fmtClock(curT) + " / " + fmtClock(duration);
+    if (nextClk !== lastClockStr) {
+      lastClockStr = nextClk;
+      clockEl.textContent = nextClk;
+      updateWatchHref();
+    }
+    if (mapWidget) mapWidget.setTime(curT, Boolean(immediate));
+    if (chartWidget) chartWidget.setTime(curT);
+    syncActiveFightCard();
+  }
+
+  function syncActiveFightCard() {
+    if (!fightBtnRefs.length) return;
+    var activeId = null;
+    for (var i = 0; i < fightBtnRefs.length; i++) {
+      var ref = fightBtnRefs[i];
+      if (curT >= ref.t0 - 1.5 && curT <= ref.t1 + 2.5) {
+        activeId = ref.id;
+        break;
+      }
+    }
+    if (activeId === lastActiveFightId) return;
+    lastActiveFightId = activeId;
+    for (var j = 0; j < fightBtnRefs.length; j++) {
+      var item = fightBtnRefs[j];
+      var isOn = activeId !== null && item.id === activeId;
+      item.btn.classList.toggle("is-active", isOn);
+      if (isOn) item.btn.setAttribute("aria-current", "true");
+      else item.btn.removeAttribute("aria-current");
+    }
+  }
+
+  function collapseEvents(rawEvents) {
+    var out = [];
+    var i = 0;
+    while (i < rawEvents.length) {
+      var ev = rawEvents[i];
+      var tp = ev.type || ev.kind || "other";
+      if (tp === "knocked" || tp === "revived") {
+        var j = i;
+        while (j + 1 < rawEvents.length) {
+          var nxt = rawEvents[j + 1];
+          var ntp = nxt.type || nxt.kind || "other";
+          if ((ntp === "knocked" || ntp === "revived") && (Number(nxt.t) - Number(rawEvents[j].t)) <= 20) {
+            j++;
+          } else {
+            break;
+          }
+        }
+        var count = j - i + 1;
+        if (count >= 3) {
+          var knocks = 0, revs = 0, detailLines = [];
+          for (var k = i; k <= j; k++) {
+            var ktp = rawEvents[k].type || rawEvents[k].kind;
+            if (ktp === "knocked") knocks++;
+            else if (ktp === "revived") revs++;
+            detailLines.push(fmtClock(rawEvents[k].t) + " " + (EVENT_ZH[ktp] || ktp));
+          }
+          var lbl = knocks && revs
+            ? "倒地 " + knocks + " / 扶起 " + revs
+            : (knocks ? "倒地 ×" + knocks : "被扶起 ×" + revs);
+          out.push({
+            burst: true,
+            t: Number(rawEvents[i].t) || 0,
+            tEnd: Number(rawEvents[j].t) || 0,
+            label: fmtClock(rawEvents[i].t) + "–" + fmtClock(rawEvents[j].t) + " · " + lbl,
+            title: detailLines.join(" → ")
+          });
+          i = j + 1;
+          continue;
+        }
+      }
+      out.push({
+        burst: false,
+        type: tp,
+        t: Number(ev.t) || 0,
+        label: fmtClock(ev.t) + " · " + (EVENT_ZH[tp] || tp)
+      });
+      i++;
+    }
+    return out;
+  }
+
+  function buildApexMetrics(data) {
+    var s = data.summary || {};
+    var dmgSub = "";
+    if (s.total_damage_taken != null && s.total_damage_taken > 0) {
+      dmgSub = "承伤 " + s.total_damage_taken + (s.overall_trade_ratio != null ? " · 换血 " + s.overall_trade_ratio + "×" : "");
+    }
+    var fightSub = s.avg_fight_damage != null ? "均伤 " + s.avg_fight_damage : "";
+    var kaSub = s.knocks_count ? "击倒 " + s.knocks_count + " 次" : "";
+    var metrics = [
+      { k: "总伤害", v: s.final_damage != null ? String(s.final_damage) : "—", sub: dmgSub },
+      { k: "交火波次", v: String(s.fights_count || 0) + " 波", sub: fightSub },
+      { k: "单波最高", v: s.max_fight_damage ? String(s.max_fight_damage) : "—", sub: "" },
+      { k: "击杀 / 助攻", v: (s.final_kills != null ? s.final_kills : "—") + " / " + (s.final_assists != null ? s.final_assists : "—"), sub: kaSub }
+    ];
+    var cracks = Number(s.enemy_shield_cracks) || 0;
+    var breaks = s.self_shield_breaks != null ? Number(s.self_shield_breaks) : null;
+    if (cracks > 0 || (breaks !== null && breaks > 0)) {
+      metrics.push({
+        k: "敌方破甲 / 自身碎甲",
+        v: String(cracks) + " / " + (breaks !== null ? String(breaks) : "—"),
+        sub: ""
+      });
+    }
+    if (data.squad_spread && data.squad_spread.median_nearest_m != null) {
+      metrics.push({ k: "最近队友距离", v: String(data.squad_spread.median_nearest_m) + " m", sub: "中位值" });
+    }
+    return metrics;
+  }
+
+  function refreshPickerOption(vid, analyzed) {
+    var rec = recById[vid];
+    if (!rec || !pickerEl) return;
+    rec.analyzed = analyzed;
+    var val = "video:" + vid;
+    for (var i = 0; i < pickerEl.options.length; i++) {
+      if (pickerEl.options[i].value === val) {
+        pickerEl.options[i].textContent =
+          (analyzed ? "✓ " : "○ ") + rec.when + " · " + rec.title + (rec.map ? " · " + rec.map : "") + " · " + rec.clock + (analyzed ? "" : "（未分析）");
+        break;
+      }
+    }
+  }
+
+  function showPendingVideo(vid) {
+    setPlaying(false);
+    replay = null;
+    currentVideoId = vid;
+    var rec = recById[vid];
+    emptyEl.hidden = true;
+    wsEl.hidden = true;
+    diagEl.hidden = true;
+    pendingEl.hidden = false;
+    pendingErrEl.hidden = true;
+    if (reanalyzeBtn) reanalyzeBtn.hidden = true;
+    updateWatchHref();
+
+    if (rec) {
+      pendingTitleEl.textContent = rec.title + (rec.map ? " · " + rec.map : "");
+      var parts = [];
+      if (rec.mode) parts.push(rec.mode);
+      parts.push(rec.when, rec.clock, rec.size_text);
+      if (rec.placement) parts.push("第 " + rec.placement + " 名");
+      if (rec.kills != null) parts.push("击杀 " + rec.kills);
+      if (rec.damage != null) parts.push("伤害 " + rec.damage);
+      pendingMetaEl.textContent = parts.join(" · ");
+      metaEl.textContent = parts.slice(0, 3).join(" · ") + " · 尚未分析";
+      pendingWatchEl.href = rec.watch_url;
+      pendingWatchEl.hidden = false;
+    }
+    analyzeBtn.disabled = !hasModel;
+    analyzeBtn.textContent = hasModel ? "开始分析这局" : "未检测到模型";
+    pendingProgEl.hidden = true;
+    pollAnalyzeStatus(vid, true);
+  }
+
+  function startAnalysisFor(vid) {
+    if (!vid || !hasModel) return;
+    stopPoll();
+    pendingErrEl.hidden = true;
+    pendingEl.hidden = false;
+    wsEl.hidden = true;
+    diagEl.hidden = true;
+    analyzeBtn.disabled = true;
+    analyzeBtn.textContent = "分析中…";
+    pendingProgEl.hidden = false;
+    pendingBarEl.value = 5;
+    pendingStatusEl.textContent = "正在启动离线分析…";
+
+    var form = new FormData();
+    form.append("token", root.dataset.token || "");
+    form.append("v", vid);
+    fetch(root.dataset.analyzeStartUrl, { method: "POST", body: form, credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok && res.state === "running") {
+          pendingBarEl.value = Number(res.pct) || 5;
+          pendingStatusEl.textContent = res.label || "正在分析…";
+          pollTimer = setTimeout(function () { pollAnalyzeStatus(vid, false); }, 1200);
+        } else {
+          pendingProgEl.hidden = true;
+          analyzeBtn.disabled = false;
+          analyzeBtn.textContent = "开始分析这局";
+          pendingErrEl.textContent = (res && res.error) || "无法启动分析任务。";
+          pendingErrEl.hidden = false;
+        }
+      })
+      .catch(function () {
+        pendingProgEl.hidden = true;
+        analyzeBtn.disabled = false;
+        analyzeBtn.textContent = "开始分析这局";
+        pendingErrEl.textContent = "请求失败，请稍后重试。";
+        pendingErrEl.hidden = false;
+      });
+  }
+
+  function pollAnalyzeStatus(vid, silentIdle) {
+    stopPoll();
+    fetch(root.dataset.analyzeStatusUrl + "&v=" + encodeURIComponent(vid), { credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok || currentVideoId !== vid) return;
+        if (res.state === "running") {
+          pendingEl.hidden = false;
+          wsEl.hidden = true;
+          pendingProgEl.hidden = false;
+          analyzeBtn.disabled = true;
+          analyzeBtn.textContent = "分析中…";
+          pendingBarEl.value = Number(res.pct) || 5;
+          pendingStatusEl.textContent = (res.label || "正在分析…") + (res.elapsed_s != null ? "（已用 " + Math.round(res.elapsed_s) + " 秒）" : "");
+          pollTimer = setTimeout(function () { pollAnalyzeStatus(vid, false); }, 1500);
+        } else if (res.state === "done" && res.replay) {
+          refreshPickerOption(vid, true);
+          renderReplay(res.replay, vid);
+        } else if (res.state === "error" && !silentIdle) {
+          pendingProgEl.hidden = true;
+          analyzeBtn.disabled = false;
+          analyzeBtn.textContent = "重新尝试";
+          pendingErrEl.textContent = res.error || "离线分析失败。";
+          pendingErrEl.hidden = false;
+        } else if (res.state === "busy_other") {
+          pendingErrEl.textContent = "后台正在分析：" + (res.busy_title || "另一局录像") + "（" + (res.pct || 0) + "%），完成后可再开始。";
+          pendingErrEl.hidden = false;
+        }
+      })
+      .catch(function () {
+        if (!silentIdle) pollTimer = setTimeout(function () { pollAnalyzeStatus(vid, false); }, 2500);
+      });
+  }
+
+  function renderReplay(data, videoId) {
+    setPlaying(false);
+    stopPoll();
+    replay = data;
+    currentVideoId = videoId || null;
+    duration = Number(data.duration) || 0;
+    if (!duration && data.samples && data.samples.length) {
+      duration = Number(data.samples[data.samples.length - 1].t) || 0;
+    }
+    curT = 0;
+    scrubEl.max = String(Math.max(1, duration));
+    scrubEl.value = "0";
+
+    emptyEl.hidden = true;
+    pendingEl.hidden = true;
+    wsEl.hidden = false;
+
+    var rec = currentVideoId ? recById[currentVideoId] : null;
+    var matchMeta = data.match || {};
+    var s = data.summary || {};
+    var metaParts = [];
+    if (rec && rec.mode) metaParts.push(rec.mode);
+    if (data.map_label) metaParts.push(data.map_label);
+    var legName = (rec && rec.legend) || matchMeta.legend_zh || matchMeta.legend || "";
+    if (legName) metaParts.push(legName);
+    if (rec && rec.when) metaParts.push(rec.when);
+    metaParts.push("时长 " + fmtClock(duration));
+    metaEl.textContent = metaParts.join(" · ");
+
+    updateWatchHref();
+    if (reanalyzeBtn) reanalyzeBtn.hidden = !(currentVideoId && hasModel);
+    if (upgradeBarEl) upgradeBarEl.hidden = !(currentVideoId && hasModel && !s.has_trajectory);
+
+    statsEl.innerHTML = "";
+    var metrics = buildApexMetrics(data);
+    statsEl.dataset.count = String(metrics.length);
+    for (var i = 0; i < metrics.length; i++) {
+      var box = document.createElement("div");
+      box.className = "rec-combat-stat";
+      var k = document.createElement("span");
+      k.className = "rec-combat-k";
+      k.textContent = metrics[i].k;
+      var v = document.createElement("strong");
+      v.className = "rec-combat-v num";
+      v.textContent = metrics[i].v;
+      box.appendChild(k);
+      box.appendChild(v);
+      if (metrics[i].sub) {
+        var sub = document.createElement("span");
+        sub.className = "rec-combat-sub num";
+        sub.textContent = metrics[i].sub;
+        box.appendChild(sub);
+      }
+      statsEl.appendChild(box);
+    }
+
+    // 本局关键点
+    if (diagEl && diagListEl) {
+      diagListEl.innerHTML = "";
+      var diagTags = Array.isArray(data.death_diagnosis) ? data.death_diagnosis : [];
+      diagEl.hidden = !diagTags.length;
+      diagTags.forEach(function (dt) {
+        var liD = document.createElement("li");
+        var btnD = document.createElement("button");
+        btnD.type = "button";
+        var sev = dt.severity || "info";
+        btnD.className = "rpage-diag-cap is-" + sev;
+        var dot = document.createElement("span");
+        dot.className = "rpage-diag-dot";
+        dot.setAttribute("aria-hidden", "true");
+        var bodySpan = document.createElement("span");
+        bodySpan.className = "rpage-diag-body";
+        var lStrong = document.createElement("strong");
+        lStrong.textContent = dt.label || dt.kind || "";
+        var dSub = document.createElement("span");
+        dSub.className = "note";
+        dSub.textContent = (dt.detail || "") + (dt.t != null ? " · " + fmtClock(dt.t) : "");
+        bodySpan.appendChild(lStrong);
+        bodySpan.appendChild(dSub);
+        btnD.appendChild(dot);
+        btnD.appendChild(bodySpan);
+        btnD.addEventListener("click", function () {
+          if (dt.t != null) seekTo(Math.max(0, Number(dt.t) - 2));
+          if (dt.fight_id != null && mapWidget) mapWidget.focusFight(dt.fight_id);
+        });
+        liD.appendChild(btnD);
+        diagListEl.appendChild(liD);
+      });
+    }
+
+    // 阶段快捷跳转
+    var segs = data.segments || [];
+    segsEl.innerHTML = "";
+    if (segs.length > 1) {
+      segsEl.hidden = false;
+      for (var si = 0; si < segs.length; si++) {
+        (function (seg, idx) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "rpage-seg-pill";
+          var segName = idx === 0 ? "开局阶段" : (idx === 1 ? "复活后" : "第 " + idx + " 次复活");
+          btn.textContent = segName + " · " + fmtClock(seg.t_start) + "–" + fmtClock(seg.t_end);
+          btn.addEventListener("click", function () { seekTo(seg.t_start); });
+          segsEl.appendChild(btn);
+        })(segs[si], si);
+      }
+    } else {
+      segsEl.hidden = true;
+    }
+
+    tagsEl.innerHTML = "";
+    (data.combat_tags || []).forEach(function (tag) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "rec-combat-tag";
+      btn.textContent = tag.label + " · " + fmtClock(tag.t) + "（" + tag.detail + "）";
+      btn.addEventListener("click", function () { seekTo(Math.max(0, tag.t - 2)); });
+      tagsEl.appendChild(btn);
+    });
+
+    // 进圈节奏（大圈 R1–R2 / 小圈 R3–R6 对照，点选高亮单圈安全区与该阶段路线）
+    if (ringsSecEl && ringsEl) {
+      ringsEl.innerHTML = "";
+      var rDecs = Array.isArray(data.ring_decisions) ? data.ring_decisions : [];
+      var hasAnyObserved = rDecs.some(function (x) { return x && x.observed; });
+      ringsSecEl.hidden = !rDecs.length || !hasAnyObserved;
+      var ringBtnRefs = [];
+      rDecs.forEach(function (rd) {
+        if (!rd) return;
+        if (!rd.observed) {
+          var rowU = document.createElement("div");
+          rowU.className = "rpage-ring-unobs";
+          rowU.innerHTML =
+            '<span class="rpage-ring-head"><strong>R' + rd.round + " " + (rd.tier_label || "") + "</strong>" +
+            '<span class="rpage-ring-badge is-muted">未观测</span></span>' +
+            '<span class="note">' + (rd.reason || "缺少大地图或圈边画面") + "</span>";
+          ringsEl.appendChild(rowU);
+          return;
+        }
+        var btnR = document.createElement("button");
+        btnR.type = "button";
+        btnR.className = "rpage-ring-btn " + (rd.tier === "macro" ? "is-macro" : "is-micro");
+        btnR.setAttribute("aria-pressed", "false");
+        btnR.dataset.round = String(rd.round);
+
+        var headR = document.createElement("span");
+        headR.className = "rpage-ring-head";
+        var strongR = document.createElement("strong");
+        strongR.textContent = "R" + rd.round + " " + (rd.tier_label || (rd.round <= 2 ? "大圈" : "小圈"));
+        headR.appendChild(strongR);
+        if (rd.enter_timing) {
+          var badgeR = document.createElement("span");
+          var bCls = rd.enter_timing_key === "early_hold" ? "is-good"
+            : (rd.enter_timing_key === "outside_play" ? "is-bad" : (rd.enter_timing_key === "edge_rotate" ? "is-warn" : "is-info"));
+          badgeR.className = "rpage-ring-badge " + bCls;
+          badgeR.textContent = rd.enter_timing;
+          headR.appendChild(badgeR);
+        }
+        btnR.appendChild(headR);
+
+        var subPartsR = [];
+        if (rd.inside_ratio != null) subPartsR.push("圈内 " + Math.round(Number(rd.inside_ratio) * 100) + "%");
+        if (rd.median_edge_m != null) {
+          var em = Math.round(Number(rd.median_edge_m));
+          subPartsR.push(em >= 0 ? ("距边 " + em + "m") : ("圈外 " + Math.abs(em) + "m"));
+        }
+        var fTot = (Number(rd.fights_inside) || 0) + (Number(rd.fights_outside) || 0);
+        if (fTot > 0) {
+          subPartsR.push("交火 " + fTot + " 波（圈内 " + (rd.fights_inside || 0) + "）");
+        }
+        var subR = document.createElement("span");
+        subR.className = "note num";
+        subR.textContent = subPartsR.length ? subPartsR.join(" · ") : (fmtClock(rd.t_start) + "–" + fmtClock(rd.t_end));
+        btnR.appendChild(subR);
+
+        btnR.addEventListener("click", function () {
+          var activeR = mapWidget ? mapWidget.focusRound(rd.round) : null;
+          ringBtnRefs.forEach(function (b) {
+            b.setAttribute("aria-pressed", activeR === Number(b.dataset.round) ? "true" : "false");
+          });
+          if (activeR != null) {
+            seekTo(rd.enter_t != null ? Number(rd.enter_t) : Number(rd.t_start) || 0);
+          }
+        });
+        ringBtnRefs.push(btnR);
+        ringsEl.appendChild(btnR);
+      });
+    }
+
+    // 交火波次卡片
+    fightsEl.innerHTML = "";
+    fightBtnRefs = [];
+    lastActiveFightId = null;
+    var fights = data.fights || [];
+    if (!fights.length) {
+      var liE = document.createElement("li");
+      liE.className = "note";
+      liE.textContent = "本局未记录明显交火波次。";
+      fightsEl.appendChild(liE);
+    } else {
+      fights.forEach(function (fw) {
+        var li = document.createElement("li");
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "rec-combat-fight";
+
+        var top = document.createElement("div");
+        top.className = "rec-combat-fight-top";
+        var tSpan = document.createElement("span");
+        tSpan.className = "num rec-combat-fight-t";
+        tSpan.textContent = "交火 #" + fw.fight_id + " · " + fmtClock(fw.t_start) + "–" + fmtClock(fw.t_last);
+        top.appendChild(tSpan);
+        if (fw.kills_gained) top.appendChild(makeChip("击杀 +" + fw.kills_gained, "is-kill"));
+        btn.appendChild(top);
+
+        var chips = document.createElement("div");
+        chips.className = "rec-combat-fight-chips num";
+        chips.appendChild(makeChip("伤害 +" + (fw.total_damage || 0)));
+        if (fw.damage_taken != null && fw.damage_taken > 0) {
+          var tradeCls = (fw.total_damage || 0) >= fw.damage_taken ? "is-good" : "is-bad";
+          chips.appendChild(makeChip("换血 " + (fw.total_damage || 0) + ":" + fw.damage_taken, tradeCls));
+        }
+        if (fw.entry_shield != null) chips.appendChild(makeChip("起手甲 " + fw.entry_shield));
+        if (fw.formation && fw.formation.label) {
+          var fForm = fw.formation;
+          var formCls = fForm.kind === "tight" ? "is-good" : (fForm.kind === "spread" ? "is-bad" : "is-info");
+          var formTxt = fForm.label + (fForm.nearest_m != null ? " " + Math.round(Number(fForm.nearest_m)) + "m" : "");
+          chips.appendChild(makeChip(formTxt, formCls));
+        }
+        if (fw.defense_pressure && fw.defense_pressure.level) {
+          var dp = fw.defense_pressure;
+          var dpTxt = dp.level;
+          if (dp.l4_subtype === "L4_trade") dpTxt = "L4 互换";
+          else if (dp.l4_subtype === "L4_unanswered") dpTxt = "L4 先减员";
+          else if (dp.reset_sec != null) dpTxt = dp.level + " " + dp.reset_sec + "s 重整";
+          chips.appendChild(makeChip(dpTxt, dp.outcome === "reset_success" ? "is-good" : "is-bad"));
+          if (dp.armor_swap) chips.appendChild(makeChip("瞬换甲", "is-good"));
+        }
+        if (fw.offense_pressure && fw.offense_pressure.tactic_type === "counter_relief") {
+          var op = fw.offense_pressure;
+          var opLabel = op.outcome === "counter_reversal" ? "反打翻盘" : (op.outcome === "failed_dying_spray" ? "反打未化解" : "抗压化解");
+          chips.appendChild(makeChip(opLabel, op.outcome === "failed_dying_spray" ? "is-bad" : "is-teal"));
+        } else if (fw.offense_pressure && fw.offense_pressure.push_sync != null) {
+          chips.appendChild(makeChip("前压同步 " + Math.round(Number(fw.offense_pressure.push_sync) * 100) + "%", "is-info"));
+        }
+        if (fw.assists_gained) chips.appendChild(makeChip("助攻 +" + fw.assists_gained));
+        var wLabel = fw.primary_weapon_label || fw.primary_weapon;
+        if (wLabel) chips.appendChild(makeChip(wLabel));
+        btn.appendChild(chips);
+
+        btn.addEventListener("click", function () {
+          seekTo(Math.max(0, fw.t_start - 2));
+          if (mapWidget) mapWidget.focusFight(fw.fight_id);
+        });
+        fightBtnRefs.push({ id: fw.fight_id, t0: Number(fw.t_start) || 0, t1: Number(fw.t_last) || Number(fw.t_start) || 0, btn: btn });
+        li.appendChild(btn);
+        fightsEl.appendChild(li);
+      });
+    }
+
+    // 对局事件（高频倒地/扶起自动折叠合并）
+    eventsEl.innerHTML = "";
+    var evs = collapseEvents(data.events || []);
+    if (!evs.length) {
+      var liNo = document.createElement("li");
+      liNo.className = "note";
+      liNo.textContent = "本局暂无事件记录。";
+      eventsEl.appendChild(liNo);
+    } else {
+      evs.forEach(function (ev) {
+        var li = document.createElement("li");
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = ev.burst ? "rpage-ev-btn rpage-ev-burst" : ("rpage-ev-btn rpage-ev-" + ev.type);
+        btn.textContent = ev.label;
+        if (ev.title) btn.title = ev.title;
+        btn.addEventListener("click", function () { seekTo(Math.max(0, ev.t - 2)); });
+        li.appendChild(btn);
+        eventsEl.appendChild(li);
+      });
+    }
+
+    if (audioBlockEl && audioEventsEl) {
+      audioEventsEl.innerHTML = "";
+      var aEvsList = data.audio_events || [];
+      audioBlockEl.hidden = !aEvsList.length;
+      aEvsList.forEach(function (ae) {
+        var liA = document.createElement("li");
+        var btnA = document.createElement("button");
+        btnA.type = "button";
+        btnA.className = "rpage-ev-btn rpage-aev-" + (ae.type || "other");
+        var lbl = ae.label || (AUDIO_META[ae.type] && AUDIO_META[ae.type].label) || ae.type;
+        btnA.textContent = fmtClock(ae.t) + " · " + lbl;
+        btnA.addEventListener("click", function () { seekTo(Math.max(0, (Number(ae.t) || 0) - 1.5)); });
+        liA.appendChild(btnA);
+        audioEventsEl.appendChild(liA);
+      });
+    }
+
+    if (tabFightsN) tabFightsN.textContent = String(fights.length);
+    if (tabEventsN) tabEventsN.textContent = String(evs.length + ((data.audio_events && data.audio_events.length) || 0));
+
+    if (mapWidget) mapWidget.setReplay(data);
+    if (chartWidget) chartWidget.setReplay(data);
+    if (pressureEl && window.EvoReplayCombatChart && window.EvoReplayCombatChart.renderPressureSummary) {
+      window.EvoReplayCombatChart.renderPressureSummary(pressureEl, data);
+    }
+    syncTimeUI();
+  }
+
+  function clearFixtureSelection() {
+    fixtureBtns.forEach(function (b) { b.setAttribute("aria-pressed", "false"); });
+  }
+
+  function loadSelection(val) {
+    if (!val) return;
+    clearFixtureSelection();
+    stopPoll();
+    if (val === "latest") {
+      fetch(root.dataset.latestUrl, { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (res) { if (res && res.ok && res.replay) renderReplay(res.replay, null); })
+        .catch(function () {});
+    } else if (val.indexOf("match:") === 0) {
+      var mid = val.slice(6);
+      fetch(root.dataset.byMatchUrl + "&match_id=" + encodeURIComponent(mid), { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (res) { if (res && res.ok && res.replay) renderReplay(res.replay, null); })
+        .catch(function () {});
+    } else if (val.indexOf("video:") === 0) {
+      var vid = val.slice(6);
+      fetch(root.dataset.videoReplayUrl + "&v=" + encodeURIComponent(vid), { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res && res.ok && res.replay) {
+            refreshPickerOption(vid, true);
+            renderReplay(res.replay, vid);
+          } else {
+            showPendingVideo(vid);
+          }
+        })
+        .catch(function () { showPendingVideo(vid); });
+    }
+  }
+
+  function loadFixture(btn) {
+    if (!btn) return;
+    fixtureBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+    fetch(root.dataset.fixtureUrl + "&name=" + encodeURIComponent(btn.dataset.fixtureName || ""), { credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (res) { if (res && res.ok && res.replay) renderReplay(res.replay, null); })
+      .catch(function () {});
+  }
+
+  playBtn.addEventListener("click", function () { setPlaying(!playing); });
+  scrubEl.addEventListener("input", function () {
+    setPlaying(false);
+    seekTo(parseFloat(scrubEl.value) || 0);
+  });
+  speedBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      speed = Number(btn.dataset.speed) || 8;
+      speedBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+    });
+  });
+  if (pickerEl) {
+    pickerEl.addEventListener("change", function () { loadSelection(pickerEl.value); });
+  }
+  if (analyzeBtn) {
+    analyzeBtn.addEventListener("click", function () { if (currentVideoId) startAnalysisFor(currentVideoId); });
+  }
+  if (reanalyzeBtn) {
+    reanalyzeBtn.addEventListener("click", function () { if (currentVideoId) startAnalysisFor(currentVideoId); });
+  }
+  if (upgradeBtn) {
+    upgradeBtn.addEventListener("click", function () { if (currentVideoId) startAnalysisFor(currentVideoId); });
+  }
+  fixtureBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () { loadFixture(btn); });
+  });
+  document.addEventListener("keydown", function (e) {
+    var active = document.activeElement;
+    if (active && (/INPUT|TEXTAREA|SELECT/.test(active.tagName) || active.closest('[role="toolbar"]'))) return;
+    if (e.code === "Space" && (!active || active.tagName !== "BUTTON")) {
+      e.preventDefault();
+      setPlaying(!playing);
+    } else if (e.key === "ArrowLeft" && replay) {
+      e.preventDefault();
+      seekTo(curT - (e.shiftKey ? 30 : 10));
+    } else if (e.key === "ArrowRight" && replay) {
+      e.preventDefault();
+      seekTo(curT + (e.shiftKey ? 30 : 10));
+    }
+  });
+  window.addEventListener("pagehide", function () {
+    stopPoll();
+    stopBatchPoll();
+  });
+
+  /* 串行批量分析队列弹窗与顶部后台进度条 */
+  var batchOpenBtn = document.getElementById("rpage-batch-open");
+  var batchBadgeEl = document.getElementById("rpage-batch-badge");
+  var batchBarEl = document.getElementById("rpage-batch-bar");
+  var batchBarTitle = document.getElementById("rpage-batch-bar-title");
+  var batchBarProg = document.getElementById("rpage-batch-bar-prog");
+  var batchBarText = document.getElementById("rpage-batch-bar-text");
+  var batchBarDetail = document.getElementById("rpage-batch-bar-detail");
+  var batchBarCancel = document.getElementById("rpage-batch-bar-cancel");
+  var batchBarReport = document.getElementById("rpage-batch-bar-report");
+  var batchDialog = document.getElementById("rpage-batch-dialog");
+  var bdListEl = document.getElementById("rpage-bd-list");
+  var bdLiveEl = document.getElementById("rpage-bd-live");
+  var bdLiveNote = document.getElementById("rpage-bd-live-note");
+  var bdResultsEl = document.getElementById("rpage-bd-results");
+  var bdErrEl = document.getElementById("rpage-bd-err");
+  var bdSelCountEl = document.getElementById("rpage-bd-sel-count");
+  var bdStartBtn = document.getElementById("rpage-bd-start");
+  var bdCancelBtn = document.getElementById("rpage-bd-cancel");
+  var bdGoReport = document.getElementById("rpage-bd-go-report");
+  var bdPickNew = document.getElementById("rpage-bd-pick-new");
+  var bdPickUp = document.getElementById("rpage-bd-pick-up");
+  var bdPickAll = document.getElementById("rpage-bd-pick-all");
+  var bdPickNone = document.getElementById("rpage-bd-pick-none");
+  var batchPollTimer = 0;
+  var batchFinishedIds = {};
+
+  function stopBatchPoll() {
+    if (batchPollTimer) {
+      clearTimeout(batchPollTimer);
+      batchPollTimer = 0;
+    }
+  }
+
+  function refreshBatchBadge() {
+    if (!batchBadgeEl) return;
+    var needCnt = 0;
+    for (var i = 0; i < localRecs.length; i++) {
+      if (!localRecs[i].analyzed || localRecs[i].needs_upgrade) needCnt++;
+    }
+    batchBadgeEl.textContent = String(needCnt);
+    batchBadgeEl.hidden = needCnt <= 0;
+  }
+
+  function updateBdSelCount() {
+    if (!bdListEl || !bdSelCountEl || !bdStartBtn) return;
+    var checks = bdListEl.querySelectorAll('input[type="checkbox"]:checked');
+    bdSelCountEl.textContent = "已选 " + checks.length + " 局";
+    bdStartBtn.disabled = checks.length === 0;
+  }
+
+  function renderBatchList() {
+    if (!bdListEl) return;
+    bdListEl.innerHTML = "";
+    var newCnt = 0;
+    var upCnt = 0;
+    for (var i = 0; i < localRecs.length; i++) {
+      var r = localRecs[i];
+      if (!r.analyzed) newCnt++;
+      if (!r.analyzed || r.needs_upgrade) upCnt++;
+      var li = document.createElement("li");
+      var lbl = document.createElement("label");
+      lbl.className = "rpage-bd-item";
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = r.id;
+      cb.checked = (!r.analyzed || Boolean(r.needs_upgrade));
+      cb.addEventListener("change", updateBdSelCount);
+      var info = document.createElement("span");
+      info.className = "rpage-bd-item-info";
+      var strong = document.createElement("strong");
+      strong.textContent = r.when + " · " + r.title + (r.map ? " · " + r.map : "");
+      var sub = document.createElement("span");
+      sub.className = "note num";
+      sub.textContent = r.clock + " · " + r.size_text + (r.needs_upgrade && r.upgrade_reason ? " · " + r.upgrade_reason : "");
+      info.appendChild(strong);
+      info.appendChild(sub);
+      var tag = document.createElement("span");
+      if (!r.analyzed) {
+        tag.className = "rpage-bd-tag is-new";
+        tag.textContent = "未分析";
+      } else if (r.needs_upgrade) {
+        tag.className = "rpage-bd-tag is-up";
+        tag.textContent = "可升级";
+      } else {
+        tag.className = "rpage-bd-tag is-ok";
+        tag.textContent = "已是最新";
+      }
+      lbl.appendChild(cb);
+      lbl.appendChild(info);
+      lbl.appendChild(tag);
+      li.appendChild(lbl);
+      bdListEl.appendChild(li);
+    }
+    if (bdPickNew) bdPickNew.textContent = "仅未分析（" + newCnt + "）";
+    if (bdPickUp) bdPickUp.textContent = "未分析 + 可升级（" + upCnt + "）";
+    if (bdPickAll) bdPickAll.textContent = "全选（" + localRecs.length + "）";
+    updateBdSelCount();
+  }
+
+  function setBatchSelection(predicate) {
+    if (!bdListEl) return;
+    var cbs = bdListEl.querySelectorAll('input[type="checkbox"]');
+    for (var i = 0; i < cbs.length; i++) {
+      var rec = recById[cbs[i].value];
+      cbs[i].checked = Boolean(rec && predicate(rec));
+    }
+    updateBdSelCount();
+  }
+
+  function applyBatchSnapshot(snap) {
+    if (!snap || !snap.ok) return;
+    var st = snap.state || "idle";
+    var total = Number(snap.total) || 0;
+    var fin = Number(snap.finished_count) || 0;
+    var doneCnt = Number(snap.done_count) || 0;
+    var failCnt = Number(snap.failed_count) || 0;
+    var cur = snap.current || null;
+    var results = Array.isArray(snap.results) ? snap.results : [];
+
+    for (var ri = 0; ri < results.length; ri++) {
+      var resItem = results[ri];
+      if (resItem.status === "done" && resItem.v && !batchFinishedIds[resItem.v]) {
+        batchFinishedIds[resItem.v] = true;
+        if (recById[resItem.v]) {
+          recById[resItem.v].analyzed = true;
+          recById[resItem.v].needs_upgrade = false;
+        }
+        refreshPickerOption(resItem.v, true);
+        if (currentVideoId === resItem.v) {
+          loadSelection("video:" + resItem.v);
+        }
+      }
+    }
+    refreshBatchBadge();
+
+    var isRunning = st === "running";
+    if (batchBarEl) {
+      batchBarEl.hidden = (st === "idle" && !results.length);
+      if (!batchBarEl.hidden) {
+        var curPct = cur ? (Number(cur.pct) || 0) : 0;
+        var overallPct = total > 0 ? Math.min(100, Math.round(((fin + (isRunning ? curPct / 100 : 0)) / total) * 100)) : 100;
+        batchBarProg.value = overallPct;
+        if (isRunning) {
+          batchBarTitle.textContent = "批量分析中（" + Math.min(total, fin + 1) + " / " + total + "）";
+          batchBarText.textContent = cur
+            ? (cur.title + " · " + (cur.label || "分析中") + " " + curPct + "%")
+            : "准备下一局…";
+        } else if (st === "cancelled") {
+          batchBarTitle.textContent = "批量队列已停止";
+          batchBarText.textContent = "已完成 " + doneCnt + " 局" + (failCnt ? " · 失败 " + failCnt + " 局" : "");
+        } else {
+          batchBarTitle.textContent = "批量分析完成";
+          batchBarText.textContent = "成功 " + doneCnt + " 局" + (failCnt ? " · 失败 " + failCnt + " 局" : "") + "，可直接查看多局报告";
+        }
+        if (batchBarCancel) batchBarCancel.hidden = !isRunning;
+        if (batchBarReport) batchBarReport.hidden = !(doneCnt > 0 && !isRunning);
+      }
+    }
+
+    if (bdLiveEl && bdResultsEl) {
+      var showLive = isRunning || results.length > 0;
+      bdLiveEl.hidden = !showLive;
+      if (bdLiveNote) {
+        bdLiveNote.textContent = isRunning
+          ? ("正在处理第 " + Math.min(total, fin + 1) + " / " + total + " 局" + (cur ? "：" + cur.title + "（" + (cur.pct || 0) + "%）" : ""))
+          : ("最近一次批量队列：完成 " + doneCnt + " 局" + (failCnt ? "，失败 " + failCnt + " 局" : ""));
+      }
+      bdResultsEl.innerHTML = "";
+      for (var j = 0; j < results.length; j++) {
+        var rj = results[j];
+        var liR = document.createElement("li");
+        var leftS = document.createElement("span");
+        leftS.textContent = (rj.status === "done" ? "✓ " : "× ") + rj.title + (rj.map ? " · " + rj.map : "");
+        var rightS = document.createElement("span");
+        rightS.className = "note num";
+        rightS.textContent = rj.status === "done"
+          ? ((rj.damage != null ? "伤害 " + rj.damage + " · " : "") + rj.elapsed_s + "s")
+          : (rj.error || "失败");
+        liR.appendChild(leftS);
+        liR.appendChild(rightS);
+        bdResultsEl.appendChild(liR);
+      }
+    }
+    if (bdCancelBtn) bdCancelBtn.hidden = !isRunning;
+    if (bdGoReport) bdGoReport.hidden = !(doneCnt > 0);
+    if (isRunning) {
+      stopBatchPoll();
+      batchPollTimer = setTimeout(pollBatchStatus, 1800);
+    }
+  }
+
+  function pollBatchStatus() {
+    if (!root.dataset.batchStatusUrl) return;
+    fetch(root.dataset.batchStatusUrl, { credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(applyBatchSnapshot)
+      .catch(function () {});
+  }
+
+  function cancelBatchQueue() {
+    var form = new FormData();
+    form.append("token", root.dataset.token || "");
+    fetch(root.dataset.batchCancelUrl, { method: "POST", body: form, credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(applyBatchSnapshot)
+      .catch(function () {});
+  }
+
+  if (batchDialog && !("closedBy" in HTMLDialogElement.prototype)) {
+    var bdPressedOut = false;
+    var isOutsideDialog = function (e) {
+      var rc = batchDialog.getBoundingClientRect();
+      return e.clientX < rc.left || e.clientX > rc.right || e.clientY < rc.top || e.clientY > rc.bottom;
+    };
+    batchDialog.addEventListener("pointerdown", function (e) { bdPressedOut = isOutsideDialog(e); });
+    batchDialog.addEventListener("pointerup", function (e) {
+      if (bdPressedOut && isOutsideDialog(e)) batchDialog.close();
+    });
+  }
+
+  if (batchOpenBtn && batchDialog) {
+    batchOpenBtn.addEventListener("click", function () {
+      if (bdErrEl) bdErrEl.hidden = true;
+      renderBatchList();
+      pollBatchStatus();
+      batchDialog.showModal();
+    });
+  }
+  if (batchBarDetail && batchDialog) {
+    batchBarDetail.addEventListener("click", function () {
+      renderBatchList();
+      pollBatchStatus();
+      batchDialog.showModal();
+    });
+  }
+  if (batchBarCancel) batchBarCancel.addEventListener("click", cancelBatchQueue);
+  if (bdCancelBtn) bdCancelBtn.addEventListener("click", cancelBatchQueue);
+  if (bdPickNew) bdPickNew.addEventListener("click", function () { setBatchSelection(function (r) { return !r.analyzed; }); });
+  if (bdPickUp) bdPickUp.addEventListener("click", function () { setBatchSelection(function (r) { return !r.analyzed || r.needs_upgrade; }); });
+  if (bdPickAll) bdPickAll.addEventListener("click", function () { setBatchSelection(function () { return true; }); });
+  if (bdPickNone) bdPickNone.addEventListener("click", function () { setBatchSelection(function () { return false; }); });
+  if (bdStartBtn) {
+    bdStartBtn.addEventListener("click", function () {
+      if (!bdListEl) return;
+      var checked = bdListEl.querySelectorAll('input[type="checkbox"]:checked');
+      if (!checked.length) return;
+      if (bdErrEl) bdErrEl.hidden = true;
+      var form = new FormData();
+      form.append("token", root.dataset.token || "");
+      form.append("mode", "selected");
+      for (var i = 0; i < checked.length; i++) {
+        form.append("v", checked[i].value);
+      }
+      bdStartBtn.disabled = true;
+      fetch(root.dataset.batchStartUrl, { method: "POST", body: form, credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          bdStartBtn.disabled = false;
+          if (res && res.ok) {
+            applyBatchSnapshot(res);
+          } else if (bdErrEl) {
+            bdErrEl.textContent = (res && res.error) || "无法启动批量队列。";
+            bdErrEl.hidden = false;
+          }
+        })
+        .catch(function () {
+          bdStartBtn.disabled = false;
+          if (bdErrEl) {
+            bdErrEl.textContent = "启动批量队列失败，请稍后重试。";
+            bdErrEl.hidden = false;
+          }
+        });
+    });
+  }
+  refreshBatchBadge();
+  pollBatchStatus();
+
+  // 初始化首选数据源：URL 指定 match_id > URL 指定 video > URL 指定 fixture > 选单首项（上一局或首条录像）> 开发样例
+  var pickedMatch = root.dataset.pickedMatchId;
+  var pickedVideo = root.dataset.pickedVideo;
+  var pickedFixture = root.dataset.pickedFixture;
+  if (pickedMatch && pickerEl) {
+    pickerEl.value = "match:" + pickedMatch;
+    loadSelection(pickerEl.value);
+  } else if (pickedVideo && pickerEl) {
+    pickerEl.value = "video:" + pickedVideo;
+    loadSelection(pickerEl.value);
+  } else if (pickedFixture) {
+    var fBtn = fixtureBtns.find(function (b) { return b.dataset.fixtureName === pickedFixture; });
+    if (fBtn) loadFixture(fBtn);
+  } else if (pickerEl && pickerEl.options.length) {
+    loadSelection(pickerEl.value);
+  } else if (fixtureBtns.length) {
+    loadFixture(fixtureBtns[0]);
+  }
+})();
+</script>
+{% endblock %}

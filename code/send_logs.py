@@ -5,7 +5,7 @@
 - 只存到本地（「导出日志文件」，/settings/save-logs，2026-12-10 用户要的）：同一个 build_zip 打包，存到桌面、
   在资源管理器里选中，不上传；文件名 EVOLogs-日期.zip（本地日期，纯 ASCII），同一天再导出是 -2、-3…，不覆盖。
 - 发什么（压缩包，build_zip）：
-  - evo_logs/：logs\\evo.log、logs\\packs.log 和两者的轮换备份，按写入顺序从新到旧排列（保留游戏名和 ID）；
+  - evo_logs/：logs\\evo.log、logs\\packs.log 和两者的轮换备份，按原写入顺序从旧到新排列（保留游戏名和 ID）；
     试录结果摘要写在 evo.log 里，一并带上，
     只把路径里的 Windows 用户名换成 ***（C:\\Users\\张三\\… → C:\\Users\\***\\…）
   - info.txt / info.json：Evo 版本、Windows 版本、显示器、显卡、Apex 视频设置里的分辨率、兼容性设置、
@@ -27,7 +27,6 @@
 import hashlib
 import io
 import json
-import logging
 import os
 import platform
 import re
@@ -42,14 +41,13 @@ from datetime import datetime
 from pathlib import Path
 
 import evo_usage
-import log_export
 import net_route
 import storage
 import telemetry
 import win_folders
 from paths import DATA_DIR, FROZEN, LOG_DIR
+from evo_log import EVO_LOGI, EVO_LOGW
 
-log = logging.getLogger("evo")
 
 LOGS_PATH = "/v1/logs"
 MAX_ZIP = 5 * 1024 * 1024  # 和服务器一样（logs.js 的 MAX_LOG_BYTES）
@@ -239,7 +237,7 @@ def render_info(info, files, obs_files=()):
     lines += [f"  {k} = {json.dumps(v, ensure_ascii=False)}" for k, v in evo["设置"].items()]
     lines.append("  日志：" + ("、".join(f"{name}（{size // 1024} KB）" for name, size in files) or "一个都没有"))
     if files:
-        lines.append("  每份 Evo 日志从新到旧排列，异常栈按原顺序保留。更早的记录见 .1、.2 等备份。")
+        lines.append("  每份 Evo 日志按写入顺序（从旧到新）排列，异常栈保持原顺序。更早的记录见 .1、.2 等备份。")
     lines.append("  内置 OBS 的日志：" + ("、".join(f"{name}（{size // 1024} KB）" for name, size in obs_files)
                                       or "没有（没开过录像，或者录制策略不是 Evo）"))
     usage = info.get("对局中 Evo 的占用")
@@ -274,8 +272,6 @@ def _snapshot(logs, obs_logs):
                 if not raw:
                     continue
             text = mask_user(raw.decode("utf-8", errors="replace"))
-            if folder:
-                text = log_export.newest_first(text)
             entries[name] = text.encode("utf-8")
     return entries
 
@@ -422,7 +418,7 @@ def send(note=""):
         entries = _snapshot(log_files(), obs_log_files())
         fp = _fingerprint(entries, note, info["Evo"]["设置"])
     except Exception as e:
-        log.warning("发送日志：打包出错（%s: %s）", type(e).__name__, e)
+        EVO_LOGW("send_logs", "发送日志：打包出错（%s: %s）", type(e).__name__, e)
         return {"ok": False, "error": f"打包出错（{type(e).__name__}）"}
     key = (target_url, fp)
     now = time.monotonic()
@@ -430,20 +426,20 @@ def send(note=""):
         entry = _LAST_SEND.get(key)
         cached = dict(entry) if entry and now - entry["ts"] < DEDUP_SECONDS else None
     if cached is not None:
-        log.info("发送日志：日志内容未变化，复用短码 %s（%d 个日志文件，压缩包 %d KB）",
+        EVO_LOGI("send_logs", "发送日志：日志内容未变化，复用短码 %s（%d 个日志文件，压缩包 %d KB）",
                  cached["code"], cached["files"], cached["kb"])
         return {"ok": True, "code": cached["code"], "files": cached["files"], "kb": cached["kb"], "reused": True}
     try:
         data, files = _pack(entries, info, note)
         del entries  # 上传等待期间不再占用整份日志的内存
     except Exception as e:  # 打包都不行（极少见）：说清楚，不让页面卡住
-        log.warning("发送日志：打包出错（%s: %s）", type(e).__name__, e)
+        EVO_LOGW("send_logs", "发送日志：打包出错（%s: %s）", type(e).__name__, e)
         return {"ok": False, "error": f"打包出错（{type(e).__name__}）"}
     kb = max(1, round(len(data) / 1024))
     try:
         code = upload(data)
     except SendError as e:
-        log.info("发送日志：没发出去（%s；%d 个日志文件，压缩包 %d KB）", e, len(files), kb)
+        EVO_LOGI("send_logs", "发送日志：没发出去（%s；%d 个日志文件，压缩包 %d KB）", e, len(files), kb)
         return {"ok": False, "error": str(e)}
     ts = time.monotonic()
     with _LAST_SEND_LOCK:
@@ -451,7 +447,7 @@ def send(note=""):
         for k in expired:
             del _LAST_SEND[k]
         _LAST_SEND[key] = {"ts": ts, "code": code, "files": len(files), "kb": kb}
-    log.info("发送日志：发出去了，短码 %s（%d 个日志文件，压缩包 %d KB%s）", code, len(files), kb,
+    EVO_LOGI("send_logs", "发送日志：发出去了，短码 %s（%d 个日志文件，压缩包 %d KB%s）", code, len(files), kb,
              "，带了问题描述" if (note or "").strip() else "")
     return {"ok": True, "code": code, "files": len(files), "kb": kb}
 
@@ -462,9 +458,9 @@ def save(note=""):
         data, files = build_zip(note)
         path = save_to_desktop(data)
     except OSError as e:
-        log.info("导出日志：存到桌面没成功（%s）", e)
+        EVO_LOGI("send_logs", "导出日志：存到桌面没成功（%s）", e)
         return {"ok": False, "error": f"存不了（{e.strerror or e}）"}
-    log.info("导出日志：存到了桌面（%s，%d 个日志文件，压缩包 %d KB）",
+    EVO_LOGI("send_logs", "导出日志：存到了桌面（%s，%d 个日志文件，压缩包 %d KB）",
              path.name, len(files), max(1, round(len(data) / 1024)))
     return {"ok": True, "path": str(path), "name": path.name}
 

@@ -37,6 +37,7 @@ import shutil
 import time
 
 import fake_game
+from _bootstrap import evo_log_list
 from fake_game import _TEMP, load, report, run_collect  # 要在项目代码之前导入
 import live_aspects
 from test_aspect import ASPECT_16_10, ROWS_16_10, S31_MATCHES, VIDEO_CONFIG, write_video_config
@@ -70,9 +71,9 @@ class ScriptGuess:
 class Steps:
     """一个 AspectWatcher 加上假时钟、假票：step(认出的画面, 排好的票, 在不在对局中, 这张之后过几秒)。"""
 
-    def __init__(self, log, clock, frame, **options):
-        self.log, self.clock, self.frame, self.guess = log, clock, frame, ScriptGuess()
-        self.watcher = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0], guess=self.guess, bars=None,
+    def __init__(self, clock, frame, **options):
+        self.clock, self.frame, self.guess = clock, frame, ScriptGuess()
+        self.watcher = game_aspect.AspectWatcher(clock=lambda: clock[0], guess=self.guess, bars=None,
                                                  **options)
 
     def step(self, screen=None, vote=None, in_match=False, seconds=1.0):
@@ -91,8 +92,8 @@ def rule_checks():
     folder.mkdir(exist_ok=True)
     record, memory = folder / screenshots.ASPECT_RECORD, folder / game_aspect.MEMORY_NAME
     write_video_config(1, 2560, 1440)  # 文件写 16:9
-    log, clock = [], [0.0]
-    one = Steps(log, clock, frame, record=record, memory=memory)
+    log, clock = evo_log_list(), [0.0]
+    one = Steps(clock, frame, record=record, memory=memory)
     step, guess = one.step, one.guess
 
     step()
@@ -153,7 +154,7 @@ def rule_checks():
         [c["log"] for c in saved] == said and [c["name"] for c in saved] == ["16:9", "16:10"]
         and saved[1]["aspect"] == 1.6 and saved[1]["shot"] == [2560, 1440] and saved[1]["bars"] is None)
 
-    two = Steps(log, clock, frame, memory=memory)  # 下次开 Evo
+    two = Steps(clock, frame, memory=memory)  # 下次开 Evo
     two.step()
     out[f"下次开 Evo 直接用记住的 16:10，不用再认（{log[-1]}）"] = (
         layout.game_aspect() == 1.6 and two.guess.calls == 0
@@ -174,26 +175,26 @@ def rule_checks():
     clock[0] += game_aspect.CHECK_SECONDS
     manual = [two.step(screen, (1.6, label)) for screen, label in
               (("lobby", LOBBY), ("lobby", LOBBY), ("lobby", LOBBY), ("match_start", START), ("summary", SUMMARY))]
-    warnings = [line for line in log if line.startswith("⚠")]
+    warnings = [line for line in log if "游戏画面比例：设置页手动选的是" in line]
     app_settings.set_value(game_aspect.SETTING_KEY, game_aspect.AUTO)
     out[f"设置页手动选 16:9：游戏画面是 16:10 也不换，日志只提醒一次（{warnings}）"] = (
         all(a == 16 / 9 for a in manual) and len(warnings) == 1
-        and warnings[0].startswith("⚠ 游戏画面比例：设置页手动选的是 16:9，可游戏画面看着是 16:10"))
+        and warnings[0].startswith("游戏画面比例：设置页手动选的是 16:9，可游戏画面看着是 16:10"))
     two.watcher.reset()
 
     VIDEO_CONFIG.unlink()  # 没有视频设置文件：看游戏画面认，认出来也记住
-    three = Steps(log, clock, frame, memory=memory)
+    three = Steps(clock, frame, memory=memory)
     for _ in range(4):
         three.step(None, (4 / 3, LEGEND))
     three.watcher.reset()
-    four = Steps(log, clock, frame, memory=memory)
+    four = Steps(clock, frame, memory=memory)
     four.step()
     out[f"看游戏画面认出的也记住，下次直接用（{log[-1]}）"] = (
         layout.game_aspect() == 4 / 3 and four.guess.calls == 0 and "，照之前看游戏画面认出的：左下角的传奇" in log[-1])
     four.watcher.reset()
 
     fixed_guess = ScriptGuess()
-    fixed = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0], fixed="16:10", guess=fixed_guess, bars=None)
+    fixed = game_aspect.AspectWatcher(clock=lambda: clock[0], fixed="16:10", guess=fixed_guess, bars=None)
     for screen in ("lobby", "match_start", "summary", None, None):
         fixed_guess.queue.append((16 / 9, LOBBY))
         fixed.check(frame)
@@ -207,7 +208,7 @@ def rule_checks():
     boxed[120:1320] = 90
     VIDEO_CONFIG.unlink(missing_ok=True)
     bars_record = folder / "bars.json"
-    bars = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0], record=bars_record)
+    bars = game_aspect.AspectWatcher(clock=lambda: clock[0], record=bars_record)
     for _ in range(3):
         bars.check(boxed)
         clock[0] += game_aspect.BARS_SECONDS
@@ -217,7 +218,7 @@ def rule_checks():
 
     # 2026-12-06：record 文件里的 changes 封顶——切窗口时比例反复抖动，以前每变一次就多一条、文件一直变大
     cap_record = folder / "cap.json"
-    capped = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0], record=cap_record)
+    capped = game_aspect.AspectWatcher(clock=lambda: clock[0], record=cap_record)
     capped.shot = (2560, 1440)
     for i in range(game_aspect.RECORD_KEEP + 50):
         capped._write(f"第 {i} 次")

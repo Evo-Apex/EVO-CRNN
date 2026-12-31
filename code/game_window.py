@@ -22,6 +22,7 @@ from ctypes import wintypes
 
 import game_aspect
 import game_detect
+from evo_log import EVO_LOGI, EVO_LOGW
 from recorder import find_window
 
 MONITOR_DEFAULTTOPRIMARY = 1
@@ -451,8 +452,8 @@ class ScreenWatch:
     第一次看到窗口（有几块显示器时才写）、挪到副屏、挪回主显示器；在主显示器上没铺满（连续 WINDOWED_CHECKS 次才写）、
     又铺满了。最小化了（切出去）不算。look：game_screen，read_mode：见 windowed_mode（测试换成假的）。"""
 
-    def __init__(self, log, look=game_screen, read_mode=None, in_front=None):
-        self.log, self.look, self.read_mode, self.in_front = log, look, read_mode, in_front
+    def __init__(self, look=game_screen, read_mode=None, in_front=None):
+        self.look, self.read_mode, self.in_front = look, read_mode, in_front
         self.last = None  # 上次看到的：None 还没看到窗口 / True 在主显示器上 / False 在副屏上
         self.small = 0  # 连续几次在主显示器上没铺满
         self.small_logged = False  # 写过"没铺满"、还没写"铺满了"
@@ -473,12 +474,12 @@ class ScreenWatch:
             return
         if screen["primary"] != self.last:
             if not screen["primary"]:
-                self.log(f"⚠ Apex 的窗口在副屏上（{size_text(screen['size'])}，主显示器 {size_text(screen['primary_size'])}）："
+                EVO_LOGW("game_window", f"⚠ Apex 的窗口在副屏上（{size_text(screen['size'])}，主显示器 {size_text(screen['primary_size'])}）："
                          "Evo 只截主显示器，这时认不出画面、记不到战绩。总览页上有提示")
             elif self.last is False:
-                self.log("Apex 的窗口回到了主显示器上")
+                EVO_LOGI("game_window", "Apex 的窗口回到了主显示器上")
             elif screen["monitors"] > 1:
-                self.log(f"Apex 的窗口在主显示器上（一共 {screen['monitors']} 块显示器，Evo 只截主显示器）")
+                EVO_LOGI("game_window", f"Apex 的窗口在主显示器上（一共 {screen['monitors']} 块显示器，Evo 只截主显示器）")
             self.last = screen["primary"]
         self._check_fill(screen, mode, names=names)
 
@@ -500,18 +501,18 @@ class ScreenWatch:
             self.small += 1
             if self.small == WINDOWED_CHECKS:
                 why = "Apex 视频设置里是窗口模式" if mode == "窗口" else "多半是窗口模式，Apex 的视频设置没读到"
-                self.log(f"⚠ Apex 的游戏画面没铺满主显示器（{why}；{self._fill_detail(screen)}）："
+                EVO_LOGW("game_window", f"⚠ Apex 的游戏画面没铺满主显示器（{why}；{self._fill_detail(screen)}）："
                          "Evo 按整个屏幕找游戏界面，这时认不出画面、记不到战绩。总览页上有提示")
                 self.small_logged = True
             return
         self.small = 0
         if self.small_logged and screen["primary"] and screen.get("fills"):
-            self.log("Apex 的游戏画面铺满了主显示器")
+            EVO_LOGI("game_window", "Apex 的游戏画面铺满了主显示器")
             self.small_logged = False
         if screen["primary"] and screen.get("fills") is False and self._is_game_in_front(names) is True:
             self.shifted_fullscreen += 1
             if self.shifted_fullscreen == WINDOWED_CHECKS * 2 and not self.shifted_fullscreen_logged:
-                self.log(f"⚠ Apex 视频设置显示为全屏/无边框，但画面持续未与主显示器对齐（{self._fill_detail(screen)}）："
+                EVO_LOGW("game_window", f"⚠ Apex 视频设置显示为全屏/无边框，但画面持续未与主显示器对齐（{self._fill_detail(screen)}）："
                          "可能是按了 Alt+Enter 临时切窗或窗口标题栏偏移导致画面未对齐")
                 self.shifted_fullscreen_logged = True
             return

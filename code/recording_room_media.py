@@ -150,8 +150,8 @@ def validate_fmp4(data: bytes) -> bool:
     )
 
 
-def _failure_message(log: bytes) -> str:
-    low = (log or b"").lower()
+def _failure_message(stderr: bytes) -> str:
+    low = (stderr or b"").lower()
     if any(key in low for key in RESOURCE_ERRORS):
         return "显卡资源不足，请关闭其他录制任务后重试。"
     return NO_HW_ENCODER_MSG
@@ -293,10 +293,10 @@ class SegmentEncoder:
                         self.ffmpeg, self.path, self.clip_start + lo, hi - lo,
                         enc, out_path, rate=rate, game_track=self.game_track,
                     )
-                    ok, log = self._run_encoder(args, local_cancel)
+                    ok, stderr = self._run_encoder(args, local_cancel)
                     if not ok:
-                        if reason is None or any(key in log.lower() for key in RESOURCE_ERRORS):
-                            reason = _failure_message(log)
+                        if reason is None or any(key in stderr.lower() for key in RESOURCE_ERRORS):
+                            reason = _failure_message(stderr)
                         continue
                     self._check_alive(local_cancel)
                     try:

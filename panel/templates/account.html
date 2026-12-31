@@ -203,6 +203,12 @@
                   </select>
                 </label>
                 <button type="submit" class="btn">确定</button>
+                {% if a.name_stats|length >= 2 %}
+                <button type="button" class="btn btn-danger" data-delete-name aria-haspopup="dialog"
+                        data-account-id="{{ a.id }}" data-name="{{ one.name }}"
+                        data-name-key="{{ one.name.split()|join('') }}" data-games="{{ one.games }}"
+                        data-others="{{ a.name_stats|rejectattr('name', 'equalto', one.name)|map(attribute='name')|list|tojson|forceescape }}">删除昵称</button>
+                {% endif %}
               </div>
             </form>
             {% endfor %}
@@ -442,6 +448,40 @@
   </div>
 </dialog>
 {% endif %}
+
+<dialog class="dialog" id="delete-name-dialog" aria-labelledby="h-delete-name">
+  <form method="post" action="{{ url_for('game_accounts.delete_player_name') }}" class="dialog-body" id="delete-name-form">
+    <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="account_id" id="del-name-account-id" value="">
+    <input type="hidden" name="name_key" id="del-name-key" value="">
+    <h2 id="h-delete-name" tabindex="-1">删除游戏昵称「<span class="num" id="del-name-title"></span>」</h2>
+    <p class="setting-desc">该昵称下共有 <span class="num" id="del-name-games">0</span> 局对局。确认后，下次同步时微信小程序「派圈助手」也会自动更新。</p>
+    <div class="restore-list" role="radiogroup" aria-labelledby="h-delete-name">
+      <label class="restore-item">
+        <input type="radio" name="mode" value="absorb" id="del-name-mode-absorb" checked>
+        <div class="restore-main">
+          <div class="restore-label">把这 <span class="num" id="del-name-absorb-n">0</span> 局归并到主昵称并移除此错名（推荐）</div>
+          <div class="setting-desc">保留对局和大厅段位记录，把昵称统一改为目标昵称并清除旧错名</div>
+          <div style="display: flex; align-items: center; gap: 8px; margin-top: 8px;">
+            <span class="account-label">归并到</span>
+            <select name="target_name" id="del-name-target" aria-label="归并到的目标昵称"></select>
+          </div>
+        </div>
+      </label>
+      <label class="restore-item">
+        <input type="radio" name="mode" value="delete" id="del-name-mode-delete">
+        <div class="restore-main">
+          <div class="restore-label">连同这 <span class="num" id="del-name-delete-n">0</span> 局一并彻底删除</div>
+          <div class="setting-desc">永久删除该昵称的对局（含队友、武器）、大厅段位记录{{ '' if keep_shots else '和相关截图' }}，删前自动备份数据库</div>
+        </div>
+      </label>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>取消</button>
+      <button type="submit" class="btn btn-primary" id="del-name-submit">确认归并并移除</button>
+    </div>
+  </form>
+</dialog>
 
 <script>
   {% include "_autosave_js.html" %}
@@ -998,6 +1038,71 @@
         delBtn.setAttribute("aria-busy", "true");
         delBtn.textContent = "正在删除…";
         delForm.submit();
+      });
+    }
+
+    // ---------- 删除单个游戏昵称：支持归并改名或连同对局彻底删除 ----------
+    var delNameDialog = dialog("delete-name-dialog");
+    var delNameForm = document.getElementById("delete-name-form");
+    if (delNameDialog && delNameForm) {
+      var delNameAcc = document.getElementById("del-name-account-id");
+      var delNameKey = document.getElementById("del-name-key");
+      var delNameTitle = document.getElementById("del-name-title");
+      var delNameGames = document.getElementById("del-name-games");
+      var delNameAbsorbN = document.getElementById("del-name-absorb-n");
+      var delNameDeleteN = document.getElementById("del-name-delete-n");
+      var delNameTarget = document.getElementById("del-name-target");
+      var delNameModeAbsorb = document.getElementById("del-name-mode-absorb");
+      var delNameModeDelete = document.getElementById("del-name-mode-delete");
+      var delNameSubmit = document.getElementById("del-name-submit");
+      var delNameOpener = null;
+      function syncDelNameMode() {
+        var isDelete = delNameModeDelete.checked;
+        delNameTarget.disabled = isDelete;
+        delNameSubmit.textContent = isDelete ? "确认彻底删除" : "确认归并并移除";
+        delNameSubmit.classList.toggle("btn-danger", isDelete);
+        delNameSubmit.classList.toggle("btn-primary", !isDelete);
+      }
+      delNameModeAbsorb.addEventListener("change", syncDelNameMode);
+      delNameModeDelete.addEventListener("change", syncDelNameMode);
+      delNameDialog.addEventListener("close", function () {
+        if (delNameOpener) delNameOpener.focus();
+      });
+      document.querySelectorAll("[data-delete-name]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          delNameOpener = btn;
+          var name = btn.dataset.name || "";
+          var games = btn.dataset.games || "0";
+          var others = [];
+          try { others = JSON.parse(btn.dataset.others || "[]"); } catch (e) { others = []; }
+          delNameAcc.value = btn.dataset.accountId || "";
+          delNameKey.value = btn.dataset.nameKey || "";
+          delNameTitle.textContent = name;
+          delNameGames.textContent = games;
+          delNameAbsorbN.textContent = games;
+          delNameDeleteN.textContent = games;
+          delNameTarget.textContent = "";
+          others.forEach(function (other) {
+            var opt = document.createElement("option");
+            opt.value = other;
+            opt.textContent = other;
+            delNameTarget.appendChild(opt);
+          });
+          delNameModeAbsorb.checked = others.length > 0;
+          delNameModeDelete.checked = others.length === 0;
+          delNameModeAbsorb.disabled = others.length === 0;
+          delNameSubmit.disabled = false;
+          delNameSubmit.removeAttribute("aria-busy");
+          syncDelNameMode();
+          delNameDialog.showModal();
+          document.getElementById("h-delete-name").focus();
+        });
+      });
+      delNameForm.addEventListener("submit", function (e) {
+        if (delNameSubmit.getAttribute("aria-busy") === "true") { e.preventDefault(); return; }
+        delNameSubmit.disabled = true;
+        delNameSubmit.setAttribute("aria-busy", "true");
+        delNameSubmit.textContent = delNameModeDelete.checked ? "正在删除…" : "正在归并…";
       });
     }
   })();

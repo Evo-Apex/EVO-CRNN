@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import threading
+from evo_log import EVO_LOGI, EVO_LOGW
 import time
 import urllib.error
 import urllib.request
@@ -561,7 +562,7 @@ def sync_in_background(db_path=None):
     threading.Thread(target=sync, args=(db_path,), name="cloud-sync-now", daemon=True).start()
 
 
-def start(log, stop, background=False):
+def start(stop, background=False):
     """托盘程序里定时上传：启动 1 分钟（开机自启 3 分钟）后一次，之后每 2 分钟一次。没绑定时不联网；
     传了什么、没传上写进日志（同样的错误只写一次，免得日志里一直重复）。"""
 
@@ -576,12 +577,12 @@ def start(log, stop, background=False):
                 result = {"ok": False, "error": f"出错了（{e}）", "matches": 0, "lobby": 0, "deleted": 0}
             if result is not None and not result["ok"]:
                 if result["error"] != last_error:
-                    log(f"云同步：没传上（{result['error']}），下次再传")
+                    EVO_LOGW("cloud_sync", f"云同步：没传上（{result['error']}），下次再传")
                 last_error = result["error"]
             elif result is not None:
                 last_error = None
                 if result["matches"] or result["lobby"] or result["deleted"]:
-                    log(f"云同步：传了 {result['matches']} 局、{result['lobby']} 次大厅读数"
+                    EVO_LOGI("cloud_sync", f"云同步：传了 {result['matches']} 局、{result['lobby']} 次大厅读数"
                         + (f"，删了 {result['deleted']} 局" if result["deleted"] else ""))
             if stop.wait(EVERY):
                 return

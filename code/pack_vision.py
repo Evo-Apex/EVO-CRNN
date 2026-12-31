@@ -2,7 +2,7 @@
 
 import base64
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -24,6 +24,7 @@ from pack_ocr import (
     fingerprint,
     load_packs_config as load_packs_config,
     matches_hold_label,
+    normalize_hdr_frame,
     trim_line,
     white_pixels,
 )
@@ -38,11 +39,85 @@ _REWARD_FIELDS = {"pack_reward_title", "pack_reward_grid", "pack_reward_currency
                   "pack_heirloom_label"}
 
 
-def find_button(frame):
-    """用白色或悬停时的橙色边框定位开启按钮。"""
+@dataclass(frozen=True)
+class _PackView:
+    """按 layout.Mapping 扣除黑边并消除横纵拉伸后的开箱识别视图。"""
+
+    frame: np.ndarray
+    ox: int
+    oy: int
+    scale_x: float
+    scale_y: float
+    content_bounds: tuple[int, int, int, int]
+    identity: bool
+
+    def to_frame_roi(self, roi, frame_shape):
+        if roi is None or self.identity:
+            return roi
+        fh, fw = frame_shape[:2]
+        x, y, w, h = roi
+        x0 = max(0, min(fw, self.ox + round(x * self.scale_x)))
+        y0 = max(0, min(fh, self.oy + round(y * self.scale_y)))
+        x1 = max(x0, min(fw, self.ox + round((x + w) * self.scale_x)))
+        y1 = max(y0, min(fh, self.oy + round((y + h) * self.scale_y)))
+        return x0, y0, x1 - x0, y1 - y0
+
+    def from_frame_roi(self, roi):
+        if roi is None or self.identity:
+            return roi
+        wh, ww = self.frame.shape[:2]
+        x, y, w, h = roi
+        x0 = max(0, min(ww, round((x - self.ox) / self.scale_x)))
+        y0 = max(0, min(wh, round((y - self.oy) / self.scale_y)))
+        x1 = max(x0, min(ww, round((x + w - self.ox) / self.scale_x)))
+        y1 = max(y0, min(wh, round((y + h - self.oy) / self.scale_y)))
+        return x0, y0, x1 - x0, y1 - y0
+
+    def to_frame_button(self, button, frame_shape):
+        if button is None or self.identity:
+            return button
+        x, y, w, h = self.to_frame_roi(
+            (button.left, button.top, button.right - button.left, button.bottom - button.top),
+            frame_shape,
+        )
+        return Button(x, y, x + w, y + h, button.orange)
+
+
+def _pack_view(frame, cfg, *, bars=None, aspect=None):
+    height, width = frame.shape[:2]
+    bars = layout.bars() if bars is None else bars
+    aspect = layout.game_aspect() if aspect is None else aspect
+    left, top, right, bottom = bars or (0.0, 0.0, 0.0, 0.0)
+    if left < 0 or top < 0 or right < 0 or bottom < 0 or left + right >= 1 or top + bottom >= 1:
+        left = top = right = bottom = 0.0
+        bars = None
+    cx = round(left * width)
+    cy = round(top * height)
+    cx1 = max(cx + 1, min(width, round((1.0 - right) * width)))
+    cy1 = max(cy + 1, min(height, round((1.0 - bottom) * height)))
+    cw, ch = cx1 - cx, cy1 - cy
+    ref = tuple(cfg["reference"])
+    mapping = layout.Mapping((height, width), ref, anchor=("center", "center"), aspect=aspect, bars=bars)
+    stretch_x = mapping.sx / mapping.sy if mapping.sy > 0 else 1.0
+    has_bars = cx != 0 or cy != 0 or cw != width or ch != height
+    stretched = abs(stretch_x - 1.0) > 0.03
+    if not has_bars and not stretched:
+        return _PackView(normalize_hdr_frame(frame), 0, 0, 1.0, 1.0, (0, 0, width, height), True)
+    work = frame[cy:cy1, cx:cx1] if has_bars else frame
+    scale_x = 1.0
+    if stretched and work.size:
+        un_w = max(1, round(cw / stretch_x))
+        if un_w != cw:
+            interp = cv2.INTER_AREA if un_w < cw else cv2.INTER_LINEAR
+            work = cv2.resize(work, (un_w, ch), interpolation=interp)
+            scale_x = cw / un_w
+    return _PackView(normalize_hdr_frame(work), cx, cy, scale_x, 1.0, (cx, cy, cw, ch), False)
+
+
+def _find_button(frame, cfg):
+    """在已归一化的开箱视图中用白色或悬停橙色边框定位开启按钮。"""
     if not frame.size:
         return None
-    cfg = load_packs_config()
     rules, colors = cfg["button"], cfg["colors"]
     height, width = frame.shape[:2]
     ref_width, ref_height = cfg["reference"]
@@ -85,6 +160,15 @@ def find_button(frame):
             orange_border = cv2.countNonZero(_color_mask(strip, colors["orange"])) >= rules["orange_coverage"] * (x1 - x0)
             return Button(x0, y0, x1, y1, orange_border)
     return None
+
+
+def find_button(frame, *, bars=None, aspect=None):
+    """用白色或悬停时的橙色边框定位开启按钮。"""
+    if not frame.size:
+        return None
+    cfg = load_packs_config()
+    view = _pack_view(frame, cfg, bars=bars, aspect=aspect)
+    return view.to_frame_button(_find_button(view.frame, cfg), frame.shape)
 
 
 def _crop_box(frame, roi):
@@ -135,6 +219,7 @@ class PackScreenDetector:
         self._last_single_label = None
         self._last_single_anchor = None
         self._last_frame_size = None
+        self._last_frame_geometry = None
         self.icon_matcher = icon_matcher or PackIconMatcher()
         self.generic_pack_labels = {compact_text(label) for label in self.cfg.get("generic_pack_labels", ())}
 
@@ -146,6 +231,14 @@ class PackScreenDetector:
             return anchor
         height, width = frame.shape[:2]
         ref_width, ref_height = self.cfg["reference"]
+        if width * ref_height > height * ref_width:
+            x0, y0, x1, y1 = self.cfg["anchors"]["single"]
+            mapping = layout.Mapping((height, width), (ref_width, ref_height), anchor=("center", "center"),
+                                     aspect=width / height, bars=None)
+            mx0, my0, mx1, my1 = mapping.box((x0, y0, x1 - x0, y1 - y0))
+            mx0, mx1 = max(0, min(width, mx0)), max(0, min(width, mx1))
+            my0, my1 = max(0, min(height, my0)), max(0, min(height, my1))
+            return mx0, my0, mx1 - mx0, my1 - my0
         return _scaled_box(frame, self.cfg["anchors"]["single"], 0, 0, width / ref_width, height / ref_height)
 
     def _single_icon(self, frame, anchor, label):
@@ -166,7 +259,15 @@ class PackScreenDetector:
             # 超宽画面中的按钮图案横向拉伸，匹配前恢复参考比例。
             crop = cv2.resize(crop, (max(1, round(crop.shape[1] / stretch)), crop.shape[0]),
                               interpolation=cv2.INTER_AREA)
-        return self.icon_matcher.match_crop(crop, rules=rules, mask_chamfer=True) if crop.size else None
+        match = self.icon_matcher.match_crop(crop, rules=rules, mask_chamfer=True) if crop.size else None
+        if match is None and width / height > 2.5:
+            # 32:9 等极宽屏下若按钮锁定在居中 16:9 安全区，则补试安全区未拉伸裁框（不覆盖已判歧义）。
+            safe_w = round(height * ref_width / ref_height)
+            safe_left = width // 2 + round(rules["single_button_left"] * safe_w)
+            safe_crop = _scaled_crop(frame, rules["single_left_area"], safe_left, top + depth // 2, height, height)
+            if safe_crop.size:
+                match = self.icon_matcher.match_crop(safe_crop, rules=rules, mask_chamfer=True)
+        return match
 
     def _chooser_icon(self, frame, pack_type):
         rules = self.cfg.get("icon_fallback")
@@ -568,7 +669,7 @@ class PackScreenDetector:
             nearest = max(scores, key=scores.get)
             if scores[nearest] >= self.cfg["min_anchor"]:
                 if nearest == "chooser":
-                    detected = self._chooser(frame, find_button(frame))
+                    detected = self._chooser(frame, _find_button(frame, self.cfg))
                     if missing_title and is_pack_calibration_frame(detected, self.last_discovered_rois):
                         self._title(frame, 0)
                     return detected
@@ -580,21 +681,30 @@ class PackScreenDetector:
         if self._menu(frame):
             return Screen("outside")
         safe_left = max(0, (width - round(height * ref_aspect)) // 2)
-        left_page = self._title(frame, 0)
-        if left_page == "chooser":
-            return self._chooser(frame, find_button(frame))
-        safe_page = self._title(frame, safe_left) if safe_left else left_page
-        if "batch" in (safe_page, left_page):
+        title_offsets = [0]
+        if safe_left:
+            title_offsets.append(safe_left)
+        if width / height > 2.5:
+            wide_left = max(0, (width - round(height * 64 / 27)) // 2)
+            if wide_left not in title_offsets:
+                title_offsets.append(wide_left)
+        title_pages = []
+        for offset in title_offsets:
+            page = self._title(frame, offset)
+            if offset == 0 and page == "chooser":
+                return self._chooser(frame, _find_button(frame, self.cfg))
+            title_pages.append(page)
+        if "batch" in title_pages:
             return Screen("batch", heirloom=has_heirloom(frame, "batch", self.reader, self.cfg))
-        if safe_page == "chooser":
-            return self._chooser(frame, find_button(frame))
+        if "chooser" in title_pages:
+            return self._chooser(frame, _find_button(frame, self.cfg))
         rewards = self._batch_layout(frame, (0, 0, width, height))
         if "pack_reward_currency" in rewards:
             self.last_discovered_rois.update(rewards)
             return Screen("batch", heirloom=has_heirloom(frame, "batch", self.reader, self.cfg))
         if self._single(frame):
             return Screen("single", heirloom=has_heirloom(frame, "single", self.reader, self.cfg))
-        button = find_button(frame)
+        button = _find_button(frame, self.cfg)
         if button is not None:
             return self._chooser(frame, button, require_button_text=True)
         return Screen("other")
@@ -616,7 +726,7 @@ class PackScreenDetector:
                 page = found
                 if "pack_title" not in rois:
                     self.last_discovered_rois["pack_title"] = title
-        if page == "other" and all(name in rois and self.read_calibration_roi(frame, name, rois[name]) is not None
+        if page == "other" and all(name in rois and self._read_calibration_roi_in_view(frame, name, rois[name]) is not None
                                    for name in ("pack_reward_grid", "pack_reward_currency")):
             return Screen("batch", heirloom=has_heirloom(frame, "batch", self.reader, self.cfg,
                                                         roi=heirloom_rois.get("batch", rois.get("pack_heirloom_label"))))
@@ -635,8 +745,7 @@ class PackScreenDetector:
                                                                               rois.get("pack_heirloom_label"))))
         return Screen("other")
 
-    def _batch_layout(self, frame, bounds, title=None):
-        """定位左侧格子和货币。回读货币用来核实格子确实属于奖励页。"""
+    def _batch_layout_in_box(self, frame, bounds, title=None):
         x, y, w, h = bounds
         rois = {}
         gx, gy, gw, gh = _scaled_box(frame, GRID_SEARCH, x, y, w, h)
@@ -653,47 +762,85 @@ class PackScreenDetector:
             rois["pack_reward_grid"] = left, top, end - left, bottom - top
             # 货币在格子下方的左端，裁掉横条右侧的动画和装饰。
             currency = left, bottom, min(end - left, round(w * 0.14)), min(y + h - bottom, round(h * 0.085))
-            if self.read_calibration_roi(frame, "pack_reward_currency", currency) is not None:
+            if self._read_calibration_roi_in_view(frame, "pack_reward_currency", currency) is not None:
                 rois["pack_reward_currency"] = currency
         return rois
 
-    def discover_reward_rois(self, frame, detected, bounds, rois):
-        """只在已认出的奖励页补齐缺少的像素框。"""
+    def _batch_layout(self, frame, bounds, title=None):
+        """定位左侧格子和货币。回读货币用来核实格子确实属于奖励页。"""
         x, y, w, h = bounds
+        ref_width, ref_height = self.cfg["reference"]
+        safe_w = round(h * ref_width / ref_height)
+        if w > safe_w + 2:
+            # 超宽屏（21:9 / 32:9）按 16:9 基准宽分别检查贴左与居中安全区，避免宽屏稀释格子比例。
+            left_box = (x, y, safe_w, h)
+            center_box = (x + (w - safe_w) // 2, y, safe_w, h)
+            candidates = (center_box, left_box) if (title is not None and title[0] >= center_box[0]) else (left_box, center_box)
+            partial = {}
+            for box in candidates:
+                found = self._batch_layout_in_box(frame, box, title)
+                if "pack_reward_currency" in found:
+                    return found
+                if found and not partial:
+                    partial = found
+            return partial
+        return self._batch_layout_in_box(frame, bounds, title)
+
+    def discover_reward_rois(self, frame, detected, bounds, rois, *, bars=None, aspect=None):
+        """只在已认出的奖励页补齐缺少的像素框。"""
+        view = _pack_view(frame, self.cfg, bars=bars, aspect=aspect)
+        work = view.frame
+        work_bounds = view.from_frame_roi(bounds)
+        work_rois = {name: view.from_frame_roi(roi) for name, roi in rois.items()}
+        x, y, w, h = work_bounds
         rules = self.cfg["heirloom"]
+        ref_width, ref_height = self.cfg["reference"]
+        safe_width = min(w, round(h * ref_width / ref_height))
         if detected.page == "single":
-            if detected.heirloom and "pack_heirloom_label" not in rois:
-                safe_width = min(w, round(h * self.cfg["reference"][0] / self.cfg["reference"][1]))
-                rois["pack_heirloom_label"] = _scaled_box(frame, rules["single_banner_roi"],
-                                                         x + (w - safe_width) // 2, y, safe_width, h)
+            if detected.heirloom and "pack_heirloom_label" not in work_rois:
+                banner = _scaled_box(work, rules["single_banner_roi"],
+                                     x + (w - safe_width) // 2, y, safe_width, h)
+                rois["pack_heirloom_label"] = view.to_frame_roi(banner, frame.shape)
             return
         if detected.page != "batch":
             return
-        if "pack_reward_title" not in rois:
-            content = _crop_box(frame, bounds)
-            if self._title(content, 0) == "batch":
-                tx, ty, tw, th = self.last_discovered_rois["pack_reward_title"]
-                rois["pack_reward_title"] = self.last_discovered_rois["pack_reward_title"] = x + tx, y + ty, tw, th
-        if not {"pack_reward_grid", "pack_reward_currency"} <= rois.keys():
-            for name, roi in self._batch_layout(frame, bounds, rois.get("pack_reward_title")).items():
-                rois.setdefault(name, roi)
-        if {"pack_reward_item", "pack_heirloom_label"} <= rois.keys():
+        if "pack_reward_title" not in work_rois:
+            content = _crop_box(work, work_bounds)
+            safe_left = max(0, (w - safe_width) // 2)
+            for offset in (0, safe_left) if safe_left else (0,):
+                if self._title(content, offset) == "batch":
+                    tx, ty, tw, th = self.last_discovered_rois["pack_reward_title"]
+                    title_work = x + tx, y + ty, tw, th
+                    work_rois["pack_reward_title"] = title_work
+                    rois["pack_reward_title"] = self.last_discovered_rois["pack_reward_title"] = view.to_frame_roi(
+                        title_work, frame.shape)
+                    break
+        if not {"pack_reward_grid", "pack_reward_currency"} <= work_rois.keys():
+            for name, roi in self._batch_layout(work, work_bounds, work_rois.get("pack_reward_title")).items():
+                work_rois.setdefault(name, roi)
+                rois.setdefault(name, view.to_frame_roi(roi, frame.shape))
+        if {"pack_reward_item", "pack_heirloom_label"} <= work_rois.keys():
             return
-        item = _scaled_box(frame, ITEM_SEARCH, x, y, w, h)
-        lines = reward_lines(_crop_box(frame, item), self.reader, "reward-item", rules["white"])
-        if lines:
-            from ui_calibration.anchors import enclosing_box
+        item_boxes = ([(x + w - safe_width, y, safe_width, h), (x + (w - safe_width) // 2, y, safe_width, h), work_bounds]
+                      if w > safe_width + 2 else [work_bounds])
+        for box in item_boxes:
+            bx, by0, bw, bh0 = box
+            item = _scaled_box(work, ITEM_SEARCH, bx, by0, bw, bh0)
+            lines = reward_lines(_crop_box(work, item), self.reader, "reward-item", rules["white"])
+            if lines:
+                from ui_calibration.anchors import enclosing_box
 
-            _, by, _, bh = enclosing_box([roi for _, roi in lines])
-            ix, iy, iw, ih = item
-            # 给不同长度的物品名称保留横向空间，避免下一次开箱裁掉文字。
-            top = max(iy, iy + by - round(h * 0.012))
-            bottom = min(iy + ih, iy + by + bh + round(h * 0.012))
-            rois.setdefault("pack_reward_item", (ix, top, iw, bottom - top))
-            rois.setdefault("pack_heirloom_label", _scaled_box(frame, rules["batch_label_roi"], x, y, w, h))
+                _, by, _, bh = enclosing_box([roi for _, roi in lines])
+                ix, iy, iw, ih = item
+                # 给不同长度的物品名称保留横向空间，避免下一次开箱裁掉文字。
+                top = max(iy, iy + by - round(bh0 * 0.012))
+                bottom = min(iy + ih, iy + by + bh + round(bh0 * 0.012))
+                rois.setdefault("pack_reward_item", view.to_frame_roi((ix, top, iw, bottom - top), frame.shape))
+                rois.setdefault("pack_heirloom_label", view.to_frame_roi(
+                    _scaled_box(work, rules["batch_label_roi"], bx, by0, bw, bh0), frame.shape))
+                break
 
-    def read_calibration_roi(self, frame, name, roi):
-        """用采集时的规则试读指定像素框，未识别时留空。"""
+    def _read_calibration_roi_in_view(self, frame, name, roi):
         if name in ("pack_title", "pack_reward_title"):
             page = self._read_title(_crop_box(frame, roi))
             return page if page == "batch" or (name == "pack_title" and page == "chooser") else None
@@ -713,21 +860,27 @@ class PackScreenDetector:
             lines = reward_lines(area, self.reader, "reward-item", self.cfg["heirloom"]["white"])
             return " ".join(text for text, _ in lines) or None
 
-    def verify_calibration_roi(self, frame, name, roi, detected):
+    def read_calibration_roi(self, frame, name, roi, *, bars=None, aspect=None):
+        """用采集时的规则试读指定像素框，未识别时留空。"""
+        view = _pack_view(frame, self.cfg, bars=bars, aspect=aspect)
+        return self._read_calibration_roi_in_view(view.frame, name, view.from_frame_roi(roi))
+
+    def verify_calibration_roi(self, frame, name, roi, detected, *, bars=None, aspect=None):
         """用实际落盘的裁片重新核对一项开箱区域。"""
         if name == "pack_title" and detected.page in ("chooser", "batch"):
-            return self.read_calibration_roi(frame, name, roi) == detected.page
+            return self.read_calibration_roi(frame, name, roi, bars=bars, aspect=aspect) == detected.page
         if name == "pack_button" and detected.page == "chooser":
-            return self.read_calibration_roi(frame, name, roi) is True
+            return self.read_calibration_roi(frame, name, roi, bars=bars, aspect=aspect) is True
         if name == "pack_type" and detected.page == "chooser" and detected.pack_type != UNKNOWN:
-            return self.read_calibration_roi(frame, name, roi) == detected.pack_type
+            return self.read_calibration_roi(frame, name, roi, bars=bars, aspect=aspect) == detected.pack_type
         if name == "pack_single_anchor" and detected.page == "single":
-            return self.read_calibration_roi(frame, name, roi) is True
+            return self.read_calibration_roi(frame, name, roi, bars=bars, aspect=aspect) is True
         if name == "pack_heirloom_label" and detected.page == "single":
-            return detected.heirloom and has_heirloom(frame, "single", self.reader, self.cfg, roi=roi,
-                                                     fallback=False)
+            view = _pack_view(frame, self.cfg, bars=bars, aspect=aspect)
+            return detected.heirloom and has_heirloom(view.frame, "single", self.reader, self.cfg,
+                                                      roi=view.from_frame_roi(roi), fallback=False)
         if name in _REWARD_FIELDS and detected.page == "batch":
-            return self.read_calibration_roi(frame, name, roi) is not None
+            return self.read_calibration_roi(frame, name, roi, bars=bars, aspect=aspect) is not None
         return False
 
     def read(self, frame, *, bars=None, aspect=None, single_hint=False):
@@ -736,43 +889,58 @@ class PackScreenDetector:
         self.reader.release_if_idle()
         if frame is None or min(frame.shape[:2]) < self.cfg["frame"]["min_side"]:
             return Screen("other")
+        bars = layout.bars() if bars is None else bars
+        aspect = layout.game_aspect() if aspect is None else aspect
         size = frame.shape[1], frame.shape[0]
-        if size != self._last_frame_size:
+        geometry = (size, tuple(bars) if bars is not None else None, aspect)
+        if geometry != self._last_frame_geometry:
             self._last_single_anchor = None
             self._last_frame_size = size
+            self._last_frame_geometry = geometry
+        view = _pack_view(frame, self.cfg, bars=bars, aspect=aspect)
+        work = view.frame
+        if min(work.shape[:2]) < self.cfg["frame"]["min_side"]:
+            return Screen("other")
         rois = {}
         heirloom_rois = {}
         single_anchor = None
         detected = Screen("other")
         if self.roi_resolver is not None:
-            bars = layout.bars() if bars is None else bars
-            aspect = layout.game_aspect() if aspect is None else aspect
             height, width = frame.shape[:2]
             resolved = self.roi_resolver.resolve_pack((width, height), bars=bars, aspect=aspect)
             rois, heirloom_rois = resolved.field_rois, resolved.pack_heirloom_rois
             if rois:
-                detected = self._read_saved(frame, rois, heirloom_rois)
+                work_rois = {name: view.from_frame_roi(roi) for name, roi in rois.items()}
+                work_heirloom = {name: view.from_frame_roi(roi) for name, roi in heirloom_rois.items()}
+                detected = self._read_saved(work, work_rois, work_heirloom)
                 if detected.page != "other":
                     self.fast_path_hits += 1
-                    single_anchor = rois.get("pack_single_anchor")
+                    single_anchor = work_rois.get("pack_single_anchor")
         calibrator = self.auto_calibrator
         # 官方区域读得出来的画面不用校准，读法和没有校准时一样（多试的那几步会慢，还会漏记）
         if calibrator is not None and not calibrator.pack_calibrating(size, aspect):
             calibrator = None
         if detected.page == "other":
-            if single_hint and self._last_single_anchor is not None \
-                    and self._saved_single(frame, self._last_single_anchor):
-                single_anchor = self._last_single_anchor
-                detected = Screen(
-                    "single",
-                    heirloom=has_heirloom(frame, "single", self.reader, self.cfg),
-                )
-                self.fast_path_hits += 1
+            if single_hint and self._last_single_anchor is not None:
+                cached_work = view.from_frame_roi(self._last_single_anchor)
+                if self._saved_single(work, cached_work):
+                    single_anchor = cached_work
+                    detected = Screen(
+                        "single",
+                        heirloom=has_heirloom(work, "single", self.reader, self.cfg),
+                    )
+                    self.fast_path_hits += 1
         if detected.page == "other":
             self.fallback_hits += 1
-            detected = self._read_standard(frame, missing_title=calibrator is not None and not
+            detected = self._read_standard(work, missing_title=calibrator is not None and not
                                            {"pack_title", "pack_reward_title"} <= rois.keys(),
                                            missing_single=calibrator is not None and "pack_single_anchor" not in rois)
+        work_discovered = dict(self.last_discovered_rois)
+        if not view.identity and self.last_discovered_rois:
+            self.last_discovered_rois = {
+                name: view.to_frame_roi(roi, frame.shape)
+                for name, roi in self.last_discovered_rois.items()
+            }
         reward_missing = (detected.page == "batch"
                           and (not _REWARD_FIELDS <= rois.keys() or "batch" not in heirloom_rois)
                           or detected.page == "single" and detected.heirloom and "single" not in heirloom_rois)
@@ -780,11 +948,11 @@ class PackScreenDetector:
                 and is_pack_calibration_frame(detected, self.last_discovered_rois)):
             calibrator.maybe_calibrate_pack(frame, self, detected, bars=bars, aspect=aspect)
         if detected.page == "single":
-            anchor = self.last_discovered_rois.get("pack_single_anchor", single_anchor)
-            if anchor is not None:
-                self._last_single_anchor = anchor
-            label = self._last_single_label or self._single_caption(frame, anchor)
-            icon = self._single_icon(frame, anchor, label)
-            return replace(detected, remaining=self._single_remaining(frame, anchor), single_label=label,
+            work_anchor = work_discovered.get("pack_single_anchor", single_anchor)
+            if work_anchor is not None:
+                self._last_single_anchor = view.to_frame_roi(work_anchor, frame.shape)
+            label = self._last_single_label or self._single_caption(work, work_anchor)
+            icon = self._single_icon(work, work_anchor, label)
+            return replace(detected, remaining=self._single_remaining(work, work_anchor), single_label=label,
                            **_icon_fields(icon))
         return detected

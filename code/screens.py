@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 
 import game_lang
+from evo_log import EVO_LOGI
 from ocr import SMALL_CROP_PARAMS, create_engine, crop, load_config, load_image, read_lines
 
 TEMPLATE_DIR = game_lang.TEMPLATE_DIR
@@ -236,14 +237,13 @@ class GameScreens:
     lang：现在按哪种语言读（认定之前是最近一次认出画面的那种，一开始是简体）；locked：认定了没有。
     configs：{语言: screens.json 的规则}（测试用；不给就按 game_lang 读）。"""
 
-    def __init__(self, engine, langs=None, configs=None, log=None):
+    def __init__(self, engine, langs=None, configs=None):
         langs = list(langs or game_lang.languages())
         configs = configs or {}
         self.detectors = {lang: ScreenDetector(engine, configs.get(lang), lang) for lang in langs}
         self.lang = langs[0]
         self.locked = len(langs) == 1
         self.choice = game_lang.AUTO
-        self.log = log or (lambda message: None)
 
     def use_choice(self, choice):
         """设置页的"游戏语言"（game_lang.choice()）：AUTO 自己认；某种语言 = 只按它认（没有这种语言时当作 AUTO）。"""
@@ -253,10 +253,10 @@ class GameScreens:
         self.choice = choice
         if choice != game_lang.AUTO:
             self.lang, self.locked = choice, True
-            self.log(f"游戏语言：{game_lang.label(choice)}（设置页选的）")
+            EVO_LOGI("screens", f"游戏语言：{game_lang.label(choice)}（设置页选的）")
         else:
             self.locked = len(self.detectors) == 1
-            self.log("游戏语言：改成自动识别" + ("" if self.locked else "，认出下一个画面时定下来"))
+            EVO_LOGI("screens", "游戏语言：改成自动识别" + ("" if self.locked else "，认出下一个画面时定下来"))
 
     def set_roi_overrides(self, roi_overrides, lang=None):
         """更新指定语言的画面区域，未指定语言时用当前语言。"""
@@ -295,7 +295,7 @@ class GameScreens:
             self.lang = matched[0]
             if len(matched) == 1:
                 self.locked = True
-                self.log(f"游戏语言：{game_lang.label(self.lang)}（从{self.cfg['screens'][name]['label']}认出）")
+                EVO_LOGI("screens", f"游戏语言：{game_lang.label(self.lang)}（从{self.cfg['screens'][name]['label']}认出）")
             return screen_of(self.cfg, name)
         return None
 

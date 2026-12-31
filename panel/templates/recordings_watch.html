@@ -56,6 +56,8 @@
     {% endif %}
   </div>
   {% endif %}
+  <div class="rec-watch-layout" id="rec-watch-layout">
+    <div class="rec-watch-main">
   <div class="rec-video">
     <video id="rec-video"{% if item.black %} aria-describedby="rec-black-note"{% endif %} controls preload="metadata" src="{{ url_for('recordings.video', v=item.id) }}"
            aria-label="{{ item.title }} 的录像"></video>
@@ -138,41 +140,12 @@
 
   {% if item.events %}
   <ol class="rec-events" aria-label="这局的事件（点了从前 {{ lead }} 秒开始放）">
-    {% for e in item.events %}
-    <li><button type="button" class="rec-event {{ e.css }}" data-t="{{ e.t }}">{{ ev_icon(e.css, 16) }}<span class="num">{{ e.clock }}</span> {{ e.label }}</button></li>
+    {% for e in display_events or item.events %}
+    <li><button type="button" class="rec-event {{ e.css }}{% if e.burst %} is-burst{% endif %}" data-t="{{ e.t }}"{% if e.title %} title="{{ e.title }}"{% endif %}>{{ ev_icon(e.css, 16) }}<span class="num">{{ e.clock }}</span> {{ e.label }}</button></li>
     {% endfor %}
   </ol>
   {% else %}
   <p class="note rec-no-events">这一局没有记下事件（倒地、成盒、冠军这些发生时才有）。</p>
-  {% endif %}
-
-  {% if not item.clip %}
-  <section class="rec-combat" id="rec-combat"
-           data-v="{{ item.id }}"
-           data-token="{{ token }}"
-           data-lead="{{ lead }}"
-           data-duration="{{ item.duration }}"
-           data-replay-url="{{ url_for('recordings.replay_data', v=item.id, t=token) }}"
-           data-analyze-url="{{ url_for('recordings.replay_analyze') }}">
-    <div class="rec-combat-head">
-      <div class="rec-combat-title">
-        <h3>赛后战斗显微镜 <span class="rec-combat-badge">实验</span></h3>
-        <p class="note" id="rec-combat-meta">基于 EVO-CRNN 离线分析真实累计伤害节奏、交火波次与武器归因</p>
-      </div>
-      <div class="rec-combat-actions">
-        <button type="button" class="btn rec-watch-soft-btn" id="rec-combat-run" hidden>生成战斗复盘</button>
-      </div>
-    </div>
-    <div class="rec-combat-body" id="rec-combat-body" hidden>
-      <div class="rec-combat-stats" id="rec-combat-stats"></div>
-      <div class="rec-combat-chart-wrap" id="rec-combat-chart-wrap">
-        <canvas class="rec-combat-canvas" id="rec-combat-canvas" height="112" aria-label="伤害与峰值 DPS 时间曲线"></canvas>
-      </div>
-      <div class="rec-combat-tags" id="rec-combat-tags"></div>
-      <ol class="rec-combat-fights" id="rec-combat-fights" aria-label="交火波次列表"></ol>
-    </div>
-    <p class="note rec-combat-empty" id="rec-combat-empty" hidden></p>
-  </section>
   {% endif %}
 
 {% include "_recordings_watch_clips.html" %}
@@ -203,6 +176,95 @@
       <button type="submit" class="btn btn-danger">删除</button>
     </form>
     {% endif %}
+  </div>
+    </div>
+
+  {% if not item.clip %}
+  <aside class="rec-combat" id="rec-combat"
+           data-v="{{ item.id }}"
+           data-token="{{ token }}"
+           data-lead="{{ lead }}"
+           data-duration="{{ item.duration }}"
+           data-replay-url="{{ url_for('recordings.replay_data', v=item.id, t=token) }}"
+           data-analyze-url="{{ url_for('recordings.replay_analyze') }}"
+           data-analyze-start-url="{{ url_for('recordings.replay_analyze_start') }}"
+           data-analyze-status-url="{{ url_for('recordings.replay_analyze_status', t=token) }}"
+           data-replay-view-url="{{ url_for('recordings.replay_view', v=item.id) }}"
+           data-map-image-url="{{ url_for('recordings.replay_map_image', t=token, slug='__SLUG__') }}"
+           data-legend-catalog='{{ (legend_catalog or {}) | tojson }}'>
+    <div class="rlay-dock-edge" id="rec-combat-dock-resize" role="separator" aria-orientation="vertical" aria-label="拖动调整右侧战术栏宽度 双击复原" tabindex="0" title="拖动调整栏宽 双击复原"></div>
+    <div class="rec-combat-head">
+      <div class="rec-combat-title">
+        <h3>战斗回顾</h3>
+        <p class="note" id="rec-combat-meta">离线分析本局伤害变化、交火波次与移动轨迹</p>
+      </div>
+      <div class="rec-combat-actions">
+        <button type="button" class="btn rec-watch-soft-btn" id="rec-combat-reset-layout" hidden>重置布局</button>
+        <button type="button" class="btn rec-watch-soft-btn rec-combat-dock-btn" id="rec-combat-dock" hidden>放回下方</button>
+        <a class="btn rec-watch-soft-btn" id="rec-combat-open-page" href="{{ url_for('recordings.replay_view', v=item.id) }}" hidden>在复盘页打开</a>
+        <button type="button" class="btn rec-watch-soft-btn" id="rec-combat-run" hidden>生成复盘</button>
+      </div>
+    </div>
+    <div class="rec-combat-progress" id="rec-combat-progress" hidden>
+      <progress id="rec-combat-bar" max="100" value="0"></progress>
+      <span class="note" id="rec-combat-progress-text" role="status" aria-live="polite">正在分析…</span>
+    </div>
+    <div class="rec-combat-body" id="rec-combat-body" hidden>
+      <div class="rec-combat-grid" id="rec-combat-grid">
+        <div class="rec-combat-pane rec-combat-pane-map" id="rec-combat-pane-map" data-rlay-id="watch_map">
+          <div class="rlay-mod-bar" data-rlay-zone="watch_panes">
+            <span class="rlay-mod-k">战术地图</span>
+            <button type="button" class="rlay-grip" data-rlay-grip="watch_panes" aria-label="拖动调整地图与分析面板顺序 聚焦按 Alt 加方向键" title="长按或拖动此处调换模块位置">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="2.5" r="1.1"/><circle cx="8.5" cy="2.5" r="1.1"/><circle cx="3.5" cy="6" r="1.1"/><circle cx="8.5" cy="6" r="1.1"/><circle cx="3.5" cy="9.5" r="1.1"/><circle cx="8.5" cy="9.5" r="1.1"/></svg>
+            </button>
+          </div>
+          <div class="rec-combat-map-host" id="rec-combat-map" hidden></div>
+          <div class="rec-combat-rings" id="rec-combat-rings" hidden></div>
+        </div>
+
+        <div class="rlay-split-v rec-combat-split-v" id="rec-combat-split-v" data-rlay-splitter role="separator" aria-orientation="vertical" aria-label="拖动调整地图与数据栏宽度 双击复原" tabindex="0" title="拖动调整宽度 双击复原"></div>
+
+        <div class="rec-combat-pane rec-combat-pane-data" id="rec-combat-pane-data" data-rlay-id="watch_data">
+          <div class="rlay-mod-bar rec-combat-tabs-bar" id="rec-combat-tabs-bar" data-rlay-zone="watch_panes">
+            <div class="rlay-tablist" role="tablist" focusgroup="tablist nomemory" aria-label="战斗回顾视图">
+              <button type="button" class="rlay-tab" role="tab" id="rec-tab-overview" data-tab="overview" aria-selected="true" focusgroupstart>概览与节奏</button>
+              <button type="button" class="rlay-tab" role="tab" id="rec-tab-fights" data-tab="fights" aria-selected="false">交火 <span class="rlay-tab-n num" id="rec-tab-fights-n">0</span></button>
+              <button type="button" class="rlay-tab" role="tab" id="rec-tab-pressure" data-tab="pressure" aria-selected="false">攻防压力</button>
+            </div>
+            <button type="button" class="rlay-grip" data-rlay-grip="watch_panes" aria-label="拖动调整分析面板与地图顺序 聚焦按 Alt 加方向键" title="长按或拖动此处调换模块位置">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="2.5" r="1.1"/><circle cx="8.5" cy="2.5" r="1.1"/><circle cx="3.5" cy="6" r="1.1"/><circle cx="8.5" cy="6" r="1.1"/><circle cx="3.5" cy="9.5" r="1.1"/><circle cx="8.5" cy="9.5" r="1.1"/></svg>
+            </button>
+          </div>
+          <div class="rlay-panels rec-combat-panels" id="rec-combat-panels">
+            <div role="tabpanel" aria-labelledby="rec-tab-overview" data-tab-panel="overview" class="rlay-panel is-active">
+              <div class="rlay-panel-inner rec-combat-stack">
+                <div class="rec-combat-stats" id="rec-combat-stats"></div>
+                <div class="rec-combat-chart-wrap rpage-chart-pane" id="rec-combat-chart-outer">
+                  <div id="rec-combat-chart-wrap"></div>
+                  <div class="rlay-resize-h" id="rec-combat-chart-resize" role="separator" aria-orientation="horizontal" aria-label="拖动调整图表高度 双击复原" tabindex="0" title="拖动调整图表高度 双击复原"></div>
+                </div>
+                <div class="rec-combat-tags" id="rec-combat-tags"></div>
+              </div>
+            </div>
+            <div role="tabpanel" aria-labelledby="rec-tab-fights" data-tab-panel="fights" class="rlay-panel" hidden="until-found">
+              <div class="rlay-panel-inner rec-combat-fights-pane" id="rec-combat-fights-pane">
+                <ol class="rec-combat-fights" id="rec-combat-fights" aria-label="交火波次列表"></ol>
+                <div class="rlay-resize-h" id="rec-combat-fights-resize" role="separator" aria-orientation="horizontal" aria-label="拖动调整交火列表高度 双击复原" tabindex="0" title="拖动调整列表高度 双击复原"></div>
+              </div>
+            </div>
+            <div role="tabpanel" aria-labelledby="rec-tab-pressure" data-tab-panel="pressure" class="rlay-panel" hidden="until-found">
+              <div class="rlay-panel-inner">
+                <div class="rcpress-host" id="rec-combat-pressure" hidden></div>
+                <p class="note rec-combat-press-empty" id="rec-combat-press-empty" hidden>本局未记录明显攻防压力波动。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="note rec-combat-empty" id="rec-combat-empty" hidden></p>
+  </aside>
+  {% endif %}
   </div>
 
   {% if duo_eligible %}
@@ -585,6 +647,9 @@
   })();
 </script>
 {% if not item.clip %}
+<script src="{{ url_for('static', filename='replay_tactical_map.js', v=asset_tag) }}" defer></script>
+<script src="{{ url_for('static', filename='replay_combat_chart.js', v=asset_tag) }}" defer></script>
+<script src="{{ url_for('static', filename='replay_layout_customizer.js', v=asset_tag) }}" defer></script>
 <script src="{{ url_for('static', filename='recording_combat_timeline.js', v=asset_tag) }}" defer></script>
 {% endif %}
 {% endblock %}

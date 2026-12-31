@@ -402,7 +402,7 @@ class SummaryTests(unittest.TestCase):
         frame, rois = summary_image(shifted=True)
         with tempfile.TemporaryDirectory(prefix="evo-calibration-") as folder:
             store = ProfileStore(Path(folder))
-            watcher = live_collect.SummaryWatcher(self.engine, self.cfg, None, None, Path(folder), lambda _: None, 60,
+            watcher = live_collect.SummaryWatcher(self.engine, self.cfg, None, None, Path(folder), 60,
                                                   roi_resolver=RoiResolver(store))
             with patch.object(watcher, "_record") as record:
                 now = datetime.now()
@@ -427,7 +427,7 @@ class SummaryTests(unittest.TestCase):
             self.assertIsNone(reader.read(frame, "summary"))
             self.assertEqual(reader.read(frame, "summary", pixel_roi=rois["player_name"])[0], "EvoTest")
             post = Mock(info={})
-            watcher = live_collect.SummaryWatcher(self.engine, self.cfg, None, post, Path(folder), lambda _: None,
+            watcher = live_collect.SummaryWatcher(self.engine, self.cfg, None, post, Path(folder),
                                                   60, names=reader, roi_resolver=RoiResolver(store))
             now = datetime.now()
             with (patch.object(live_collect, "save_png"),

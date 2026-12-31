@@ -35,6 +35,7 @@ import tempfile
 from pathlib import Path
 
 import recorder
+from evo_log import EVO_LOGI
 
 MODE_KEY = "recording_mode"  # 录制模式：full = 整局录像（默认）/ highlights = 只录高光
 MODES = ("full", "highlights")
@@ -211,7 +212,7 @@ def keep_verdict(video, meta, rules, *, summary_counts=None):
     return False, None
 
 
-def prune_unmatched(video, rules, log=print, *, summary_counts=None):
+def prune_unmatched(video, rules, *, summary_counts=None):
     """整局模式开启了保留条件时：读 .json 里的事件，满足任一条件保留（返回 True），否则删掉整局 MP4 及旁边的 .json、.jpg
     （返回 False）。读不到 .json（如未完成录像）时不删。
 
@@ -226,16 +227,16 @@ def prune_unmatched(video, rules, log=print, *, summary_counts=None):
     keep, said = keep_verdict(video, meta, rules, summary_counts=summary_counts)
     if keep:
         if said:
-            log(f"录像：{said}（{video.name}）")
+            EVO_LOGI("highlights", f"录像：{said}（{video.name}）")
         return True
     try:
         if not _remove(video):
-            log(f"录像：{KEEP_FAVORITE_LOG}（{video.name}）")
+            EVO_LOGI("highlights", f"录像：{KEEP_FAVORITE_LOG}（{video.name}）")
             return True
     except OSError as e:
-        log(f"录像：这一局没满足保留条件（{describe_keep(rules)}），整局删不掉（{e}），留着")
+        EVO_LOGI("highlights", f"录像：这一局没满足保留条件（{describe_keep(rules)}），整局删不掉（{e}），留着")
         return True
-    log(f"录像：这一局没满足保留条件（{describe_keep(rules)}），整局删了（{video.name}）")
+    EVO_LOGI("highlights", f"录像：这一局没满足保留条件（{describe_keep(rules)}），整局删了（{video.name}）")
     return False
 
 
@@ -546,7 +547,7 @@ def _remove(path):
         return True
 
 
-def save(ffmpeg, video, picked, log=print, *, meta=None):
+def save(ffmpeg, video, picked, *, meta=None):
     """按 picked（choices 的结果）从整局录像 video 切出高光，存在录像根目录的「highlights」文件夹里（2026-12-06 用户定的，
     以前存在整局旁边）。返回片段的路径（按时间排）；一个勾了的事件都没有返回 []。
     切不成抛 HighlightError（切了一半的删掉，整局不动）。"""
@@ -621,7 +622,7 @@ def save(ffmpeg, video, picked, log=print, *, meta=None):
         recorder.make_thumbnail(ffmpeg, out, min(max(0.0, main["t"] - start - 1), clip_meta["duration"]))
         clips.append(out)
     total = sum(seg["end"] - seg["start"] for _, _, seg, _, _ in made)
-    log(f"录像：存好了 {len(clips)} 段高光（{'、'.join(name for _, _, _, name, _ in made)}，共 {total:.0f} 秒）")
+    EVO_LOGI("highlights", f"录像：存好了 {len(clips)} 段高光（{'、'.join(name for _, _, _, name, _ in made)}，共 {total:.0f} 秒）")
     return clips
 
 
@@ -649,30 +650,30 @@ def _missing_highlights(meta, picked, summary_counts):
     return None
 
 
-def keep_only(ffmpeg, video, picked, log=print, *, summary_counts=None, uncertain=None):
+def keep_only(ffmpeg, video, picked, *, summary_counts=None, uncertain=None):
     """只录高光：先剪能定位的片段，再核对能否删除母片。切不成、识别不全或已收藏时保留整局。"""
     video = Path(video)
     try:
         meta = read_meta(video)
         if meta is None:
             raise HighlightError("这个录像没有记下事件（旁边没有 .json），切不了")
-        clips = save(ffmpeg, video, picked, log, meta=meta)
+        clips = save(ffmpeg, video, picked, meta=meta)
     except HighlightError as e:
-        log(f"录像：剪高光没成（{e}），整局留着")
+        EVO_LOGI("highlights", f"录像：剪高光没成（{e}），整局留着")
         return []
     reason = uncertain or _missing_highlights(meta, picked, summary_counts)
     if reason:
-        log(f"录像：{reason}，整局留着（{video.name}，可在录像页快速剪辑）")
+        EVO_LOGI("highlights", f"录像：{reason}，整局留着（{video.name}，可在录像页快速剪辑）")
         return clips
     try:
         if not _remove(video):
             return clips
     except OSError as e:
         reason = "高光存好了" if clips else "这一局没有勾了的事件"
-        log(f"录像：{reason}，整局删不掉（{e}），留着")
+        EVO_LOGI("highlights", f"录像：{reason}，整局删不掉（{e}），留着")
         return clips
     reason = "只录高光" if clips else "这一局没有勾了的事件，录制模式是只录高光"
-    log(f"录像：{reason}，整局删了（{video.name}）")
+    EVO_LOGI("highlights", f"录像：{reason}，整局删了（{video.name}）")
     return clips
 
 
@@ -753,7 +754,7 @@ def _write_edit_output(ffmpeg, out, part, clip_meta, mapped):
                                              max(0.0, clip_meta["duration"] - 0.1)))
 
 
-def save_edit(ffmpeg, video, pieces, log=print):
+def save_edit(ffmpeg, video, pieces):
     """快速剪辑：从整局录像或已有片段 video 按玩家挑的几段 pieces（check_pieces）直接切、按顺序接成一个视频，
     存在「highlights」文件夹里（"整局的名字_剪辑1"，两处扫描已有编号自动递增）。返回它的路径；不成抛 HighlightError。"""
     video = Path(video).resolve()  # 接起来那一步在临时文件夹里运行：输出要写完整路径
@@ -821,11 +822,11 @@ def save_edit(ffmpeg, video, pieces, log=print):
     }
     clip_meta["duration"] = round(recorder.mp4_duration(part) or at, 2)
     _write_edit_output(ffmpeg, out, part, clip_meta, mapped)
-    log(f"录像：剪好了 {out.name}（{len(cuts)} 段，共 {clip_meta['duration']:.0f} 秒）")
+    EVO_LOGI("highlights", f"录像：剪好了 {out.name}（{len(cuts)} 段，共 {clip_meta['duration']:.0f} 秒）")
     return out
 
 
-def merge_clips(ffmpeg, videos, log=print):
+def merge_clips(ffmpeg, videos):
     """同局多片段无损合并：将同一对局的 2 至 EDIT_MAX_PIECES 段高光或剪辑按给定顺序用 ffconcat 无损拼接为一个 MP4，
     写入 highlights 目录并保留原对局归属、多音轨标题与重映射后的事件/中断时间轴。"""
     if not ffmpeg:
@@ -903,5 +904,5 @@ def merge_clips(ffmpeg, videos, log=print):
     }
     clip_meta["duration"] = round(recorder.mp4_duration(part) or at, 2)
     _write_edit_output(ffmpeg, out, part, clip_meta, mapped)
-    log(f"录像：合并好了 {out.name}（{len(paths)} 段，共 {clip_meta['duration']:.0f} 秒）")
+    EVO_LOGI("highlights", f"录像：合并好了 {out.name}（{len(paths)} 段，共 {clip_meta['duration']:.0f} 秒）")
     return out

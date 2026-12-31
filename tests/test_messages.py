@@ -21,6 +21,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from _bootstrap import evo_log_list
 from fake_game import report  # 要在项目代码之前导入（设置临时数据文件夹）
 
 import app_settings
@@ -209,17 +210,17 @@ def check_squad_gone():
         and "组队大厅" not in home and "给刚才的队友评个分" not in home and "sq-rate" not in home)
     app_code = (ROOT / "code" / "evo_app.py").read_text(encoding="utf-8")
     out["托盘启动时删组队留下的东西（和素材池的一起，在搬数据文件夹之前）"] = (
-        "squad_leftovers.clean(log)" in app_code and "squad_watch" not in app_code
-        and app_code.index("squad_leftovers.clean(log)") < app_code.index("data_move.watch_auto_move"))
+        "squad_leftovers.clean()" in app_code and "squad_watch" not in app_code
+        and app_code.index("squad_leftovers.clean()") < app_code.index("data_move.watch_auto_move"))
 
     folder = storage.DB_PATH.parent
     path = folder / "leftovers-msgs.db"
     keep = folder / "keep_me_squad.txt"
     keep.write_text("别的文件", encoding="utf-8")
     app_settings.set_value("squad_test_keep", "留着")
-    logs = []
+    logs = evo_log_list()
     out["没用过组队：什么都不删，不写日志，不建消息文件"] = (
-        squad_leftovers.clean(logs.append, path) == 0 and not logs and not path.exists())
+        squad_leftovers.clean(path) == 0 and not logs and not path.exists())
 
     for f in squad_leftovers.FILES:
         f.write_text("{}", encoding="utf-8")
@@ -229,8 +230,8 @@ def check_squad_gone():
     with sqlite3.connect(str(path)) as conn:  # 以前的版本记的组队消息（现在 messages.add 不收这一类了）
         conn.execute("INSERT INTO messages (key, at, kind, title, body, link) VALUES ('squad:d:1', ?, 'squad', '发车了', '', '/squad')",
                      (time.time(),))
-    logs = []
-    done = squad_leftovers.clean(logs.append, path)
+    logs = evo_log_list()
+    done = squad_leftovers.clean(path)
     settings = app_settings.load()
     out[f"用过组队：三个文件、两项设置、组队消息都删了，写一行日志（{logs}）"] = (
         done == 5 and len(logs) == 1 and not any(f.exists() for f in squad_leftovers.FILES)
@@ -239,9 +240,9 @@ def check_squad_gone():
     out["别的文件、别的设置、别的消息不碰"] = keep.exists() and settings.get("squad_test_keep") == "留着"
 
     before = app_settings.SETTINGS_PATH.stat().st_mtime_ns
-    logs = []
+    logs = evo_log_list()
     out["删过以后再跑：什么都不做，不写日志、不写 settings.json"] = (
-        squad_leftovers.clean(logs.append, path) == 0 and not logs and app_settings.SETTINGS_PATH.stat().st_mtime_ns == before)
+        squad_leftovers.clean(path) == 0 and not logs and app_settings.SETTINGS_PATH.stat().st_mtime_ns == before)
     keep.unlink()
     app_settings.remove("squad_test_keep")
     return out

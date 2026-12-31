@@ -28,6 +28,7 @@ from collections import Counter
 from unittest import mock
 
 import fake_game
+from _bootstrap import evo_log_list
 from fake_game import SHOTS, _TEMP, load, report, run_collect  # 要在项目代码之前导入
 
 import cv2
@@ -206,8 +207,8 @@ def bars_checks():
     layout.set_game_aspect(None)
     out[f"BarWatch 按 layout 里游戏的比例找，游戏的比例变了马上去掉（{steps}）"] = steps == [False, True, True] and watch.bars is None
 
-    log, clock = [], [0.0]
-    watcher = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0])
+    log, clock = evo_log_list(), [0.0]
+    watcher = game_aspect.AspectWatcher(clock=lambda: clock[0])
     for _ in range(4):
         watcher.check(boxed)
         clock[0] += 0.3
@@ -242,10 +243,10 @@ def detect_checks():
     VIDEO_CONFIG.unlink()
     out["没有这个文件：记录时看游戏画面认"] = game_aspect.from_video_config()[0] is None
 
-    frame, log = np.zeros((1440, 2560, 3), np.uint8), []
+    frame, log = np.zeros((1440, 2560, 3), np.uint8), evo_log_list()
     write_video_config(1, 2560, 1920)
     clock = [0.0]
-    watcher = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0])
+    watcher = game_aspect.AspectWatcher(clock=lambda: clock[0])
     watcher.check(frame)
     auto = layout.game_aspect()
     app_settings.set_value(game_aspect.SETTING_KEY, "16:10")
@@ -271,7 +272,7 @@ def detect_checks():
     ).encode("utf-16")[:-1]
     VIDEO_CONFIG.write_bytes(truncated)
     truncated_aspect = game_aspect.from_video_config()[0]
-    truncated_watcher = game_aspect.AspectWatcher(lambda _: None, clock=lambda: 0.0)
+    truncated_watcher = game_aspect.AspectWatcher(clock=lambda: 0.0)
     truncated_watcher.check(frame)
     truncated_live = layout.game_aspect()
     truncated_watcher.reset()
@@ -309,11 +310,11 @@ class StubGuess:
 def guess_watcher_checks():
     """视频设置文件里没有能用的全屏分辨率：记录程序看游戏画面认（AspectWatcher + AspectGuess，不用截图）。"""
     out = {}
-    frame, small, log = np.zeros((1080, 1920, 3), np.uint8), np.zeros((720, 1280, 3), np.uint8), []
+    frame, small, log = np.zeros((1080, 1920, 3), np.uint8), np.zeros((720, 1280, 3), np.uint8), evo_log_list()
     clock = [0.0]
     VIDEO_CONFIG.write_text('"VideoConfig"\n{\n\t"setting.fullscreen"\t\t"1"\n}\n', encoding="utf-16")  # 1diot 那种：没有分辨率
     stub = StubGuess([4 / 3, None, 16 / 9, 4 / 3, 4 / 3])
-    watcher = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0], guess=stub)
+    watcher = game_aspect.AspectWatcher(clock=lambda: clock[0], guess=stub)
     seen = []
     for _ in range(6):
         watcher.check(frame)
@@ -352,7 +353,7 @@ def guess_watcher_checks():
     watcher.check(small)
     out["文件里有了全屏分辨率：用文件里的，不再认"] = layout.game_aspect() == 4 / 3 and stub.calls == calls
     watcher.reset()
-    plain = game_aspect.AspectWatcher(log.append, clock=lambda: clock[0])
+    plain = game_aspect.AspectWatcher(clock=lambda: clock[0])
     VIDEO_CONFIG.unlink()
     plain.check(frame)
     out["没给 AspectGuess（测试、工具）：和以前一样按截图的比例"] = layout.game_aspect() is None
@@ -403,7 +404,7 @@ def custom_aspect_verify_checks():
         cands_default = guess_a.candidates(frame)
         cands_current = guess_a.candidates(frame, current=16 / 11)
         clock = [0.0]
-        watcher = game_aspect.AspectWatcher([].append, clock=lambda: clock[0], guess=guess_a, bars=None, memory=mem_a)
+        watcher = game_aspect.AspectWatcher(clock=lambda: clock[0], guess=guess_a, bars=None, memory=mem_a)
         watcher.check(frame)
         seen_a = []
         for screen in ("xp", "summary", "xp", "lobby"):
@@ -427,7 +428,7 @@ def custom_aspect_verify_checks():
         table_b = {16 / 9: 0.95, 16 / 10: 0.70, 16 / 11: 0.55, 4 / 3: 0.45, 5 / 4: 0.40}
         guess_b = game_aspect.AspectGuess(_FakeLegends(), lambda: [_FakeScreen(table_b)])
         clock = [0.0]
-        watcher = game_aspect.AspectWatcher([].append, clock=lambda: clock[0], guess=guess_b, bars=None, memory=mem_b)
+        watcher = game_aspect.AspectWatcher(clock=lambda: clock[0], guess=guess_b, bars=None, memory=mem_b)
         watcher.check(frame)
         seen_b = []
         for screen in ("xp", "summary", "xp"):
@@ -444,7 +445,7 @@ def custom_aspect_verify_checks():
         watcher.reset()
 
         clock = [0.0]
-        watcher = game_aspect.AspectWatcher([].append, clock=lambda: clock[0], guess=guess_a, bars=None, memory=mem_b)
+        watcher = game_aspect.AspectWatcher(clock=lambda: clock[0], guess=guess_a, bars=None, memory=mem_b)
         watcher.check(frame)
         init_c = layout.game_aspect()
         seen_c = []

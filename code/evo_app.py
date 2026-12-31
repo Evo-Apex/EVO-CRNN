@@ -32,7 +32,6 @@ import logging
 import multiprocessing
 import os
 import platform
-import re
 import shutil
 import socket
 import sys
@@ -41,7 +40,6 @@ import time
 import traceback
 import webbrowser
 from ctypes import wintypes
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from queue import Empty
 
@@ -68,9 +66,10 @@ import game_window  # noqa: E402
 import hotkey  # noqa: E402
 import storage  # noqa: E402
 import webview2  # noqa: E402
+from evo_log import EVO_LOGE, EVO_LOGI, EVO_LOGW, QueueLogHandler, emit_record, setup_logging  # noqa: E402
 from game_detect import GAME_PROCESSES, game_running  # noqa: E402
 from icons import base_icon  # noqa: E402
-from paths import ASSETS_DIR, CAPTURES_DIR, DATA_DIR, DB_PATH, FROZEN, LOG_DIR  # noqa: E402
+from paths import ASSETS_DIR, CAPTURES_DIR, DATA_DIR, DB_PATH, FROZEN  # noqa: E402
 
 APP_NAME = "Evo"
 # 同一个数据文件夹只能运行一个 Evo（防止同一局被记两遍）；数据文件夹不同（比如测试用的临时文件夹）互不影响
@@ -95,7 +94,7 @@ def hotkey_combo():
     return raw.strip() if isinstance(raw, str) else ""
 
 
-def _async_hotkey_action(action, log=None):
+def _async_hotkey_action(action):
     """把快捷键动作转到守护线程执行并做防重入合并，避免阻塞 Win32 消息循环或连按堆积线程。"""
     lock = threading.Lock()
     state = {"running": False, "pending": False}
@@ -105,8 +104,7 @@ def _async_hotkey_action(action, log=None):
             try:
                 action()
             except Exception as e:
-                if log is not None:
-                    log(f"打开面板的快捷键：按下去要做的动作出错了（{type(e).__name__}: {e}）")
+                EVO_LOGE("evo_app", f"打开面板的快捷键：按下去要做的动作出错了（{type(e).__name__}: {e}）", exc_info=True)
             with lock:
                 if not state["pending"]:
                     state["running"] = False
@@ -137,95 +135,22 @@ def _panel_menu_text(key):
     return f"打开面板 {key.text}" + ("（快捷键没注册上）" if key.error else "")
 
 
-def _wait_and_report_hotkey(key, wait_seconds, log, notify, update_menu, stopped):
+def _wait_and_report_hotkey(key, wait_seconds, notify, update_menu, stopped):
     """等待快捷键注册结果：成功记日志，明确失败才弹托盘通知，超时仍在启动时只记日志不误报失败。"""
     if key.wait(wait_seconds):
-        log(f"打开面板的快捷键：{key.text}")
+        EVO_LOGI("evo_app", f"打开面板的快捷键：{key.text}")
         return
     if stopped.is_set():
         return
     if not key.error:
-        log(f"打开面板的快捷键 {key.text} 等了 {wait_seconds} 秒还没完成注册，先不提示失败")
+        EVO_LOGI("evo_app", f"打开面板的快捷键 {key.text} 等了 {wait_seconds} 秒还没完成注册，先不提示失败")
         return
-    log(f"打开面板的快捷键 {key.text} 没注册上：{key.error}")
+    EVO_LOGI("evo_app", f"打开面板的快捷键 {key.text} 没注册上：{key.error}")
     notify(
         f"快捷键 {key.text} 没注册上（{key.error}）。还可以双击桌面图标、或者右键托盘图标打开 Evo。",
         APP_NAME,
     )
     update_menu()
-
-
-# ---------- 运行记录 ----------
-
-_LEVEL_LABELS = {
-    logging.DEBUG: "DEBUG",
-    logging.INFO: "INFO",
-    logging.WARNING: "WARN",
-    logging.ERROR: "ERROR",
-    logging.CRITICAL: "ERROR",
-}
-_WARN_GLYPH = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\] | {11})?⚠\s*")
-
-
-class _EvoFormatter(logging.Formatter):
-    """落盘与控制台统一输出 [INFO]/[WARN]/[ERROR]，不修改全局 logging 级别名。"""
-
-    def __init__(self):
-        super().__init__("%(asctime)s [%(evo_level)s] %(message)s", "%Y-%m-%d %H:%M:%S")
-
-    def format(self, record):
-        # 此处有意为之 仅在输出格式化阶段映射 WARN 避免改全局 addLevelName 影响单测对 WARNING 的断言
-        record.evo_level = _LEVEL_LABELS.get(record.levelno, record.levelname)
-        return super().format(record)
-
-
-class _QueueLogHandler(logging.Handler):
-    """把子进程里写进 evo 日志器的记录带真实级别转发回托盘主进程。"""
-
-    def __init__(self, queue):
-        super().__init__(logging.INFO)
-        self.queue = queue
-        self.setFormatter(logging.Formatter("%(message)s"))
-
-    def emit(self, record):
-        try:
-            self.queue.put(("log", record.levelno, self.format(record)))
-        except Exception:  # noqa: BLE001 子进程日志转发失败不能反向打断主业务
-            pass
-
-
-def _emit_log(logger, msg, level=None):
-    """单点分级写入：带显式级别直写，否则自动识别行首 ⚠ 告警（落盘去重 ⚠）和 Traceback 错误。"""
-    text = str(msg)
-    if level is None:
-        if "Traceback (most recent call last):" in text:
-            level = logging.ERROR
-        elif _WARN_GLYPH.match(text) or any(_WARN_GLYPH.match(line) for line in text.splitlines()[1:]):
-            # 此处有意为之 多行块内子行带告警标记时整块升档 WARN 保证按级别筛选不漏总结页异常明细
-            level = logging.WARNING
-        else:
-            level = logging.INFO
-    if level == logging.WARNING and _WARN_GLYPH.match(text):
-        # 此处有意为之 仅在落盘入口剥离行首 ⚠ 避免与 [WARN] 重复 且不破坏单测内存回调断言
-        text = _WARN_GLYPH.sub(lambda m: m.group(1) or "", text, count=1)
-    logger.log(level, "%s", text)
-
-
-def _make_log(logger):
-    """生成兼容普通单参 log(msg) 回调且支持显式级别路由的日志函数。"""
-    def emit(msg, level=None):
-        _emit_log(logger, msg, level)
-
-    emit._emit_level = emit
-    return emit
-
-
-def _write_log(log, msg, level=None):
-    """优先走带级别路由的日志入口，单测传入普通 list.append 时原样回退单参调用。"""
-    if level is not None and hasattr(log, "_emit_level"):
-        log._emit_level(msg, level)
-    else:
-        log(msg)
 
 
 def _startup_env_summary():
@@ -260,21 +185,6 @@ def _startup_env_summary():
     parts.append(f"语言 {cfg.get('game_language') or 'auto'}")
     parts.append(f"比例 {cfg.get('game_aspect') or 'auto'}")
     return "环境：" + "｜".join(parts)
-
-
-def setup_logging():
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    logger = logging.getLogger("evo")
-    logger.setLevel(logging.INFO)
-    formatter = _EvoFormatter()
-    handler = RotatingFileHandler(LOG_DIR / "evo.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
-    handler.setFormatter(formatter)
-    logger.addHandler(handler)
-    if sys.stdout is not None:  # 用源码运行时同时打印到终端；打包后没有终端
-        stream = logging.StreamHandler(sys.stdout)
-        stream.setFormatter(formatter)
-        logger.addHandler(stream)
-    return logger
 
 
 # ---------- 只运行一个 ----------
@@ -346,7 +256,7 @@ UPDATE_FIRST_DELAY_BACKGROUND = 120  # 开机自启（--background）时：刚�
 UPDATE_EVERY = 8 * 3600  # 之后每 8 小时检查一次
 
 
-def start_update_checker(log, notify, stop, first_delay=UPDATE_FIRST_DELAY):
+def start_update_checker(notify, stop, first_delay=UPDATE_FIRST_DELAY):
     """用户同意了自动检查新版本（设置 update_auto）才联网：启动 15 秒（开机自启时 2 分钟）后查一次，之后每 8 小时一次。
     发现新版本时用托盘通知提醒，同一个版本只提醒一次；窗口顶部的提示条由面板根据检查结果显示。"""
 
@@ -361,13 +271,13 @@ def start_update_checker(log, notify, stop, first_delay=UPDATE_FIRST_DELAY):
                 result = update_check.check(attempts=2)  # 网不好时隔几秒再试一次
                 if not result["ok"]:
                     if result["error"] != last_error:
-                        _write_log(log, f"检查新版本：没查到（{result['error']}）", logging.WARNING)
+                        EVO_LOGW("evo_app", f"检查新版本：没查到（{result['error']}）")
                     last_error = result["error"]
                 else:
                     last_error = None
                     if result["newer"]:
                         version = result["latest"]["version"]
-                        log(f"检查新版本：发现 {version}" + (f"（{result['note']}）" if result.get("note") else ""))
+                        EVO_LOGI("evo_app", f"检查新版本：发现 {version}" + (f"（{result['note']}）" if result.get("note") else ""))
                         # 点过"以后再说"的版本、已经提醒过的版本都不再弹通知
                         if update_check.available() and app_settings.get("update_notified") != version:
                             notify(f"发现 Evo 新版本 {version}，打开 Evo 查看更新内容。", "Evo 有新版本")
@@ -399,7 +309,7 @@ def thread_error(prefix, e, said):
     return problem + "\n" + traceback.format_exc().rstrip(), problem
 
 
-def start_notice_checker(log, notify, stop, game_running, first_delay=NOTICE_FIRST_DELAY):
+def start_notice_checker(notify, stop, game_running, first_delay=NOTICE_FIRST_DELAY):
     """开发者公告（notice_check.py）："自动检查新版本"开着才联网：启动 20 秒（开机自启时约 2 分钟）后读一次，
     之后每 30 分钟一次；打开窗口时（notice_check.wake）上次读过了 5 分钟也读一次。
     重要公告用托盘通知提醒一次，Apex 开着时不弹（游戏画面上不盖东西），等关了游戏再弹。
@@ -430,7 +340,7 @@ def start_notice_checker(log, notify, stop, game_running, first_delay=NOTICE_FIR
                         else:
                             text = f"公告：没读到（{result['error']}）"
                         if text != said:
-                            log(text)
+                            EVO_LOGI("evo_app", text)
                             said = text
                 pending = [n for n in notice_check.to_notify() if n["id"] not in shown]
                 if pending and not game_running():
@@ -438,7 +348,7 @@ def start_notice_checker(log, notify, stop, game_running, first_delay=NOTICE_FIR
                         shown.add(notice["id"])  # 先记下再弹：后面记"已提醒"失败了也不会再弹
                         notify(notice["text"], "Evo 公告")
                         notice_check.mark_notified(notice["id"])
-                        log(f"公告：用托盘通知提醒了 {notice['id']}")
+                        EVO_LOGI("evo_app", f"公告：用托盘通知提醒了 {notice['id']}")
                     pending = []
                 wait = NOTICE_GAME_WAIT if pending else max(1.0, next_check - time.monotonic())
                 if notice_check.wake.wait(wait):
@@ -449,7 +359,7 @@ def start_notice_checker(log, notify, stop, game_running, first_delay=NOTICE_FIR
             except Exception as e:  # noqa: BLE001 线程里抛出去就一辈子不会再检查公告了，而且看不出来（2026-12-06）
                 text, failed = thread_error("公告：检查时出错，过一会儿再试", e, failed)
                 if text:
-                    log(text)
+                    EVO_LOGI("evo_app", text)
                 if stop.wait(NOTICE_ERROR_WAIT):
                     return
 
@@ -462,7 +372,7 @@ FOLLOW_EVERY = 5 * 60  # 之后每 5 分钟查一次（2026-11-20 用户定的�
 FOLLOW_GAME_WAIT = 60  # Apex 开着（不查）：每分钟看一次游戏关了没有，关了马上查一次
 
 
-def start_follow_checker(log, notify, stop, game_running, first_delay=FOLLOW_FIRST_DELAY, every=FOLLOW_EVERY,
+def start_follow_checker(notify, stop, game_running, first_delay=FOLLOW_FIRST_DELAY, every=FOLLOW_EVERY,
                          game_wait=FOLLOW_GAME_WAIT):
     """关注的主播开播通知（follow_alerts.py；2026-11-20 用户要的）：玩家在电竞页关注了人、打开了"开播时通知我"才联网
     （第一次关注时页面问过），每 5 分钟问一次直播平台，只问关注的那几位；谁刚开播用托盘通知提醒一次。
@@ -495,10 +405,10 @@ def start_follow_checker(log, notify, stop, game_running, first_delay=FOLLOW_FIR
                     import messages  # 消息中心也记一条（2026-12-05）
 
                     messages.add("live", title, body, link="/esports")
-                    log("关注：" + "、".join(player["name"] for player, _ in started) + " 开播了，用托盘通知提醒了")
+                    EVO_LOGI("evo_app", "关注：" + "、".join(player["name"] for player, _ in started) + " 开播了，用托盘通知提醒了")
                 if problem != said:
                     if problem:
-                        log(problem)
+                        EVO_LOGI("evo_app", problem)
                     said = problem
             if follow_alerts.wake.wait(wait):
                 follow_alerts.wake.clear()
@@ -511,7 +421,7 @@ STATS_FIRST_DELAY_BACKGROUND = 180  # 开机自启时：等网络连上
 STATS_EVERY = 3600  # 之后每小时一次（没有要发的就不联网；2026-10-22 用户决定，原来是 8 小时）
 
 
-def start_telemetry(log, stop, first_delay=STATS_FIRST_DELAY):
+def start_telemetry(stop, first_delay=STATS_FIRST_DELAY):
     """用户同意了匿名统计（telemetry.py）才联网：启动 1 分钟（开机自启时 3 分钟）后发一次，之后每小时一次。
     没同意时什么都不做；没有要发的也不联网。发了什么、没发出去都写进日志。"""
 
@@ -527,17 +437,17 @@ def start_telemetry(log, stop, first_delay=STATS_FIRST_DELAY):
                 result = telemetry.send()
                 if result is not None and not result["ok"]:
                     if result["error"] != last_error:
-                        _write_log(log, f"匿名统计：没发出去（{result['error']}），下次再发", logging.WARNING)
+                        EVO_LOGW("evo_app", f"匿名统计：没发出去（{result['error']}），下次再发")
                     last_error = result["error"]
                 elif result is not None:
                     last_error = None
                     if result["matches"] or result["ping"]:
-                        log(f"匿名统计：发送了 {result['matches']} 局" + ("和今天的日活" if result["ping"] else ""))
+                        EVO_LOGI("evo_app", f"匿名统计：发送了 {result['matches']} 局" + ("和今天的日活" if result["ping"] else ""))
                 failed = None
             except Exception as e:  # noqa: BLE001 线程里抛出去就再也不会发了，开关还显示"开"，玩家看不出来（2026-12-06）
                 text, failed = thread_error("匿名统计：发送时出错，下次再试", e, failed)
                 if text:
-                    _write_log(log, text, logging.ERROR)
+                    EVO_LOGE("evo_app", text)
             if stop.wait(STATS_EVERY):
                 return
 
@@ -547,7 +457,7 @@ def start_telemetry(log, stop, first_delay=STATS_FIRST_DELAY):
 SOURCE_BACKUPS = 5  # 源码运行前的数据库备份留最近几份
 
 
-def backup_before_source_run(log):
+def backup_before_source_run():
     """用源码运行、战绩记进安装版的数据库时，先备份一份（正在改的代码万一写坏了正式数据，还能找回来）。
     备份放在数据库旁边，叫 evo.db.bak-source-时间，只留最近几份。返回备份文件（没有数据库时返回 None）。"""
     if not DB_PATH.is_file():
@@ -562,7 +472,7 @@ def backup_before_source_run(log):
         conn.close()
     for old in sorted(DB_PATH.parent.glob(f"{DB_PATH.name}.bak-source-*"))[:-SOURCE_BACKUPS]:
         old.unlink(missing_ok=True)
-    log(f"用源码运行：战绩记进安装版的数据库，启动前已备份到 {backup.name}；截图全部存进项目 {CAPTURES_DIR}")
+    EVO_LOGI("evo_app", f"用源码运行：战绩记进安装版的数据库，启动前已备份到 {backup.name}；截图全部存进项目 {CAPTURES_DIR}")
     return backup
 
 
@@ -621,8 +531,8 @@ def collect_process(stop, queue):
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     evo_logger = logging.getLogger("evo")
     old_level, old_propagate = evo_logger.level, evo_logger.propagate
-    q_handler = _QueueLogHandler(queue)
-    evo_logger.setLevel(logging.INFO)
+    q_handler = QueueLogHandler(queue)
+    evo_logger.setLevel(logging.DEBUG)
     evo_logger.propagate = False
     evo_logger.addHandler(q_handler)
     try:
@@ -630,7 +540,7 @@ def collect_process(stop, queue):
         from capture import NeedRestart
 
         try:
-            live_collect.collect(stop=stop, log=_make_log(evo_logger), status=_QueueStatus(queue),
+            live_collect.collect(stop=stop, status=_QueueStatus(queue),
                                  usage_root=os.getppid())  # 对局中的占用：从托盘程序算起（连同窗口）
         except NeedRestart as e:  # 刚把 Evo 设成「节能」（capture.py）：新开的记录程序才生效
             queue.put(("restart", str(e)))
@@ -647,9 +557,9 @@ def collect_process(stop, queue):
 class Recorder:
     """在后台管理记录：游戏在运行、没暂停时启动记录子程序；游戏关掉、暂停或退出时让它安全停下。"""
 
-    def __init__(self, log, game_names=GAME_PROCESSES, check_seconds=5, on_change=None,
+    def __init__(self, game_names=GAME_PROCESSES, check_seconds=5, on_change=None,
                  heartbeat_timeout=HEARTBEAT_TIMEOUT, heartbeat_grace=HEARTBEAT_STARTUP_GRACE):
-        self.log, self.game_names, self.check_seconds = log, game_names, check_seconds
+        self.game_names, self.check_seconds = game_names, check_seconds
         self.on_change = on_change or (lambda: None)
         self.heartbeat_timeout = heartbeat_timeout
         self.heartbeat_grace = heartbeat_grace
@@ -665,7 +575,7 @@ class Recorder:
         self._proc_started_at = None
         self._killed_proc = None
         self._restarted = False  # 记录程序要求过马上重来（capture.NeedRestart）：只马上重来一次，再要就按出错等一会儿
-        self.screen = game_window.ScreenWatch(log)  # Apex 的窗口挪到副屏、挪回主显示器时写日志（Evo 只截主显示器）
+        self.screen = game_window.ScreenWatch()  # Apex 的窗口挪到副屏、挪回主显示器时写日志（Evo 只截主显示器）
         self._screen_failed = False  # 看窗口在哪块显示器上出了没想到的错：这次游戏开着时不再看
 
     @property
@@ -678,7 +588,7 @@ class Recorder:
 
     def toggle_pause(self):
         self.paused = not self.paused
-        self.log(f"点了{'暂停' if self.paused else '继续'}记录")
+        EVO_LOGI("evo_app", f"点了{'暂停' if self.paused else '继续'}记录")
         self._wake.set()
 
     def hold(self, on):
@@ -693,7 +603,7 @@ class Recorder:
             # 外层不能比 _stop_collect 先结束 否则主进程退出会提前杀掉正在合成录像的子进程
             self._loop_thread.join(timeout=COLLECT_EXIT_WAIT + 5)
             if self._loop_thread.is_alive():
-                self.log("退出时等待记录线程超时，继续关闭面板")
+                EVO_LOGI("evo_app", "退出时等待记录线程超时，继续关闭面板")
 
     def _recording(self):
         return self._proc is not None and self._proc.is_alive()
@@ -704,7 +614,7 @@ class Recorder:
             want = (game and not self.paused and not self.held
                     and time.monotonic() - self._last_error > RETRY_AFTER_ERROR)
             if want and not self._recording():
-                self.log("检测到游戏在运行，开始记录")
+                EVO_LOGI("evo_app", "检测到游戏在运行，开始记录")
                 self._start_collect()
             elif want and self._recording():
                 self._check_heartbeat()
@@ -716,7 +626,7 @@ class Recorder:
                             and now - self._proc_started_at >= RESTART_STABLE_SECONDS):
                         self._restarted = False
             elif not want and self._recording():
-                self.log("停止记录：" + ("已暂停" if self.paused else "游戏已关闭"))
+                EVO_LOGI("evo_app", "停止记录：" + ("已暂停" if self.paused else "游戏已关闭"))
                 self._stop_collect()
             if not game:
                 self._restarted = False
@@ -738,7 +648,7 @@ class Recorder:
             self.screen.check(self.game_names)
         except Exception:  # noqa: BLE001 只是写日志用的，出什么错都不能让记录停下；这次游戏开着时不再看（免得每 5 秒写一遍）
             self._screen_failed = True
-            logging.getLogger("evo").exception("看 Apex 的窗口在哪块显示器上时出错（这次游戏开着时不再看）")
+            EVO_LOGE("evo_app", "看 Apex 的窗口在哪块显示器上时出错（这次游戏开着时不再看）", exc_info=True)
 
     def _start_collect(self):
         ctx = multiprocessing.get_context("spawn")
@@ -765,7 +675,7 @@ class Recorder:
             if elapsed <= self.heartbeat_timeout:
                 return
             reason = f"已 {elapsed:.0f} 秒未收到心跳（超过 {self.heartbeat_timeout} 秒）"
-        _write_log(self.log, f"记录子程序可能卡住（{reason}），正在结束并重启", logging.WARNING)
+        EVO_LOGW("evo_app", f"记录子程序可能卡住（{reason}），正在结束并重启")
         proc, stop_evt = self._proc, self._stop
         self._killed_proc = proc
         self._proc = None
@@ -783,7 +693,7 @@ class Recorder:
                 proc.join(timeout=2)
         if self._restarted:
             self._last_error = time.monotonic()
-            _write_log(self.log, f"刚才已经马上重来过一次，{RETRY_AFTER_ERROR} 秒后重试", logging.WARNING)
+            EVO_LOGW("evo_app", f"刚才已经马上重来过一次，{RETRY_AFTER_ERROR} 秒后重试")
         else:
             self._restarted = True
             self._start_collect()
@@ -798,9 +708,12 @@ class Recorder:
             current = (proc is not self._killed_proc) and (self._proc is None or proc is self._proc)
             if kind == "log":
                 if len(rest) >= 2 and isinstance(rest[0], int):
-                    _write_log(self.log, rest[1], rest[0])
+                    if len(rest) >= 5:
+                        emit_record(rest[0], rest[4], rest[1], mono=rest[2], created=rest[3])
+                    else:
+                        emit_record(rest[0], "evo_app", rest[1])
                 else:
-                    self.log(rest[0])
+                    EVO_LOGI("evo_app", rest[0])
             elif kind == "heartbeat":
                 if proc is self._proc:
                     now = time.monotonic()
@@ -818,14 +731,14 @@ class Recorder:
                 if current:
                     if self._restarted:
                         self._last_error = time.monotonic()
-                        _write_log(self.log, f"{rest[0]}；刚才已经马上重来过一次，{RETRY_AFTER_ERROR} 秒后重试", logging.WARNING)
+                        EVO_LOGW("evo_app", f"{rest[0]}；刚才已经马上重来过一次，{RETRY_AFTER_ERROR} 秒后重试")
                     else:
                         self._restarted = True
-                        _write_log(self.log, f"{rest[0]}，马上重新开始记录", logging.WARNING)
+                        EVO_LOGW("evo_app", f"{rest[0]}，马上重新开始记录")
             elif kind == "error":
                 if current:
                     self._last_error = time.monotonic()
-                    _write_log(self.log, f"记录出错，{RETRY_AFTER_ERROR} 秒后重试：\n{rest[0]}", logging.ERROR)
+                    EVO_LOGE("evo_app", f"记录出错，{RETRY_AFTER_ERROR} 秒后重试：\n{rest[0]}")
         self._wake.set()
 
     def _stop_collect(self):
@@ -839,7 +752,7 @@ class Recorder:
             # 那会让"点安装要等好几分钟"，是产品决定，留给维护者定
             self._proc.join(timeout=COLLECT_EXIT_WAIT)
             if self._proc.is_alive():
-                _write_log(self.log, f"记录子程序 {COLLECT_EXIT_WAIT} 秒内没有停下（可能还在转 MP4 或剪高光），强制结束", logging.ERROR)
+                EVO_LOGE("evo_app", f"记录子程序 {COLLECT_EXIT_WAIT} 秒内没有停下（可能还在转 MP4 或剪高光），强制结束")
                 self._proc.terminate()
         self._last_heartbeat = None
         self._proc_started_at = None
@@ -874,7 +787,7 @@ def _broken_sort_key(path):
     return stamp, seq, path.name
 
 
-def _quarantine_webview_cache(cache_dir, log, *, keep=MAX_BROKEN_BACKUPS):
+def _quarantine_webview_cache(cache_dir, *, keep=MAX_BROKEN_BACKUPS):
     """WebView2 首次初始化失败时把窗口缓存子项移入 broken 子目录，保留 webview 单一根目录并限制历史份数。"""
     cache = Path(cache_dir)
     if not cache.is_dir():
@@ -898,10 +811,10 @@ def _quarantine_webview_cache(cache_dir, log, *, keep=MAX_BROKEN_BACKUPS):
     except OSError as exc:
         if moved == 0:
             shutil.rmtree(backup, ignore_errors=True)
-        _write_log(log, f"隔离旧 WebView2 缓存失败（{exc}），继续重试", logging.WARNING)
+        EVO_LOGW("evo_app", f"隔离旧 WebView2 缓存失败（{exc}），继续重试")
         return False
     if moved:
-        log(f"已隔离可能损坏的 WebView2 缓存到 webview/{backup.name}")
+        EVO_LOGI("evo_app", f"已隔离可能损坏的 WebView2 缓存到 webview/{backup.name}")
     others = sorted(
         (p for p in cache.iterdir() if p.is_dir() and p.name.startswith("broken-") and p != backup),
         key=_broken_sort_key,
@@ -918,8 +831,8 @@ class PanelServer:
     窗口已经开着，就把它调到最前面；窗口打不开或没有 WebView2 时，优先改用本机 Edge/Chrome 独立应用窗口，
     实在没有 Chromium 浏览器才退回系统默认浏览器。"""
 
-    def __init__(self, log, on_window_closed=None):
-        self.log, self.url, self._server = log, None, None
+    def __init__(self, on_window_closed=None):
+        self.url, self._server = None, None
         self._window, self._focus = None, None
         self._shell = None
         self._lock = threading.Lock()
@@ -989,7 +902,7 @@ class PanelServer:
                 if closing_now:
                     shell.close()
                     return
-                self.log(f"已改用独立应用窗口打开面板（{shell.name}）")
+                EVO_LOGI("evo_app", f"已改用独立应用窗口打开面板（{shell.name}）")
                 self._watch_shell(shell)
                 return
             webbrowser.open(url)
@@ -1044,10 +957,14 @@ class PanelServer:
                     continue
                 break
             if kind == "installed":
-                self.log(detail)
+                EVO_LOGI("evo_app", detail)
             elif kind == "log":
-                levelno, text = detail
-                _write_log(self.log, text, levelno)
+                if len(detail) >= 5:
+                    levelno, text, mono, created, module = detail[:5]
+                    emit_record(levelno, module, text, mono=mono, created=created)
+                else:
+                    levelno, text = detail
+                    emit_record(levelno, "evo_app", text)
             else:
                 problem = kind, detail
         if problem is None:
@@ -1060,7 +977,7 @@ class PanelServer:
             with self._lock:
                 self._no_webview2 = True
                 self._webview_broken = True
-            _write_log(self.log, f"WebView2 初始化超时（{detail}），保留现有缓存并改用独立应用窗口或浏览器打开面板", logging.WARNING)
+            EVO_LOGW("evo_app", f"WebView2 初始化超时（{detail}），保留现有缓存并改用独立应用窗口或浏览器打开面板")
             self._open_fallback(url)
             return
         if kind == "webview2-failed":
@@ -1078,19 +995,19 @@ class PanelServer:
                     self._no_webview2 = True
                     self._webview_broken = True
             if should_retry:
-                _write_log(self.log, f"WebView2 初始化失败（{detail}），清理窗口缓存后重试一次", logging.WARNING)
-                _quarantine_webview_cache(DATA_DIR / "webview", self.log)
+                EVO_LOGW("evo_app", f"WebView2 初始化失败（{detail}），清理窗口缓存后重试一次")
+                _quarantine_webview_cache(DATA_DIR / "webview")
                 self._spawn_window(url)
                 return
-            _write_log(self.log, f"WebView2 初始化失败（{detail}），改用独立应用窗口或浏览器打开面板", logging.ERROR)
+            EVO_LOGE("evo_app", f"WebView2 初始化失败（{detail}），改用独立应用窗口或浏览器打开面板")
             self._open_fallback(url)
             return
         if kind == "no-webview2":
             with self._lock:
                 self._no_webview2 = True
-            _write_log(self.log, f"电脑上没有 WebView2（{detail}），改用独立应用窗口或浏览器打开面板", logging.WARNING)
+            EVO_LOGW("evo_app", f"电脑上没有 WebView2（{detail}），改用独立应用窗口或浏览器打开面板")
         else:
-            _write_log(self.log, f"Evo 窗口打不开，改用独立应用窗口或浏览器打开面板。原因：\n{detail}", logging.ERROR)
+            EVO_LOGE("evo_app", f"Evo 窗口打不开，改用独立应用窗口或浏览器打开面板。原因：\n{detail}")
         self._open_fallback(url)
 
     def _start_server(self):
@@ -1106,16 +1023,16 @@ class PanelServer:
                 except SystemExit as exc:
                     if exc.code != 1 or not isinstance(exc.__context__, OSError):
                         raise
-                    _write_log(self.log, f"面板端口 {port} 无法监听：{exc.__context__}", logging.WARNING)
+                    EVO_LOGW("evo_app", f"面板端口 {port} 无法监听：{exc.__context__}")
                 else:
                     break
             else:
-                _write_log(self.log, "打开面板失败：本机端口 5000–5019 均无法监听", logging.ERROR)
+                EVO_LOGE("evo_app", "打开面板失败：本机端口 5000–5019 均无法监听")
                 return None
             threading.Thread(target=self._server.serve_forever, name="panel", daemon=True).start()
             threading.Thread(target=panel_app.warm_templates, name="panel-templates", daemon=True).start()
             self.url = f"http://127.0.0.1:{self._server.server_port}/"
-            self.log(f"面板已启动：{self.url}")
+            EVO_LOGI("evo_app", f"面板已启动：{self.url}")
         return self.url
 
     def close(self):
@@ -1142,7 +1059,7 @@ class PanelServer:
 
 # ---------- 自检 ----------
 
-def check_images(paths, log):
+def check_images(paths):
     """识别几张截图，把结果写进日志。打包后用来确认识别模型和配置都在；以后排查问题也能用。
     每张图各认一次游戏语言（screens.GameScreens），按认出的语言读（英文截图也能自检）。"""
     import game_lang
@@ -1160,12 +1077,12 @@ def check_images(paths, log):
     detector = GameScreens(engine)
     hud = Hud(engine)
     if detector.missing or hud.missing:
-        log(f"自检：这些画面没有参照图（config/templates/）：{'、'.join(detector.missing + hud.missing)}")
+        EVO_LOGI("evo_app", f"自检：这些画面没有参照图（config/templates/）：{'、'.join(detector.missing + hud.missing)}")
     for path in paths:
         try:
             img = load_image(path)
         except ValueError:
-            log(f"自检 {path}：打不开这张图片")
+            EVO_LOGI("evo_app", f"自检 {path}：打不开这张图片")
             continue
         detector = GameScreens(engine)  # 每张图重新认语言（几张图可能是不同语言的）
         screen, lang = detector.detect(img), detector.lang
@@ -1174,7 +1091,7 @@ def check_images(paths, log):
             hud.use_language(lang)
         problems = []
         if len(detector.detectors) > 1 and screen is not None:
-            log(f"自检 {Path(path).name}：游戏语言 {game_lang.label(lang)}")
+            EVO_LOGI("evo_app", f"自检 {Path(path).name}：游戏语言 {game_lang.label(lang)}")
         if screen == "summary":
             results, problems = read_summary(engine, img, cfg)
             v = {k: show(r["value"]) for k, r in results.items()}
@@ -1203,7 +1120,7 @@ def check_images(paths, log):
                     f"队友 {'、'.join(mates)}；右上角 {top}")
         else:
             text = "观战（成盒以后）" if hud.spectating(img) else "没认出是哪个画面"
-        log(f"自检 {Path(path).name}：{text}" + "".join(f"\n    ⚠ {p}" for p in problems))
+        EVO_LOGW("evo_app", f"自检 {Path(path).name}：{text}" + "".join(f"\n    ⚠ {p}" for p in problems))
 
 
 # ---------- 托盘 ----------
@@ -1215,9 +1132,9 @@ class TrayShutdown:
     STOP_WAIT = 3
     QUIT_WAIT = 3
 
-    def __init__(self, icon, recorder, panel, wake, logger):
+    def __init__(self, icon, recorder, panel, wake):
         self.icon, self.recorder, self.panel = icon, recorder, panel
-        self.wake, self.logger = wake, logger
+        self.wake = wake
         self.hotkey = None  # main 里建好快捷键后填上
         self.stopping = threading.Event()
         self._lock = threading.Lock()
@@ -1234,24 +1151,24 @@ class TrayShutdown:
         threading.Thread(target=self._close, args=(reason,), name="exit-cleanup", daemon=True).start()
 
     def _close(self, reason):
-        self.logger.info(reason)
+        EVO_LOGI("evo_app", reason)
         self.wake.set()  # 读公告的线程在等它 不用等满半小时
         try:
             self.icon.visible = False  # 收尾期间不再弹出右键菜单
         except Exception:
-            self.logger.exception("退出时隐藏托盘图标失败")
+            EVO_LOGE("evo_app", "退出时隐藏托盘图标失败", exc_info=True)
         steps = (("注销快捷键", self._stop_hotkey), ("停止记录", self.recorder.quit), ("关闭面板", self.panel.close))
         for name, close in steps:
             try:
                 close()
             except Exception:
-                self.logger.exception("退出时%s失败", name)
+                EVO_LOGE("evo_app", f"退出时{name}失败", exc_info=True)
         self._can_exit.set()
         if not self._loop_done.is_set():
             try:
                 self.icon.stop()
             except Exception:
-                self.logger.exception("退出时停止托盘消息循环失败")
+                EVO_LOGE("evo_app", "退出时停止托盘消息循环失败", exc_info=True)
 
     def _stop_hotkey(self):
         if self.hotkey is not None:
@@ -1260,15 +1177,15 @@ class TrayShutdown:
     def _watch(self):
         # stop 可能阻塞 也可能已把 _running 置 False 却没退出 只认 icon.run 实际返回
         if not self._can_exit.wait(self.CLEANUP_WAIT):
-            self.logger.error("退出收尾超过 %s 秒，停止等待", self.CLEANUP_WAIT)
+            EVO_LOGE("evo_app", f"退出收尾超过 {self.CLEANUP_WAIT} 秒，停止等待")
             self._can_exit.set()
         if self._loop_done.wait(self.STOP_WAIT):
             return
-        self.logger.warning("托盘消息循环未退出，向托盘线程发送 WM_QUIT")
+        EVO_LOGW("evo_app", "托盘消息循环未退出，向托盘线程发送 WM_QUIT")
         if not _user32.PostThreadMessageW(self._tray_thread, WM_QUIT, 0, 0):
-            self.logger.error("向托盘线程发送 WM_QUIT 失败")
+            EVO_LOGE("evo_app", "向托盘线程发送 WM_QUIT 失败")
         if not self._loop_done.wait(self.QUIT_WAIT):
-            self.logger.error("托盘消息循环仍未退出，强制结束 Evo")
+            EVO_LOGE("evo_app", "托盘消息循环仍未退出，强制结束 Evo")
             os._exit(1)
 
     def loop_finished(self):
@@ -1302,9 +1219,9 @@ def main():
         return
 
     if args.check_image:
-        log = setup_logging().info
-        log(f"Evo {storage.APP_VERSION} 自检")
-        check_images(args.check_image, log)
+        setup_logging()
+        EVO_LOGI("evo_app", f"Evo {storage.APP_VERSION} 自检")
+        check_images(args.check_image)
         return
 
     if args.wait_pid:
@@ -1323,39 +1240,39 @@ def main():
         return
 
     hold_app_mutex()
-    logger = setup_logging()
-    log = _make_log(logger)
+    setup_logging()
     # 后台线程里没接住的错误也写进日志（打包后没有终端窗口，出了问题只能看日志）
-    threading.excepthook = lambda a: logger.error(f"后台线程 {a.thread.name if a.thread else ''} 出错",
-                                                  exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
-    log(f"Evo {storage.APP_VERSION} 启动{'（源码运行）' if not FROZEN else ''}。数据文件夹：{DATA_DIR}；"
+    threading.excepthook = lambda a: EVO_LOGE(
+        "evo_app", f"后台线程 {a.thread.name if a.thread else ''} 出错",
+        exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+    EVO_LOGI("evo_app", f"Evo {storage.APP_VERSION} 启动{'（源码运行）' if not FROZEN else ''}。数据文件夹：{DATA_DIR}；"
         f"把这些进程当作游戏：{'、'.join(args.game)}" + ("；只进托盘、不弹窗口（--background）" if args.background else ""))
     try:
-        log(_startup_env_summary())
+        EVO_LOGI("evo_app", _startup_env_summary())
     except Exception as e:  # noqa: BLE001 启动环境摘要异常不阻断启动
-        logger.warning("启动环境摘要采集失败：%s: %s", type(e).__name__, e)
+        EVO_LOGW("evo_app", "启动环境摘要采集失败：%s: %s", type(e).__name__, e)
     if INSTALLED_DATA is not None:
-        backup_before_source_run(log)
-    data_move.after_start(log)  # 刚搬过数据文件夹：删掉旧位置里搬走的东西，窗口顶部说一次
+        backup_before_source_run()
+    data_move.after_start()  # 刚搬过数据文件夹：删掉旧位置里搬走的东西，窗口顶部说一次
     import old_data
 
-    old_data.scan(log)  # 数据文件夹里还没有战绩：找这台电脑上以前的战绩，窗口顶部问要不要接着用（要在写指路文件之前）
-    data_move.remember_location(log)  # 数据文件夹记进 C 盘的指路文件：装了安装版、换了程序文件夹也找得到
+    old_data.scan()  # 数据文件夹里还没有战绩：找这台电脑上以前的战绩，窗口顶部问要不要接着用（要在写指路文件之前）
+    data_move.remember_location()  # 数据文件夹记进 C 盘的指路文件：装了安装版、换了程序文件夹也找得到
     import installed
     import updater
 
     if FROZEN:
-        just_updated = updater.after_start(log)  # 刚一键更新过：结果写进日志、窗口顶部显示一次；过一会儿删掉装过的版本
+        just_updated = updater.after_start()  # 刚一键更新过：结果写进日志、窗口顶部显示一次；过一会儿删掉装过的版本
 
         def update_install_state():
             if just_updated:
-                installed.after_update(log)  # 压缩包版一键更新以后原地变成安装版（2026-11-30 用户定的）
-            installed.sync_registry(log)  # 安装版："应用和功能"里的版本号跟着一键更新改；记下数据文件夹给卸载程序用
+                installed.after_update()  # 压缩包版一键更新以后原地变成安装版（2026-11-30 用户定的）
+            installed.sync_registry()  # 安装版："应用和功能"里的版本号跟着一键更新改；记下数据文件夹给卸载程序用
 
         # 小安装程序被杀毒软件卡住时最多等 2 分钟：放在后台，不耽误托盘图标出来
         threading.Thread(target=update_install_state, name="install-state", daemon=True).start()
-        webview2.unblock(log)  # 用 Windows 自带的解压缩解开的：去掉 DLL 上"从网上下载的"标记，不然窗口打不开
-    autostart.after_start(log)  # 开机自启：程序换了位置、装了安装版就跟着改；状态写进日志
+        webview2.unblock()  # 用 Windows 自带的解压缩解开的：去掉 DLL 上"从网上下载的"标记，不然窗口打不开
+    autostart.after_start()  # 开机自启：程序换了位置、装了安装版就跟着改；状态写进日志
 
     icons = load_icons()
     tips = {"waiting": "等待 Apex 启动", "recording": "正在记录", "paused": "已暂停记录"}
@@ -1366,9 +1283,9 @@ def main():
         if not shutdown.stopping.is_set() and not app_settings.get("tray_tip_shown"):
             icon.notify("Evo 还在后台运行，打游戏时会自动记录。右键托盘图标可以退出。", APP_NAME)
             app_settings.set_value("tray_tip_shown", True)
-            log("第一次关掉窗口：已提示 Evo 还在后台运行")
+            EVO_LOGI("evo_app", "第一次关掉窗口：已提示 Evo 还在后台运行")
 
-    panel = PanelServer(log, on_window_closed=window_closed)
+    panel = PanelServer(on_window_closed=window_closed)
 
     def refresh():
         if shutdown.stopping.is_set():
@@ -1381,7 +1298,7 @@ def main():
         icon.title = f"{APP_NAME} · {text}"
         icon.update_menu()
 
-    recorder = Recorder(log, game_names=set(args.game), check_seconds=args.check_seconds, on_change=refresh)
+    recorder = Recorder(game_names=set(args.game), check_seconds=args.check_seconds, on_change=refresh)
 
     def toggle_pause(_icon, _item):
         if not shutdown.stopping.is_set():
@@ -1389,7 +1306,7 @@ def main():
 
     import notice_check
 
-    shutdown = TrayShutdown(icon, recorder, panel, notice_check.wake, logger)
+    shutdown = TrayShutdown(icon, recorder, panel, notice_check.wake)
     stop_update_checker = shutdown.stopping
 
     def show_window():
@@ -1399,7 +1316,7 @@ def main():
         panel.open()
 
     combo = hotkey_combo()
-    key = hotkey.Hotkey(combo, _async_hotkey_action(show_window, log=log), log=log) if combo else None
+    key = hotkey.Hotkey(combo, _async_hotkey_action(show_window)) if combo else None
     shutdown.hotkey = key  # 退出时先注销快捷键 收尾期间不再弹窗口
 
     def quit_app(_icon, _item):  # 托盘菜单的"退出"（pystray 只接受 0–2 个参数的函数）
@@ -1407,7 +1324,7 @@ def main():
 
     # 一键更新：Apex 开着时不能安装；安装时新版本跑起来以后，让托盘程序像点了"退出"一样退出
     updater.connect(game_running=lambda: game_running(recorder.game_names),
-                    quit_app=lambda: shutdown.request("一键更新：新版本已经开始安装，正在退出……"), log=log)
+                    quit_app=lambda: shutdown.request("一键更新：新版本已经开始安装，正在退出……"))
     # 搬数据文件夹：Apex 开着时不搬；搬的时候按住记录；搬好后打开新的 Evo，自己像点了"退出"一样退出
     data_move.connect(game_running=lambda: game_running(recorder.game_names), hold=recorder.hold,
                       quit_app=lambda: shutdown.request("数据文件夹搬好了，正在退出，新位置的 Evo 马上打开……"),
@@ -1431,7 +1348,7 @@ def main():
                 key.start()
                 threading.Thread(
                     target=_wait_and_report_hotkey,
-                    args=(key, HOTKEY_WAIT, log, icon.notify, icon.update_menu, stop_update_checker),
+                    args=(key, HOTKEY_WAIT, icon.notify, icon.update_menu, stop_update_checker),
                     name="hotkey-tell",
                     daemon=True,
                 ).start()
@@ -1439,28 +1356,28 @@ def main():
                 panel.open(window=not args.no_window)  # 先弹出窗口，其余低优后台检查随后并行启动
             if shutdown.stopping.is_set():
                 return
-            start_update_checker(log, icon.notify, stop_update_checker,  # 用户同意了才联网检查新版本
+            start_update_checker(icon.notify, stop_update_checker,  # 用户同意了才联网检查新版本
                                  UPDATE_FIRST_DELAY_BACKGROUND if args.background else UPDATE_FIRST_DELAY)
-            start_notice_checker(log, icon.notify, stop_update_checker,  # 公告：和检查新版本共用一个开关
+            start_notice_checker(icon.notify, stop_update_checker,  # 公告：和检查新版本共用一个开关
                                  lambda: game_running(recorder.game_names),
                                  NOTICE_FIRST_DELAY_BACKGROUND if args.background else NOTICE_FIRST_DELAY)
-            start_follow_checker(log, icon.notify, stop_update_checker,  # 关注的主播开播通知：玩家打开了才联网
+            start_follow_checker(icon.notify, stop_update_checker,  # 关注的主播开播通知：玩家打开了才联网
                                  lambda: game_running(recorder.game_names),
                                  FOLLOW_FIRST_DELAY_BACKGROUND if args.background else FOLLOW_FIRST_DELAY)
-            start_telemetry(log, stop_update_checker,  # 用户同意了才发匿名统计
+            start_telemetry(stop_update_checker,  # 用户同意了才发匿名统计
                             STATS_FIRST_DELAY_BACKGROUND if args.background else STATS_FIRST_DELAY)
             try:  # 绑定了微信小程序才联网，定时上传战绩（cloud_sync.py）。打包时可以去掉它
                 import cloud_sync  # （tools/evo.spec 的 WITH_CLOUD，小程序上线前的 0.4.x 就是这样）：没有就不同步
             except ImportError:
                 cloud_sync = None
             if cloud_sync is not None:
-                cloud_sync.start(log, stop_update_checker, background=args.background)
+                cloud_sync.start(stop_update_checker, background=args.background)
             import cloud_backup  # 登录了 Evo 账户才联网：Apex 没开时隔几个小时把数据库备份到云端（cloud_backup.py）
 
-            cloud_backup.start(log, stop_update_checker, background=args.background)
+            cloud_backup.start(stop_update_checker, background=args.background)
             import match_sync
 
-            match_sync.start(log, stop_update_checker)
+            match_sync.start(stop_update_checker)
             import pool_leftovers  # 0.8.1–0.8.4 素材池自动上传没传的截图：删掉（Evo 不再自动上传，2026-12-08）
             import squad_leftovers  # 0.8.3–0.8.5 组队大厅留下的几个小文件、设置、消息：删掉（组队大厅下线了，2026-12-10）
 
@@ -1480,18 +1397,18 @@ def main():
                             finally:
                                 conn.close()
                         except Exception:  # noqa: BLE001  单库异常不阻断其余库与启动
-                            logger.exception("清理 %s 过期已删除战绩失败", db_path.name)
+                            EVO_LOGE("evo_app", f"清理 {db_path.name} 过期已删除战绩失败", exc_info=True)
                     if purged:
-                        log(f"自动清理了 {purged} 条超过 {storage.DELETED_MATCH_RETENTION_DAYS} 天的已删除战绩")
+                        EVO_LOGI("evo_app", f"自动清理了 {purged} 条超过 {storage.DELETED_MATCH_RETENTION_DAYS} 天的已删除战绩")
                 except Exception:  # noqa: BLE001  自动清理失败不影响启动
-                    logger.exception("清理过期已删除战绩失败")
-                pool_leftovers.clean(log)
-                squad_leftovers.clean(log)
-                data_move.watch_auto_move(log, stop_update_checker)  # 数据还在 C 盘旧的默认位置：Apex 没开时自动搬到程序旁边
+                    EVO_LOGE("evo_app", "清理过期已删除战绩失败", exc_info=True)
+                pool_leftovers.clean()
+                squad_leftovers.clean()
+                data_move.watch_auto_move(stop_update_checker)  # 数据还在 C 盘旧的默认位置：Apex 没开时自动搬到程序旁边
 
             threading.Thread(target=clean_then_move, name="pool-leftovers", daemon=True).start()
         except Exception:  # noqa: BLE001  打包后没有终端窗口：出错要写进日志，不然什么都看不到
-            logger.exception("启动时出错")
+            EVO_LOGE("evo_app", "启动时出错", exc_info=True)
 
     if not args.background:
         panel.warm()
@@ -1501,7 +1418,7 @@ def main():
         shutdown.loop_finished()
     if key is not None:
         key.stop()  # 可重复调 系统直接结束消息循环时也要注销
-    log("Evo 已退出")
+    EVO_LOGI("evo_app", "Evo 已退出")
 
 
 if __name__ == "__main__":
