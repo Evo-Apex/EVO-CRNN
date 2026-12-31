@@ -1662,6 +1662,315 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertIsInstance(tick["top_snip_jpg"], (bytes, bytearray))
         self.assertLess(len(tick["top_snip_jpg"]), 120 * 585 * 3)
 
+    def test_spectate_dual_channel_isolation_and_squad_r2_attribution(self):
+        import replay_telemetry as rt
+
+        raw_ticks = [
+            # 存活段 0 覆盖 R1 累计伤害 150
+            {"t": 10.0, "segment_id": 0, "damage": 150, "kills": 0, "ring_phase": 1, "ring_clock_sec": 60, "ring_closing": False, "minimap_xy": [0.40, 0.50], "minimap_state": "locked"},
+            {"t": 30.0, "segment_id": 0, "damage": 150, "kills": 0, "ring_phase": 1, "ring_clock_sec": 40, "ring_closing": False, "minimap_xy": [0.41, 0.50], "minimap_state": "locked"},
+            {"t": 55.0, "segment_id": 0, "damage": 150, "kills": 0, "ring_phase": 1, "ring_clock_sec": 15, "ring_closing": True, "minimap_xy": [0.42, 0.50], "minimap_state": "locked"},
+            # 观战缺口段 覆盖 R2 注入对抗性伪造队友伤害 999 与击杀 5
+            {"t": 70.0, "segment_id": 1, "is_spectating": True, "damage": 999, "kills": 5, "ring_phase": 2, "ring_clock_sec": 90, "ring_closing": False},
+            {"t": 120.0, "segment_id": 1, "is_spectating": True, "damage": 999, "kills": 5, "ring_phase": 2, "ring_clock_sec": 40, "ring_closing": False},
+            {"t": 170.0, "segment_id": 1, "is_spectating": True, "damage": 999, "kills": 5, "ring_phase": 2, "ring_clock_sec": 10, "ring_closing": True},
+            # 复活存活段 1 覆盖 R3 累计伤害 210
+            {"t": 190.0, "segment_id": 2, "damage": 210, "kills": 1, "ring_phase": 3, "ring_clock_sec": 55, "ring_closing": False, "minimap_xy": [0.55, 0.55], "minimap_state": "locked"},
+            {"t": 215.0, "segment_id": 2, "damage": 210, "kills": 1, "ring_phase": 3, "ring_clock_sec": 30, "ring_closing": False, "minimap_xy": [0.56, 0.55], "minimap_state": "locked"},
+            {"t": 235.0, "segment_id": 2, "damage": 210, "kills": 1, "ring_phase": 3, "ring_clock_sec": 10, "ring_closing": True, "minimap_xy": [0.56, 0.56], "minimap_state": "locked"},
+        ]
+        segments = [
+            {"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 60.0},
+            {"segment_id": 1, "state": "spectating", "t_start": 65.0, "t_end": 180.0},
+            {"segment_id": 2, "state": "alive", "t_start": 185.0, "t_end": 240.0},
+        ]
+        fullmap_anchors = [
+            {"t": 25.0, "segment_id": 0, "player_xy": [0.41, 0.50], "safe_zone": {"cx": 0.45, "cy": 0.50, "r": 0.25, "round": 1, "source": "fullmap"}},
+            {"t": 100.0, "segment_id": 1, "player_xy": None, "source": "spectate_fullmap", "safe_zone": {"cx": 0.52, "cy": 0.52, "r": 0.16, "round": 2, "source": "fullmap"}},
+            {"t": 200.0, "segment_id": 2, "player_xy": [0.55, 0.55], "safe_zone": {"cx": 0.56, "cy": 0.55, "r": 0.09, "round": 3, "source": "fullmap"}},
+        ]
+        spectate_tracks = [
+            {
+                "segment_id": 1,
+                "points": [
+                    {"t": 75.0, "xy": [0.50, 0.50], "state": "locked"},
+                    {"t": 120.0, "xy": [0.52, 0.52], "state": "locked"},
+                    {"t": 165.0, "xy": [0.53, 0.52], "state": "locked"},
+                ],
+            }
+        ]
+        payload = rt.build_replay_payload(
+            raw_ticks=raw_ticks,
+            segments=segments,
+            fullmap_anchors=fullmap_anchors,
+            spectate_tracks=spectate_tracks,
+            match_meta={"map": "电力区域"},
+        )
+        # 本人伤害不得被观战帧伪造数值污染
+        self.assertIsNotNone(payload["summary"]["final_damage"])
+        self.assertLessEqual(payload["summary"]["final_damage"], 210)
+        self.assertEqual(payload["summary"]["final_damage"], 210)
+        self.assertNotEqual(payload["summary"]["final_damage"], 999)
+        self.assertEqual(payload["summary"]["final_kills"], 1)
+
+        rds = {d["round"]: d for d in payload["ring_decisions"]}
+        self.assertEqual(rds[1]["scope"], "self")
+        self.assertEqual(rds[3]["scope"], "self")
+        self.assertTrue(rds[2]["observed"])
+        self.assertEqual(rds[2]["scope"], "squad_spectate")
+        self.assertEqual(rds[2]["observer_label"], "小队视角（观战中）")
+        self.assertEqual(rds[2]["fights_inside"], 0)
+        self.assertEqual(rds[2]["fights_outside"], 0)
+        self.assertIsNotNone(rds[2]["inside_ratio"])
+        self.assertGreaterEqual(rds[2]["inside_ratio"], 0.0)
+        self.assertLessEqual(rds[2]["inside_ratio"], 1.0)
+
+        # 无观战定位点时降级为 spectating_no_pos
+        no_pos_payload = rt.build_replay_payload(
+            raw_ticks=raw_ticks,
+            segments=segments,
+            fullmap_anchors=fullmap_anchors,
+            spectate_tracks=[],
+            match_meta={"map": "电力区域"},
+        )
+        np_rds = {d["round"]: d for d in no_pos_payload["ring_decisions"]}
+        self.assertTrue(np_rds[2]["observed"])
+        self.assertEqual(np_rds[2]["scope"], "spectating_no_pos")
+        self.assertEqual(np_rds[2]["enter_timing_key"], "spectating")
+
+    def test_algs_multi_match_report_svgs_macro_micro_3v3_and_exports(self):
+        import replay_report as rr
+
+        specs = [
+            ("e_district", "电力区域", "动力小子", 2, "early_hold", "early_hold", True, 10.0, "flatline", 620, 2, "2026-12-25T20:00:00"),
+            ("e_district", "电力区域", "恶灵", 4, "early_hold", "early_hold", False, 22.0, "r301", 740, 3, "2026-12-26T20:00:00"),
+            ("worlds_edge", "世界尽头", "动力小子", 8, "edge_rotate", "wait_rotate", False, 38.0, "flatline", 480, 1, "2026-12-27T20:00:00"),
+            ("worlds_edge", "世界尽头", "恶灵", 11, "edge_rotate", "edge_rotate", False, 22.0, "r99", 530, 1, "2026-12-28T20:00:00"),
+            ("e_district", "电力区域", "动力小子", 3, "early_hold", "early_hold", False, 10.0, "r301", 890, 4, "2026-12-29T20:00:00"),
+            ("worlds_edge", "世界尽头", "恶灵", 14, "edge_rotate", "outside_play", False, 38.0, "flatline", 410, 0, "2026-12-30T20:00:00"),
+        ]
+        timing_labels = {
+            "early_hold": "提前占位",
+            "wait_rotate": "等待期进圈",
+            "edge_rotate": "缩圈贴边",
+            "outside_play": "圈外拉扯",
+        }
+        entries = []
+        for idx, (mslug, mlabel, legend, place, macro_k, micro_k, spec_r2, fdur, wpn, dmg, kills, ts) in enumerate(specs, 1):
+            r2_scope = "squad_spectate" if spec_r2 else "self"
+            f_start = 240.0
+            f_end = f_start + fdur
+            is_l4_unans = idx in (3, 6)
+            fight_row = {
+                "fight_id": 1,
+                "segment_id": 0,
+                "t_start": f_start,
+                "t_last": f_end,
+                "total_damage": dmg // 2,
+                "damage_taken": 180 if is_l4_unans else 120,
+                "kills_gained": kills,
+                "primary_weapon": wpn,
+                "primary_weapon_label": wpn,
+                "formation": {"kind": "tight" if place <= 5 else "spread", "label": "紧密抱团" if place <= 5 else "阵型分散", "nearest_m": 18.0 if place <= 5 else 48.0},
+            }
+            def_eps = []
+            if is_l4_unans:
+                fight_row["defense_pressure"] = {"level": "L4", "outcome": "casualty", "l4_subtype": "L4_unanswered"}
+                def_eps.append({
+                    "side": "defense",
+                    "fight_id": 1,
+                    "t_onset": f_start + 1.0,
+                    "peak_level": "L4",
+                    "outcome": "casualty",
+                    "l4_subtype": "L4_unanswered",
+                    "self_alive_at_onset": True,
+                    "survive_15s": False,
+                    "survive_30s": False,
+                    "inside_ring": False,
+                })
+            else:
+                def_eps.append({
+                    "side": "defense",
+                    "fight_id": 1,
+                    "t_onset": f_start + 2.0,
+                    "peak_level": "L2",
+                    "outcome": "reset_success",
+                    "reset_sec": 6.5,
+                    "self_alive_at_onset": True,
+                    "survive_15s": True,
+                    "survive_30s": True,
+                    "inside_ring": True,
+                })
+            ring_decisions = [
+                {
+                    "round": rnum,
+                    "tier": "macro" if rnum <= 2 else "micro",
+                    "observed": True,
+                    "scope": r2_scope if rnum == 2 else "self",
+                    "t_start": float((rnum - 1) * 90 + 10),
+                    "t_end": float(rnum * 90),
+                    "enter_timing_key": macro_k if rnum <= 2 else micro_k,
+                    "enter_timing": timing_labels[macro_k if rnum <= 2 else micro_k],
+                    "inside_ratio": 0.85 if (macro_k if rnum <= 2 else micro_k) == "early_hold" else 0.35,
+                    "median_edge_m": 25.0 if rnum <= 2 else 12.0,
+                    "fights_inside": 0 if (rnum == 2 and spec_r2) else (1 if rnum == 3 else 0),
+                    "fights_outside": 0 if (rnum == 2 and spec_r2) else (0 if rnum == 3 else 0),
+                }
+                for rnum in range(1, 7)
+            ]
+            replay_dict = {
+                "schema_version": 1,
+                "analysis_revision": ra.ANALYSIS_REVISION,
+                "sealed": True,
+                "source": "offline_video",
+                "ended_at": ts,
+                "duration": 560.0,
+                "map_slug": mslug,
+                "map_label": mlabel,
+                "match": {"map": mlabel, "legend_zh": legend, "placement": place},
+                "summary": {
+                    "final_damage": dmg,
+                    "final_kills": kills,
+                    "fights_count": 1,
+                    "has_trajectory": True,
+                    "overall_trade_ratio": round((dmg // 2) / (180 if is_l4_unans else 120), 2),
+                },
+                "segments": [{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 560.0}],
+                "events": [{"type": "knock", "t": f_start + 3.0}] if kills > 0 else [],
+                "weapon_holds": [{"weapon": wpn, "label": wpn, "t_start": f_start - 5.0, "t_end": f_end + 5.0}],
+                "fights": [fight_row],
+                "ring_decisions": ring_decisions,
+                "pressure": {
+                    "squad_vitals_scope": "full_3p_shields",
+                    "episodes": def_eps,
+                    "armor_swap_events": [],
+                },
+            }
+            entries.append({
+                "key": f"video:2026-12/m{idx}",
+                "source_kind": "video",
+                "video_id": f"2026-12/m{idx}",
+                "match_id": idx,
+                "title": legend,
+                "when": ts[5:16].replace("T", " "),
+                "sort_ts": ts,
+                "map_slug": mslug,
+                "map_label": mlabel,
+                "legend": legend,
+                "duration": 560.0,
+                "source": "offline_video",
+                "analysis_revision": ra.ANALYSIS_REVISION,
+                "vitals_scope": "full_3p_shields",
+                "has_trajectory": True,
+                "replay": replay_dict,
+            })
+
+        rep = rr.build_multi_match_report(entries, limit=10)
+        self.assertEqual(rep["meta"]["match_count"], 6)
+        self.assertIn("<svg", rep["trends_svg"]["damage_svg"])
+        self.assertIn("<svg", rep["trends_svg"]["efficiency_svg"])
+
+        rep2 = rr.build_multi_match_report(entries, limit=2)
+        self.assertIsNone(rep2["trends_svg"]["damage_svg"])
+        self.assertIsNone(rep2["trends_svg"]["efficiency_svg"])
+
+        self.assertEqual(rep["ring_decisions"]["macro"]["spectate_rounds"], 1)
+        self.assertGreaterEqual(len(rep["ring_decisions"]["macro_to_micro"]), 2)
+        dur_counts = {b["key"]: b["fights"] for b in rep["fight_durations"]}
+        self.assertEqual(dur_counts, {"fast": 2, "standard": 2, "prolonged": 2})
+
+        self.assertEqual(len(rep["by_map"]), 2)
+        self.assertEqual(len(rep["by_legend"]), 2)
+        self.assertGreaterEqual(len(rep["by_weapon"]), 2)
+        self.assertTrue(1 <= len(rep["highlights_top5"]) <= 5)
+        self.assertTrue(1 <= len(rep["casualties_top5"]) <= 5)
+        for cs in rep["casualties_top5"]:
+            self.assertTrue(cs.get("prior_ring_context"))
+            self.assertIn("&t=", cs.get("jump_url") or "")
+
+        md_txt = rr.render_report_markdown(rep)
+        html_txt = rr.render_report_html(rep)
+        self.assertIn("不包含未露面", md_txt)
+        self.assertIn("不包含未露面", html_txt)
+        self.assertIn("<svg", html_txt)
+        for bad_drive in ("C:\\", "Q:\\"):
+            self.assertNotIn(bad_drive, md_txt)
+            self.assertNotIn(bad_drive, html_txt)
+
+    def test_pregame_phase_state_machine_and_late_start_degrade(self):
+        import replay_pregame as rpg
+
+        # 构造 160x90 缩略图序列 等待黑帧 高饱和选角条 捍卫者展示
+        dark = np.full((90, 160, 3), 10, dtype=np.uint8)
+        select_f = np.full((90, 160, 3), 72, dtype=np.uint8)
+        select_f[64:86, 19:140:2] = (0, 210, 255)
+        select_f[64:86, 20:140:2] = (40, 20, 20)
+        banner_f = np.full((90, 160, 3), 85, dtype=np.uint8)
+
+        probe_frames = [
+            (0.0, dark),
+            (4.0, dark),
+            (8.0, dark),
+            (16.0, select_f),
+            (24.0, select_f),
+            (32.0, select_f),
+            (40.0, select_f),
+            (48.0, banner_f),
+            (56.0, banner_f),
+            (62.0, banner_f),
+        ]
+        res = rpg.detect_pregame_phases(probe_frames, t_dropship_start=68.0, t_landing=92.0)
+        self.assertTrue(res["available"])
+        self.assertEqual([p["key"] for p in res["phases"]], ["waiting", "legend_select", "squad_banner", "dropship"])
+        self.assertEqual(res["pick_order"], [])
+
+        # 开局晚录运输机小于 5 秒时诚实降级
+        late = rpg.detect_pregame_phases(probe_frames, t_dropship_start=2.0, t_landing=25.0)
+        self.assertFalse(late["available"])
+
+    def test_panel_replay_roster_enrichment_from_sqlite(self):
+        from contextlib import closing
+        from unittest import mock
+        import panel_replay_routes as prr
+        import storage
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "evo_test.db"
+            with closing(storage.connect(db_file)) as conn:
+                cur = conn.execute(
+                    "INSERT INTO matches (legend, map, mode, placement, kills, damage, player_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("恶灵", "电力区域", "排位", 3, 4, 920, "TestSelf"),
+                )
+                mid = int(cur.lastrowid)
+                conn.executemany(
+                    "INSERT INTO teammates (match_id, slot, name, legend) VALUES (?, ?, ?, ?)",
+                    [
+                        (mid, "left", "MateAlpha", "班加罗尔"),
+                        (mid, "right", "MateBeta", "寻血猎犬"),
+                    ],
+                )
+                conn.commit()
+
+            with mock.patch.object(prr, "db_path", lambda: db_file):
+                roster = prr._match_roster_for_match_id(mid)
+                self.assertIsNotNone(roster)
+                assert roster is not None
+                self.assertEqual(roster["id"], mid)
+                self.assertEqual(roster["legend"], "wraith")
+                self.assertEqual(len(roster["teammates"]), 2)
+
+                enriched = prr._enrich_replay_match_roster(
+                    {"sealed": True, "match": {"id": mid, "map": "电力区域"}}
+                )
+                assert enriched is not None
+                mates = enriched["match"]["teammates"]
+                self.assertEqual(len(mates), 2)
+                self.assertEqual([m["slot"] for m in mates], [1, 2])
+                self.assertEqual([m["name"] for m in mates], ["MateAlpha", "MateBeta"])
+                self.assertEqual([m["legend"] for m in mates], ["bangalore", "bloodhound"])
+                self.assertEqual([m["legend_zh"] for m in mates], ["班加罗尔", "寻血猎犬"])
+                self.assertTrue(all(str(m["icon"] or "").startswith("/static/legends/") for m in mates))
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPostMatchReplay)

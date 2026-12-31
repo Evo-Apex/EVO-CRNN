@@ -1,16 +1,28 @@
-"""多局赛后复盘聚合报告引擎 纯读取已封存复盘文件 不改动数据库"""
+"""多局赛后复盘聚合报告引擎 纯读取已封存复盘文件 零重型依赖 不改动数据库"""
 
 from __future__ import annotations
 
 from datetime import datetime
-import html as html_lib
 import json
 from pathlib import Path
 import statistics
 from typing import Any, Sequence
+from urllib.parse import quote
 
 import replay_io
-import replay_pressure
+from replay_report_render import (
+    DEFENSE_LABELS,
+    _render_trend_svgs,
+    render_report_html,
+    render_report_markdown,
+)
+
+__all__ = [
+    "collect_sealed_replays",
+    "build_multi_match_report",
+    "render_report_markdown",
+    "render_report_html",
+]
 
 _RING_STRATEGY_ORDER: tuple[tuple[str, str], ...] = (
     ("early_hold", "提前占位"),
@@ -18,6 +30,7 @@ _RING_STRATEGY_ORDER: tuple[tuple[str, str], ...] = (
     ("edge_rotate", "缩圈贴边"),
     ("outside_play", "圈外拉扯"),
 )
+_RING_STRATEGY_LABELS: dict[str, str] = dict(_RING_STRATEGY_ORDER)
 
 _FORMATION_ORDER: tuple[tuple[str, str], ...] = (
     ("tight", "紧密抱团"),
@@ -26,11 +39,29 @@ _FORMATION_ORDER: tuple[tuple[str, str], ...] = (
     ("spread", "阵型分散"),
 )
 
+_DURATION_BUCKETS: tuple[tuple[str, str], ...] = (
+    ("fast", "速决 ≤15s"),
+    ("standard", "标准 15–30s"),
+    ("prolonged", "拖延 >30s"),
+)
+
+_TACTIC_LABELS: tuple[str, ...] = (
+    "poke_pressure",
+    "crack_pressure",
+    "knock_push",
+    "counter_relief",
+)
+
 _SOURCE_LABELS: dict[str, str] = {
     "offline_video": "录像离线分析",
     "inmatch_buffer": "局内自动封存",
     "liveapi": "自定义赛日志",
 }
+
+_PRINCIPLE4_NOTE = (
+    "本报告仅基于第一视角轨迹、安全区几何与已观测交战事件生成；"
+    "不包含未露面敌队布防、控制台扫描次数、物资库存、队友独立单杀与队内语音信息。"
+)
 
 
 def _median_or_none(vals: Sequence[float]) -> float | None:
@@ -57,12 +88,6 @@ def _fmt_pct(rate: float | None) -> str:
     return f"{round(float(rate) * 100)}%"
 
 
-def _fmt_ratio(val: float | None) -> str:
-    if val is None:
-        return "—"
-    return f"{float(val):.2f}×"
-
-
 def _fmt_clock(sec: float | int | None) -> str:
     s = max(0, int(round(float(sec or 0.0))))
     m, r = divmod(s, 60)
@@ -76,6 +101,20 @@ def _entry_legend_label(replay: dict[str, Any], fallback: str = "") -> str:
         if val:
             return val
     return str(fallback or "").strip() or "未知传奇"
+
+
+def _entry_placement(replay: dict[str, Any]) -> int | None:
+    match = replay.get("match") if isinstance(replay.get("match"), dict) else {}
+    val = match.get("placement")
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        iv = int(val)
+        return iv if 1 <= iv <= 30 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        iv = int(val.strip())
+        return iv if 1 <= iv <= 30 else None
+    return None
 
 
 def _entry_sort_ts(replay: dict[str, Any], fallback: str = "") -> str:
@@ -102,6 +141,178 @@ def _entry_quality_score(entry: dict[str, Any]) -> tuple[int, int, int]:
     return (is_3p, has_traj, is_video)
 
 
+def _jump_url_for(video_id: str | None, match_id: int | None, t_start: float | None = None) -> str:
+    t_part = f"&t={max(0, int(t_start))}" if t_start is not None else ""
+    if video_id:
+        return f"/recordings/replay/view?v={quote(str(video_id), safe='/')}{t_part}"
+    if match_id:
+        return f"/recordings/replay/view?match_id={int(match_id)}{t_part}"
+    return "/recordings/replay/view"
+
+
+def _episode_has_counter(ep: dict[str, Any]) -> bool:
+    if ep.get("linked_counter_id") is not None:
+        return True
+    if ep.get("counter_fire") is True:
+        return True
+    cd = ep.get("counter_damage")
+    return isinstance(cd, (int, float)) and float(cd) > 0
+
+
+def _match_has_respawn(replay: dict[str, Any]) -> bool:
+    segs = replay.get("segments") if isinstance(replay.get("segments"), list) else []
+    if len(segs) > 1:
+        return True
+    evs = replay.get("events") if isinstance(replay.get("events"), list) else []
+    return any(isinstance(ev, dict) and str(ev.get("type") or ev.get("kind") or "") == "respawned" for ev in evs)
+
+
+def _primary_weapon_of_fight(fw: dict[str, Any], replay: dict[str, Any]) -> str:
+    lbl = str(fw.get("primary_weapon_label") or fw.get("primary_weapon") or "").strip()
+    if lbl:
+        return lbl
+    holds = fw.get("weapon_holds") if isinstance(fw.get("weapon_holds"), list) else None
+    if holds is None:
+        holds = replay.get("weapon_holds") if isinstance(replay.get("weapon_holds"), list) else []
+    if not holds:
+        return ""
+    ft0 = float(fw.get("t_start") or 0.0)
+    ft1 = max(ft0, float(fw.get("t_last") or ft0))
+    best_name = ""
+    best_ov = 0.0
+    for item in holds:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("label") or item.get("weapon_zh") or item.get("weapon") or "").strip()
+        if not name:
+            continue
+        hs = item.get("t_start")
+        he = item.get("t_end")
+        if isinstance(hs, (int, float)) and isinstance(he, (int, float)):
+            ov = min(ft1, float(he)) - max(ft0, float(hs))
+            if ov > best_ov:
+                best_ov = ov
+                best_name = name
+        elif not best_name and fw.get("weapon_holds") is not None:
+            best_name = name
+    return best_name
+
+
+def _summarize_pressure_pure(
+    def_episodes: Sequence[dict[str, Any]],
+    off_episodes: Sequence[dict[str, Any]],
+    armor_swaps: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """纯标准库汇总攻防压力分层表 保证多局报告冷启动零 numpy 依赖"""
+    defense_by_level: dict[str, dict[str, Any]] = {}
+    for lvl in ("L1", "L2", "L3", "L4"):
+        grp = [e for e in def_episodes if e.get("peak_level") == lvl]
+        if not grp:
+            continue
+        non_cens = [e for e in grp if e.get("outcome") != "censored"]
+        den = len(non_cens)
+        resets = [e for e in non_cens if e.get("outcome") == "reset_success"]
+        cas = [e for e in non_cens if e.get("outcome") == "casualty"]
+        cw = [e for e in non_cens if e.get("outcome") == "counter_win"]
+        s15 = [e["survive_15s"] for e in grp if e.get("survive_15s") is not None]
+        s30 = [e["survive_30s"] for e in grp if e.get("survive_30s") is not None]
+        rev = [e for e in non_cens if e.get("reversed_to_offense")]
+        in_ring_flags = [e["inside_ring"] for e in grp if isinstance(e.get("inside_ring"), bool)]
+        row: dict[str, Any] = {
+            "count": len(grp),
+            "reset_rate": _rate_or_none(len(resets), den),
+            "casualty_rate": _rate_or_none(len(cas), den),
+            "counter_win_rate": _rate_or_none(len(cw), den),
+            "median_reset_sec": _median_or_none(
+                [float(e["reset_sec"]) for e in resets if e.get("reset_sec") is not None]
+            ),
+            "median_ttc_sec": _median_or_none(
+                [float(e["ttc_sec"]) for e in cas if e.get("ttc_sec") is not None]
+            ),
+            "survive_15s_rate": _rate_or_none(sum(1 for x in s15 if x), len(s15)),
+            "survive_30s_rate": _rate_or_none(sum(1 for x in s30 if x), len(s30)),
+            "reversal_rate": _rate_or_none(len(rev), den),
+            "counter_rate": _rate_or_none(sum(1 for e in grp if _episode_has_counter(e)), len(grp)),
+            "outside_ring_rate": _rate_or_none(sum(1 for x in in_ring_flags if not x), len(in_ring_flags)),
+            "unanswered_rate": None,
+        }
+        if lvl == "L4":
+            unans = sum(1 for e in grp if e.get("l4_subtype") == "L4_unanswered")
+            row["unanswered"] = unans
+            row["traded"] = sum(1 for e in grp if e.get("l4_subtype") == "L4_trade")
+            row["unanswered_rate"] = _rate_or_none(unans, len(grp))
+        defense_by_level[lvl] = row
+
+    def _off_bucket(cls_name: str) -> dict[str, Any]:
+        grp = [e for e in off_episodes if e.get("engagement_class") == cls_name]
+        o1 = [e for e in grp if e.get("peak_level") == "O1"]
+        o2 = [e for e in grp if e.get("peak_level") == "O2"]
+        o3 = [e for e in grp if e.get("peak_level") == "O3"]
+        cracked_eps = [e for e in grp if int(e.get("cracks_audio") or 0) > 0]
+        cracked_to_knock = [
+            e for e in cracked_eps if e.get("peak_level") == "O3" or e.get("outcome") in ("converted", "finished")
+        ]
+        o3_fin = [e for e in o3 if e.get("outcome") == "finished"]
+        return {
+            "O1_count": len(o1),
+            "O2_count": len(o2),
+            "O3_count": len(o3),
+            "crack_to_knock_rate": _rate_or_none(len(cracked_to_knock), len(cracked_eps)),
+            "knock_to_finish_rate": _rate_or_none(len(o3_fin), len(o3)),
+            "median_knock_to_finish_sec": _median_or_none(
+                [float(e["knock_to_finish_sec"]) for e in o3_fin if e.get("knock_to_finish_sec") is not None]
+            ),
+            "median_push_sync": _median_or_none(
+                [float(e["push_sync"]) for e in grp if e.get("push_sync") is not None]
+            ),
+            "median_push_latency_sec": _median_or_none(
+                [float(e["push_latency_sec"]) for e in grp if e.get("push_latency_sec") is not None]
+            ),
+        }
+
+    l2plus_alive = [
+        e for e in def_episodes if e.get("peak_level") in ("L2", "L3", "L4") and e.get("self_alive_at_onset")
+    ]
+    counters = [e for e in off_episodes if e.get("tactic_type") == "counter_relief"]
+    counters_valid = [e for e in counters if e.get("outcome") != "censored"]
+    c_succ = [
+        e for e in counters_valid if e.get("outcome") in ("counter_reversal", "relief_and_reset", "relief_stalled")
+    ]
+    c_rev = [e for e in counters_valid if e.get("outcome") == "counter_reversal"]
+
+    l23_with = [
+        e for e in def_episodes
+        if e.get("peak_level") in ("L2", "L3") and e.get("outcome") != "censored" and e.get("linked_counter_id") is not None
+    ]
+    l23_without = [
+        e for e in def_episodes
+        if e.get("peak_level") in ("L2", "L3") and e.get("outcome") != "censored" and e.get("linked_counter_id") is None
+    ]
+    s15_with = [e["survive_15s"] for e in l23_with if e.get("survive_15s") is not None]
+    s15_without = [e["survive_15s"] for e in l23_without if e.get("survive_15s") is not None]
+
+    return {
+        "defense_by_level": defense_by_level,
+        "offense_commit": _off_bucket("commit"),
+        "offense_poke": _off_bucket("poke"),
+        "tactic_counts": {k: sum(1 for e in off_episodes if e.get("tactic_type") == k) for k in _TACTIC_LABELS},
+        "counter_relief": {
+            "l2plus_alive_episodes": len(l2plus_alive),
+            "counter_count": len(counters),
+            "counter_fire_rate": _rate_or_none(len(counters), len(l2plus_alive)),
+            "success_count": len(c_succ),
+            "success_rate": _rate_or_none(len(c_succ), len(counters_valid)),
+            "reversal_count": len(c_rev),
+            "reversal_rate": _rate_or_none(len(c_rev), len(counters_valid)),
+            "reset_rate_with_counter": _rate_or_none(sum(1 for e in l23_with if e.get("outcome") == "reset_success"), len(l23_with)),
+            "reset_rate_without_counter": _rate_or_none(sum(1 for e in l23_without if e.get("outcome") == "reset_success"), len(l23_without)),
+            "survive_15s_with_counter": _rate_or_none(sum(1 for x in s15_with if x), len(s15_with)),
+            "survive_15s_without_counter": _rate_or_none(sum(1 for x in s15_without if x), len(s15_without)),
+        },
+        "armor_swaps": len(armor_swaps),
+    }
+
+
 def collect_sealed_replays(
     recording_items: Sequence[dict[str, Any]] = (),
     *,
@@ -125,10 +336,7 @@ def collect_sealed_replays(
             continue
         if r_sidecar in seen_paths:
             continue
-        data = replay_io.load_replay_summary(
-            sidecar,
-            base_dir=base_dir,
-        )
+        data = replay_io.load_replay_summary(sidecar, base_dir=base_dir)
         if not isinstance(data, dict):
             continue
         seen_paths.add(r_sidecar)
@@ -171,10 +379,7 @@ def collect_sealed_replays(
                 target = (root_dir / rel).resolve()
                 if target.parent != root_dir.resolve() or target in seen_paths or not target.is_file():
                     continue
-                data = replay_io.load_replay_summary(
-                    target,
-                    base_dir=base_dir,
-                )
+                data = replay_io.load_replay_summary(target, base_dir=base_dir)
                 if not isinstance(data, dict):
                     continue
                 seen_paths.add(target)
@@ -221,18 +426,48 @@ def collect_sealed_replays(
     return deduped
 
 
-def _aggregate_ring_bucket(decisions: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    total = len(decisions)
+def _aggregate_ring_records(
+    records: Sequence[dict[str, Any]],
+    *,
+    spectate_rounds: int,
+    is_macro: bool,
+) -> dict[str, Any]:
+    total = len(records)
     rows: list[dict[str, Any]] = []
     for key, label in _RING_STRATEGY_ORDER:
-        grp = [d for d in decisions if d.get("enter_timing_key") == key]
+        grp = [r for r in records if r["rd"].get("enter_timing_key") == key]
         if not grp:
             continue
-        in_ratios = [float(d["inside_ratio"]) for d in grp if isinstance(d.get("inside_ratio"), (int, float))]
-        edge_ms = [float(d["median_edge_m"]) for d in grp if isinstance(d.get("median_edge_m"), (int, float))]
-        f_in = sum(int(d.get("fights_inside") or 0) for d in grp)
-        f_out = sum(int(d.get("fights_outside") or 0) for d in grp)
-        rows.append({
+        in_ratios = [float(r["rd"]["inside_ratio"]) for r in grp if isinstance(r["rd"].get("inside_ratio"), (int, float))]
+        edge_ms = [float(r["rd"]["median_edge_m"]) for r in grp if isinstance(r["rd"].get("median_edge_m"), (int, float))]
+        f_in = sum(int(r["rd"].get("fights_inside") or 0) for r in grp)
+        f_out = sum(int(r["rd"].get("fights_outside") or 0) for r in grp)
+
+        # 观战圈次绝不混入个人交战伤害 换血比与减员统计
+        combat_grp = [r for r in grp if not r["is_spectate"]]
+        f_dmgs: list[float] = []
+        tr_dealt = 0
+        tr_taken = 0
+        l2_non_cens = 0
+        l2_cas = 0
+        l2_rst = 0
+        for r in combat_grp:
+            for fw in r["fights"]:
+                d_val = int(fw.get("total_damage") or 0)
+                f_dmgs.append(float(d_val))
+                tk = fw.get("damage_taken")
+                if isinstance(tk, (int, float)) and tk >= 0:
+                    tr_dealt += d_val
+                    tr_taken += int(tk)
+            for ep in r["def_eps"]:
+                if ep.get("peak_level") in ("L2", "L3", "L4") and ep.get("outcome") != "censored":
+                    l2_non_cens += 1
+                    if ep.get("outcome") == "casualty":
+                        l2_cas += 1
+                    elif ep.get("outcome") == "reset_success":
+                        l2_rst += 1
+
+        row: dict[str, Any] = {
             "key": key,
             "label": label,
             "count": len(grp),
@@ -241,8 +476,114 @@ def _aggregate_ring_bucket(decisions: Sequence[dict[str, Any]]) -> dict[str, Any
             "avg_edge_m": _mean_or_none(edge_ms, digits=1),
             "fights_inside": f_in,
             "fights_outside": f_out,
+            "combat_rounds": len(combat_grp),
+            "avg_fight_damage": _mean_or_none(f_dmgs, digits=0),
+            "trade_ratio": round(tr_dealt / tr_taken, 2) if tr_taken > 0 else None,
+            "l2plus_casualty_rate": _rate_or_none(l2_cas, l2_non_cens),
+            "l2plus_reset_rate": _rate_or_none(l2_rst, l2_non_cens),
+        }
+        if is_macro:
+            uniq_matches: dict[str, dict[str, Any]] = {r["match_key"]: r for r in grp}
+            m_vals = list(uniq_matches.values())
+            row["reach_r3_rate"] = _rate_or_none(sum(1 for m in m_vals if m["reached_r3"]), len(m_vals))
+            row["respawn_rate"] = _rate_or_none(sum(1 for m in m_vals if m["has_respawn"]), len(m_vals))
+        rows.append(row)
+
+    return {
+        "total_rounds": total,
+        "spectate_rounds": spectate_rounds,
+        "strategies": rows,
+    }
+
+
+def _build_macro_to_micro(match_ring_meta: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    buckets: dict[str, list[dict[str, Any]]] = {"early_hold": [], "late_or_edge": []}
+    for mm in match_ring_meta:
+        dom = mm.get("macro_dominant")
+        if dom == "early_hold":
+            buckets["early_hold"].append(mm)
+        elif dom in ("wait_rotate", "edge_rotate", "outside_play"):
+            buckets["late_or_edge"].append(mm)
+
+    labels = {"early_hold": "大圈提前占位", "late_or_edge": "大圈晚进或贴边"}
+    out: list[dict[str, Any]] = []
+    for key in ("early_hold", "late_or_edge"):
+        grp = buckets[key]
+        if not grp:
+            continue
+        micro_total = sum(m["micro_total"] for m in grp)
+        micro_early = sum(m["micro_early"] for m in grp)
+        m_dealt = sum(m["micro_dealt"] for m in grp)
+        m_taken = sum(m["micro_taken"] for m in grp)
+        places = [int(m["placement"]) for m in grp if isinstance(m.get("placement"), int)]
+        out.append({
+            "key": key,
+            "label": labels[key],
+            "matches": len(grp),
+            "reach_r3_rate": _rate_or_none(sum(1 for m in grp if m["reached_r3"]), len(grp)),
+            "micro_early_hold_rate": _rate_or_none(micro_early, micro_total),
+            "micro_trade_ratio": round(m_dealt / m_taken, 2) if m_taken > 0 else None,
+            "top5_rate": _rate_or_none(sum(1 for p in places if p <= 5), len(places)),
+            "placement_samples": len(places),
+            "avg_placement": _mean_or_none([float(p) for p in places], digits=1),
         })
-    return {"total_rounds": total, "strategies": rows}
+    return out
+
+
+def _aggregate_dim_rows(match_dim_records: Sequence[dict[str, Any]], key_field: str, label_field: str) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in match_dim_records:
+        k = str(rec.get(key_field) or "").strip()
+        if not k or k in ("未知地图", "未知传奇"):
+            continue
+        grouped.setdefault(k, []).append(rec)
+
+    rows: list[dict[str, Any]] = []
+    for k, grp in grouped.items():
+        dmgs = [float(r["damage"]) for r in grp if isinstance(r.get("damage"), (int, float))]
+        kills = [float(r["kills"]) for r in grp if isinstance(r.get("kills"), (int, float))]
+        dealt = sum(int(r["trade_dealt"]) for r in grp)
+        taken = sum(int(r["trade_taken"]) for r in grp)
+        fights = sum(int(r["fights_count"]) for r in grp)
+        prod = sum(int(r["prod_fights"]) for r in grp)
+        l2_den = sum(int(r["l2_non_cens"]) for r in grp)
+        l2_cas = sum(int(r["l2_cas"]) for r in grp)
+        micro_t = sum(int(r["micro_total"]) for r in grp)
+        micro_e = sum(int(r["micro_early"]) for r in grp)
+        rows.append({
+            "key": k,
+            "label": str(grp[0].get(label_field) or k),
+            "matches": len(grp),
+            "small_sample": len(grp) < 2,
+            "avg_damage": _mean_or_none(dmgs, digits=0),
+            "avg_kills": _mean_or_none(kills, digits=1),
+            "trade_ratio": round(dealt / taken, 2) if taken > 0 else None,
+            "productive_rate": _rate_or_none(prod, fights),
+            "l2plus_casualty_rate": _rate_or_none(l2_cas, l2_den),
+            "micro_early_hold_rate": _rate_or_none(micro_e, micro_t),
+        })
+    rows.sort(key=lambda r: (-r["matches"], r["label"]))
+    return rows
+
+
+def _prior_ring_context(t_start: float, observed_rings: Sequence[dict[str, Any]]) -> str:
+    best: dict[str, Any] | None = None
+    for rd in observed_rings:
+        if rd.get("scope") == "spectating_no_pos":
+            continue
+        rt0 = float(rd.get("t_start") or 0.0)
+        rt1 = float(rd.get("t_end") or rt0)
+        if rt0 - 2.0 <= t_start <= rt1 + 2.0:
+            best = rd
+            break
+        if rt0 <= t_start:
+            best = rd
+    if not best:
+        return "无安全区观测"
+    rnum = int(best.get("round") or 0)
+    t_key = str(best.get("enter_timing_key") or "")
+    t_lbl = str(best.get("enter_timing") or _RING_STRATEGY_LABELS.get(t_key) or "已观测")
+    return f"R{rnum} {t_lbl}" if rnum > 0 else t_lbl
 
 
 def _build_insights(
@@ -253,6 +594,8 @@ def _build_insights(
     offense: dict[str, Any],
     rings: dict[str, Any],
     formations: Sequence[dict[str, Any]],
+    fight_durations: Sequence[dict[str, Any]],
+    match_rows: Sequence[dict[str, Any]],
 ) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     if match_count <= 0:
@@ -297,52 +640,78 @@ def _build_insights(
                 + (f"，中位重整 {l2_rst} 秒。" if l2_rst is not None else "。"),
             })
 
-    # 3 交火阵型对比 紧密协同 vs 阵型脱节
+    # 3 前后半程伤害与换血走势对比
+    if match_count >= 6:
+        chrono = list(reversed(match_rows))
+        mid = len(chrono) // 2
+        early_half, late_half = chrono[:mid], chrono[mid:]
+        e_dmgs = [float(r["damage"]) for r in early_half if isinstance(r.get("damage"), (int, float))]
+        l_dmgs = [float(r["damage"]) for r in late_half if isinstance(r.get("damage"), (int, float))]
+        if len(e_dmgs) >= 2 and len(l_dmgs) >= 2:
+            e_avg, l_avg = sum(e_dmgs) / len(e_dmgs), sum(l_dmgs) / len(l_dmgs)
+            delta = int(round(l_avg - e_avg))
+            if abs(delta) >= 120:
+                tone = "good" if delta > 0 else "warn"
+                direction = "上升" if delta > 0 else "回落"
+                e_tr = sum(r["trade_dealt"] for r in early_half) / max(1, sum(r["trade_taken"] for r in early_half))
+                l_tr = sum(r["trade_dealt"] for r in late_half) / max(1, sum(r["trade_taken"] for r in late_half))
+                tr_note = (
+                    f"，换血比由 {e_tr:.2f}× 变为 {l_tr:.2f}×。"
+                    if sum(r["trade_taken"] for r in early_half) > 0 and sum(r["trade_taken"] for r in late_half) > 0
+                    else "。"
+                )
+                out.append({
+                    "tone": tone,
+                    "title": f"后半程场均伤害{direction} {abs(delta)}",
+                    "detail": f"前 {len(early_half)} 局场均 {int(round(e_avg))}，后 {len(late_half)} 局场均 {int(round(l_avg))}{tr_note}",
+                })
+
+    # 4 3v3 拖延交火减员风险
+    fd_map = {b["key"]: b for b in fight_durations}
+    fd_fast = fd_map.get("fast")
+    fd_slow = fd_map.get("prolonged")
+    if fd_slow and fd_slow["fights"] >= 3 and fd_slow.get("l2plus_casualty_rate") is not None:
+        sc = float(fd_slow["l2plus_casualty_rate"])
+        fc = float(fd_fast["l2plus_casualty_rate"]) if fd_fast and fd_fast.get("l2plus_casualty_rate") is not None else None
+        if (fc is not None and sc >= fc + 0.15) or (fc is None and sc >= 0.45):
+            cmp_txt = f"，高于速决（≤15s）的 {_fmt_pct(fc)}" if fc is not None else ""
+            out.append({
+                "tone": "warn",
+                "title": f"超过 30 秒交火减员率偏高（{_fmt_pct(sc)}）",
+                "detail": f"拖延战共 {fd_slow['fights']} 波{cmp_txt}，若 20–30 秒内无法形成人数差可评估拉脱重整。",
+            })
+
+    # 5 大圈向小圈传导效应
+    m2m = {r["key"]: r for r in (rings.get("macro_to_micro") or [])}
+    me = m2m.get("early_hold")
+    ml = m2m.get("late_or_edge")
+    if me and ml and me["matches"] >= 2 and ml["matches"] >= 2:
+        er, lr = me.get("micro_early_hold_rate"), ml.get("micro_early_hold_rate")
+        if er is not None and lr is not None and (float(er) - float(lr)) >= 0.15:
+            out.append({
+                "tone": "good",
+                "title": "大圈提前占位带动小圈站位",
+                "detail": f"大圈提前占位组小圈提前占位率 {_fmt_pct(er)}，高于晚进或贴边组的 {_fmt_pct(lr)}。",
+            })
+
+    # 6 交火阵型对比 紧密协同 vs 阵型脱节
     by_form = {f["key"]: f for f in formations}
-    f_tight = by_form.get("tight")
-    f_spread = by_form.get("spread")
+    f_tight, f_spread = by_form.get("tight"), by_form.get("spread")
     if f_tight and f_spread and f_tight["fights"] >= 2 and f_spread["fights"] >= 2:
-        tr_t = f_tight.get("trade_ratio")
-        tr_s = f_spread.get("trade_ratio")
+        tr_t, tr_s = f_tight.get("trade_ratio"), f_spread.get("trade_ratio")
         if tr_t is not None and tr_s is not None and tr_t >= tr_s + 0.35:
             out.append({
                 "tone": "warn",
                 "title": f"阵型脱节换血明显吃亏（{tr_s:.2f}× vs {tr_t:.2f}×）",
                 "detail": f"紧密协同 {f_tight['fights']} 波换血比 {tr_t:.2f}×，阵型脱节 {f_spread['fights']} 波仅 {tr_s:.2f}×。",
             })
-        elif f_spread["casualty_rate"] is not None and f_tight["casualty_rate"] is not None:
-            if float(f_spread["casualty_rate"]) >= float(f_tight["casualty_rate"]) + 0.15:
-                out.append({
-                    "tone": "warn",
-                    "title": f"脱节交火减员风险更高（{_fmt_pct(f_spread['casualty_rate'])}）",
-                    "detail": f"阵型脱节交火减员率 {_fmt_pct(f_spread['casualty_rate'])}，高于紧密协同的 {_fmt_pct(f_tight['casualty_rate'])}。",
-                })
 
-    # 4 进圈决策 大小圈占比特征
-    micro = rings.get("micro") or {}
-    if int(micro.get("total_rounds") or 0) >= 3:
-        st_map = {s["key"]: s for s in (micro.get("strategies") or [])}
-        out_r = st_map.get("outside_play")
-        early_r = st_map.get("early_hold")
-        if out_r and (out_r.get("share") or 0) >= 0.35:
-            out.append({
-                "tone": "warn",
-                "title": f"小圈（R3–R6）圈外滞留偏多（{_fmt_pct(out_r['share'])}）",
-                "detail": f"已观测 {micro['total_rounds']} 个小圈中有 {out_r['count']} 圈长期在圈外作战，可适当提前抢点。",
-            })
-        elif early_r and (early_r.get("share") or 0) >= 0.45:
-            out.append({
-                "tone": "good",
-                "title": f"小圈提前占位执行稳定（{_fmt_pct(early_r['share'])}）",
-                "detail": f"已观测 {micro['total_rounds']} 个小圈中有 {early_r['count']} 圈提前进圈站位，平均圈内占比 {_fmt_pct(early_r.get('avg_inside_ratio'))}。",
-            })
-
-    # 5 样本提示 防止单局或少量对局被过度解读
+    # 7 样本不足或兜底摘要
     if match_count < 3:
         out.append({
             "tone": "info",
             "title": f"当前仅纳入 {match_count} 局，统计趋势仅供参考",
-            "detail": "批量分析更多本机录像后，防守减员曲线与阵型换血对比会更稳定。",
+            "detail": "批量分析更多本机录像后，走势图、大圈传导与阵型换血对比会更稳定。",
         })
     elif not out and overview.get("overall_trade_ratio") is not None:
         out.append({
@@ -351,7 +720,7 @@ def _build_insights(
             "detail": f"场均伤害 {overview['avg_damage']}，场均 {overview['avg_fights']} 波交火，有效交火率 {_fmt_pct(overview.get('productive_fight_rate'))}。",
         })
 
-    return out[:4]
+    return out[:5]
 
 
 def build_multi_match_report(
@@ -365,7 +734,6 @@ def build_multi_match_report(
     """按筛选条件聚合多局已封存复盘 生成完整结构化诊断报告"""
     all_entries = list(entries or ())
 
-    # 先从全量已封存复盘里提取可用筛选选项
     maps_seen: dict[str, str] = {}
     legends_seen: set[str] = set()
     for e in all_entries:
@@ -396,7 +764,6 @@ def build_multi_match_report(
     eff_limit = int(limit) if isinstance(limit, int) and limit > 0 else 0
     picked = filtered[:eff_limit] if eff_limit > 0 else filtered
 
-    # 聚合全部核心维度
     dmgs: list[float] = []
     kills_list: list[float] = []
     fight_counts: list[float] = []
@@ -413,9 +780,17 @@ def build_multi_match_report(
     all_def_eps: list[dict[str, Any]] = []
     all_off_eps: list[dict[str, Any]] = []
     all_armor_swaps: list[dict[str, Any]] = []
-    macro_rings: list[dict[str, Any]] = []
-    micro_rings: list[dict[str, Any]] = []
+    macro_records: list[dict[str, Any]] = []
+    micro_records: list[dict[str, Any]] = []
+    macro_spectate_cnt = 0
+    micro_spectate_cnt = 0
+    match_ring_meta: list[dict[str, Any]] = []
+    match_dim_records: list[dict[str, Any]] = []
+    weapon_buckets: dict[str, list[dict[str, Any]]] = {}
+    dur_buckets: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in _DURATION_BUCKETS}
     form_buckets: dict[str, list[dict[str, Any]]] = {k: [] for k, _ in _FORMATION_ORDER}
+    highlight_cands: list[tuple[float, dict[str, Any]]] = []
+    casualty_cands: list[tuple[tuple[int, float, float], dict[str, Any]]] = []
 
     full_3p_count = 0
     traj_count = 0
@@ -426,10 +801,14 @@ def build_multi_match_report(
     for e in picked:
         data = e["replay"]
         summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-        fights = data.get("fights") if isinstance(data.get("fights"), list) else []
-        events = data.get("events") if isinstance(data.get("events"), list) else []
-        rings_list = data.get("ring_decisions") if isinstance(data.get("ring_decisions"), list) else []
+        fights = [fw for fw in (data.get("fights") or []) if isinstance(fw, dict)]
+        events = [ev for ev in (data.get("events") or []) if isinstance(ev, dict)]
+        rings_list = [rd for rd in (data.get("ring_decisions") or []) if isinstance(rd, dict)]
         pressure = data.get("pressure") if isinstance(data.get("pressure"), dict) else {}
+        eps = [ep for ep in (pressure.get("episodes") or []) if isinstance(ep, dict)]
+        swaps = [sw for sw in (pressure.get("armor_swap_events") or []) if isinstance(sw, dict)]
+        def_m = [ep for ep in eps if ep.get("side") == "defense"]
+        off_m = [ep for ep in eps if ep.get("side") == "offense"]
 
         dur = float(e.get("duration") or 0.0)
         tot_dur += dur
@@ -446,64 +825,263 @@ def build_multi_match_report(
             kills_list.append(float(fkills))
         fight_counts.append(float(len(fights)))
         tot_fights += len(fights)
-        tot_prod_fights += int(summary.get("productive_fights") or 0)
         tot_knocks += int(summary.get("knocks_count") or 0)
         tot_enemy_cracks += int(summary.get("enemy_shield_cracks") or 0)
         if isinstance(summary.get("self_shield_breaks"), (int, float)):
             tot_self_breaks += int(summary["self_shield_breaks"])
 
+        observed_rings = [rd for rd in rings_list if rd.get("observed")]
+        has_respawn = _match_has_respawn(data)
+        max_r2_end = max(
+            (float(rd.get("t_end") or 0.0) for rd in observed_rings if int(rd.get("round") or 0) in (1, 2)),
+            default=0.0,
+        )
+        reached_r3 = any(int(rd.get("round") or 0) >= 3 for rd in observed_rings) or (
+            max_r2_end > 0 and dur >= max_r2_end + 15.0
+        )
+
+        # 大圈与小圈决策聚合 严格区分观战队友圈次
+        m_macro_strats: list[str] = []
+        m_micro_total = 0
+        m_micro_early = 0
+        m_micro_dealt = 0
+        m_micro_taken = 0
+        if observed_rings:
+            ring_match_count += 1
+            for rd in observed_rings:
+                rnum = int(rd.get("round") or 0)
+                scope = str(rd.get("scope") or "self")
+                if scope == "spectating_no_pos":
+                    if 1 <= rnum <= 2:
+                        macro_spectate_cnt += 1
+                    elif rnum >= 3:
+                        micro_spectate_cnt += 1
+                    continue
+                is_spec = scope == "squad_spectate"
+                rt0 = float(rd.get("t_start") or 0.0)
+                rt1 = float(rd.get("t_end") or rt0)
+                r_fights = [fw for fw in fights if rt0 - 2.0 <= float(fw.get("t_start") or 0.0) <= rt1 + 2.0]
+                r_defs = [ep for ep in def_m if rt0 - 2.0 <= float(ep.get("t_onset") or 0.0) <= rt1 + 2.0]
+                rec = {
+                    "match_key": e["key"],
+                    "rd": rd,
+                    "is_spectate": is_spec,
+                    "fights": r_fights,
+                    "def_eps": r_defs,
+                    "reached_r3": reached_r3,
+                    "has_respawn": has_respawn,
+                }
+                if 1 <= rnum <= 2:
+                    if is_spec:
+                        macro_spectate_cnt += 1
+                    macro_records.append(rec)
+                    tk_key = str(rd.get("enter_timing_key") or "")
+                    if tk_key:
+                        m_macro_strats.append(tk_key)
+                elif rnum >= 3:
+                    if is_spec:
+                        micro_spectate_cnt += 1
+                    micro_records.append(rec)
+                    m_micro_total += 1
+                    if rd.get("enter_timing_key") == "early_hold":
+                        m_micro_early += 1
+                    if not is_spec:
+                        for fw in r_fights:
+                            tk = fw.get("damage_taken")
+                            if isinstance(tk, (int, float)) and tk >= 0:
+                                m_micro_dealt += int(fw.get("total_damage") or 0)
+                                m_micro_taken += int(tk)
+
+        macro_dom = None
+        if m_macro_strats:
+            counts: dict[str, int] = {}
+            for sk in m_macro_strats:
+                counts[sk] = counts.get(sk, 0) + 1
+            best_cnt = max(counts.values())
+            for sk in reversed(m_macro_strats):
+                if counts[sk] == best_cnt:
+                    macro_dom = sk
+                    break
+        placement = _entry_placement(data)
+        if macro_dom:
+            match_ring_meta.append({
+                "macro_dominant": macro_dom,
+                "reached_r3": reached_r3,
+                "micro_total": m_micro_total,
+                "micro_early": m_micro_early,
+                "micro_dealt": m_micro_dealt,
+                "micro_taken": m_micro_taken,
+                "placement": placement,
+            })
+
+        # 按对局聚合交火 阵型 武器 时长 高光与关键减员
         has_form_in_match = False
-        knocks_ev = [ev for ev in events if isinstance(ev, dict) and ev.get("type") == "knock"]
+        knocks_ev = [ev for ev in events if ev.get("type") == "knock"]
+        m_dealt = 0
+        m_taken = 0
+        m_prod_fights = 0
         for fw in fights:
-            if not isinstance(fw, dict):
-                continue
             d_val = int(fw.get("total_damage") or 0)
+            k_gain = int(fw.get("kills_gained") or 0)
+            t0 = float(fw.get("t_start") or 0.0)
+            t1 = max(t0, float(fw.get("t_last") or t0))
+            f_dur = max(0.0, t1 - t0)
             fight_dmgs.append(float(d_val))
             tk_val = fw.get("damage_taken")
-            if isinstance(tk_val, (int, float)) and tk_val >= 0:
+            has_tk = isinstance(tk_val, (int, float)) and tk_val >= 0
+            f_tr = round(d_val / float(tk_val), 2) if has_tk and float(tk_val) > 0 else None
+            if has_tk:
                 tot_dealt_for_trade += d_val
                 tot_taken_for_trade += int(tk_val)
+                m_dealt += d_val
+                m_taken += int(tk_val)
+
+            is_prod = k_gain > 0 or bool(fw.get("productive")) or any(
+                t0 - 2.0 <= float(ev.get("t", -99)) <= t1 + 3.0 for ev in knocks_ev
+            )
+            if is_prod:
+                m_prod_fights += 1
+            dp = fw.get("defense_pressure") if isinstance(fw.get("defense_pressure"), dict) else {}
+            dp_lvl = str(dp.get("level") or dp.get("peak_level") or "")
+            dp_out = str(dp.get("outcome") or "")
+            is_cas = dp_out == "casualty" or dp_lvl == "L4"
+
+            linked_l2 = [
+                ep for ep in def_m
+                if ep.get("peak_level") in ("L2", "L3", "L4")
+                and (
+                    (fw.get("fight_id") is not None and ep.get("fight_id") == fw.get("fight_id"))
+                    or (t0 - 2.0 <= float(ep.get("t_onset") or -99) <= t1 + 4.0)
+                )
+            ]
+            reset_secs = [
+                float(ep["reset_sec"])
+                for ep in linked_l2
+                if ep.get("outcome") == "reset_success" and ep.get("reset_sec") is not None
+            ]
+            if not reset_secs and isinstance(dp.get("reset_sec"), (int, float)):
+                reset_secs.append(float(dp["reset_sec"]))
+            l2_cas_flag = is_cas or any(ep.get("outcome") == "casualty" for ep in linked_l2)
+
+            dur_key = "fast" if f_dur <= 15.0 else ("standard" if f_dur <= 30.0 else "prolonged")
+            dur_buckets[dur_key].append({
+                "damage": d_val,
+                "taken": int(tk_val) if has_tk else None,
+                "productive": is_prod,
+                "l2_casualty": l2_cas_flag,
+                "reset_secs": reset_secs,
+            })
+
+            wpn = _primary_weapon_of_fight(fw, data)
+            if wpn:
+                weapon_buckets.setdefault(wpn, []).append({
+                    "damage": d_val,
+                    "taken": int(tk_val) if has_tk else None,
+                    "productive": is_prod,
+                })
 
             form = fw.get("formation") if isinstance(fw.get("formation"), dict) else None
             f_kind = str(form.get("kind") or "") if form else ""
             if f_kind in form_buckets:
                 has_form_in_match = True
-                t0, t1 = float(fw.get("t_start") or 0.0), float(fw.get("t_last") or 0.0)
-                is_prod = int(fw.get("kills_gained") or 0) > 0 or any(
-                    t0 - 2.0 <= float(ev.get("t", -99)) <= t1 + 3.0 for ev in knocks_ev
-                )
-                dp = fw.get("defense_pressure") if isinstance(fw.get("defense_pressure"), dict) else {}
-                is_cas = dp.get("outcome") == "casualty" or dp.get("level") == "L4"
+                peak3 = fw.get("peak_3s_damage")
                 form_buckets[f_kind].append({
                     "damage": d_val,
-                    "taken": int(tk_val) if isinstance(tk_val, (int, float)) and tk_val >= 0 else None,
+                    "peak_3s": float(peak3) if isinstance(peak3, (int, float)) else None,
+                    "taken": int(tk_val) if has_tk else None,
                     "productive": is_prod,
                     "casualty": is_cas,
                     "nearest_m": float(form["nearest_m"]) if isinstance(form.get("nearest_m"), (int, float)) else None,
                 })
+
+            # 高光交火候选
+            jurl = _jump_url_for(e.get("video_id"), e.get("match_id"), t0)
+            tr_bonus = min(180.0, max(0.0, (f_tr - 1.0) * 80.0)) if f_tr is not None else 0.0
+            score = k_gain * 180.0 + float(d_val) + tr_bonus
+            if score > 0:
+                highlight_cands.append((score, {
+                    "when": e["when"],
+                    "map_label": e["map_label"],
+                    "legend": e["legend"],
+                    "clock": _fmt_clock(t0),
+                    "t_start": round(t0, 1),
+                    "damage": d_val,
+                    "kills": k_gain,
+                    "trade_ratio": f_tr,
+                    "duration_s": round(f_dur, 1),
+                    "video_id": e.get("video_id"),
+                    "match_id": e.get("match_id"),
+                    "jump_url": jurl,
+                }))
+
+            # 关键减员倒推候选 L4 无互换优先
+            l4_sub = str(dp.get("l4_subtype") or "")
+            if not l4_sub:
+                for ep in linked_l2:
+                    if ep.get("l4_subtype"):
+                        l4_sub = str(ep["l4_subtype"])
+                        break
+            if is_cas or dp_lvl == "L4":
+                eff_lvl = dp_lvl or (linked_l2[0].get("peak_level") if linked_l2 else "L4")
+                if eff_lvl == "L4" and l4_sub == "L4_unanswered":
+                    prio = 0
+                elif eff_lvl == "L4":
+                    prio = 1
+                else:
+                    prio = 2
+                spread_val = None
+                if form and isinstance(form.get("nearest_m"), (int, float)):
+                    spread_val = round(float(form["nearest_m"]), 1)
+                casualty_cands.append((
+                    (prio, -(float(tk_val) if has_tk else 0.0), -f_dur),
+                    {
+                        "when": e["when"],
+                        "map_label": e["map_label"],
+                        "legend": e["legend"],
+                        "clock": _fmt_clock(t0),
+                        "t_start": round(t0, 1),
+                        "duration_s": round(f_dur, 1),
+                        "pressure_level": f"{eff_lvl} 无互换" if l4_sub == "L4_unanswered" else str(eff_lvl),
+                        "l4_subtype": l4_sub or None,
+                        "spread_m": spread_val,
+                        "prior_ring_context": _prior_ring_context(t0, observed_rings),
+                        "video_id": e.get("video_id"),
+                        "match_id": e.get("match_id"),
+                        "jump_url": jurl,
+                    },
+                ))
+
         if has_form_in_match:
             form_match_count += 1
 
-        observed_rings = [rd for rd in rings_list if isinstance(rd, dict) and rd.get("observed")]
-        if observed_rings:
-            ring_match_count += 1
-            for rd in observed_rings:
-                rnum = int(rd.get("round") or 0)
-                if 1 <= rnum <= 2:
-                    macro_rings.append(rd)
-                elif rnum >= 3:
-                    micro_rings.append(rd)
+        sum_prod = summary.get("productive_fights")
+        m_prod_eff = int(sum_prod) if isinstance(sum_prod, (int, float)) else m_prod_fights
+        tot_prod_fights += m_prod_eff
 
-        eps = pressure.get("episodes") if isinstance(pressure.get("episodes"), list) else []
-        swaps = pressure.get("armor_swap_events") if isinstance(pressure.get("armor_swap_events"), list) else []
-        def_m = [ep for ep in eps if isinstance(ep, dict) and ep.get("side") == "defense"]
-        off_m = [ep for ep in eps if isinstance(ep, dict) and ep.get("side") == "offense"]
         all_def_eps.extend(def_m)
         all_off_eps.extend(off_m)
-        all_armor_swaps.extend([sw for sw in swaps if isinstance(sw, dict)])
+        all_armor_swaps.extend(swaps)
 
         l2p_m = [ep for ep in def_m if ep.get("peak_level") in ("L2", "L3", "L4")]
-        l2p_cas_m = sum(1 for ep in l2p_m if ep.get("outcome") == "casualty")
+        l2p_non_cens_m = [ep for ep in l2p_m if ep.get("outcome") != "censored"]
+        l2p_cas_m = sum(1 for ep in l2p_non_cens_m if ep.get("outcome") == "casualty")
+
+        match_dim_records.append({
+            "map_slug": e.get("map_slug") or "",
+            "map_label": e.get("map_label") or "",
+            "legend": e.get("legend") or "",
+            "damage": fdmg if isinstance(fdmg, (int, float)) else None,
+            "kills": fkills if isinstance(fkills, (int, float)) else None,
+            "trade_dealt": m_dealt,
+            "trade_taken": m_taken,
+            "fights_count": len(fights),
+            "prod_fights": m_prod_eff,
+            "l2_non_cens": len(l2p_non_cens_m),
+            "l2_cas": l2p_cas_m,
+            "micro_total": m_micro_total,
+            "micro_early": m_micro_early,
+        })
+
         match_rows.append({
             "key": e["key"],
             "source_kind": e["source_kind"],
@@ -518,17 +1096,22 @@ def build_multi_match_report(
             "source_label": _SOURCE_LABELS.get(e["source"], e["source"]),
             "damage": int(fdmg) if isinstance(fdmg, (int, float)) else None,
             "kills": int(fkills) if isinstance(fkills, (int, float)) else None,
+            "placement": placement,
             "fights_count": len(fights),
             "trade_ratio": summary.get("overall_trade_ratio"),
+            "trade_dealt": m_dealt,
+            "trade_taken": m_taken,
+            "productive_fight_rate": _rate_or_none(m_prod_eff, len(fights)),
             "l2plus_count": len(l2p_m),
             "l2plus_casualties": l2p_cas_m,
+            "l2plus_casualty_rate": _rate_or_none(l2p_cas_m, len(l2p_non_cens_m)),
             "rings_observed": len(observed_rings),
             "full_3p": e.get("vitals_scope") == "full_3p_shields",
             "has_trajectory": bool(e.get("has_trajectory")),
+            "jump_url": _jump_url_for(e.get("video_id"), e.get("match_id")),
         })
 
-    # 复用单局压力汇总函数 保证单局与跨局口径逐项完全一致
-    press_sum = replay_pressure._summarize_pressure(all_def_eps, all_off_eps, all_armor_swaps)
+    press_sum = _summarize_pressure_pure(all_def_eps, all_off_eps, all_armor_swaps)
     l2p_all = [ep for ep in all_def_eps if ep.get("peak_level") in ("L2", "L3", "L4")]
     l2p_non_cens = [ep for ep in l2p_all if ep.get("outcome") != "censored"]
     l2p_resets = [ep for ep in l2p_non_cens if ep.get("outcome") == "reset_success"]
@@ -577,15 +1160,51 @@ def build_multi_match_report(
             "fights": len(grp),
             "share": _rate_or_none(len(grp), total_form_fights),
             "avg_damage": _mean_or_none([float(r["damage"]) for r in grp], digits=0),
+            "avg_peak_3s": _mean_or_none([float(r["peak_3s"]) for r in grp if r["peak_3s"] is not None], digits=0),
             "trade_ratio": round(f_dealt / f_taken, 2) if f_taken > 0 else None,
             "productive_rate": _rate_or_none(sum(1 for r in grp if r["productive"]), len(grp)),
             "casualty_rate": _rate_or_none(sum(1 for r in grp if r["casualty"]), len(grp)),
             "median_nearest_m": _median_or_none([float(r["nearest_m"]) for r in grp if r["nearest_m"] is not None]),
         })
 
+    tot_dur_fights = sum(len(v) for v in dur_buckets.values())
+    fight_durations_block: list[dict[str, Any]] = []
+    for key, label in _DURATION_BUCKETS:
+        grp = dur_buckets[key]
+        d_dealt = sum(r["damage"] for r in grp if r["taken"] is not None)
+        d_taken = sum(int(r["taken"]) for r in grp if r["taken"] is not None)
+        all_rsts = [v for r in grp for v in r["reset_secs"]]
+        fight_durations_block.append({
+            "key": key,
+            "label": label,
+            "fights": len(grp),
+            "share": _rate_or_none(len(grp), tot_dur_fights),
+            "avg_damage": _mean_or_none([float(r["damage"]) for r in grp], digits=0),
+            "trade_ratio": round(d_dealt / d_taken, 2) if d_taken > 0 else None,
+            "productive_rate": _rate_or_none(sum(1 for r in grp if r["productive"]), len(grp)),
+            "l2plus_casualty_rate": _rate_or_none(sum(1 for r in grp if r["l2_casualty"]), len(grp)),
+            "median_reset_sec": _median_or_none(all_rsts),
+        })
+
+    total_tagged_wpn = sum(len(v) for v in weapon_buckets.values())
+    by_weapon_block: list[dict[str, Any]] = []
+    if total_tagged_wpn >= 3:
+        for wpn, grp in weapon_buckets.items():
+            w_dealt = sum(r["damage"] for r in grp if r["taken"] is not None)
+            w_taken = sum(int(r["taken"]) for r in grp if r["taken"] is not None)
+            by_weapon_block.append({
+                "weapon": wpn,
+                "fights": len(grp),
+                "avg_damage": _mean_or_none([float(r["damage"]) for r in grp], digits=0),
+                "trade_ratio": round(w_dealt / w_taken, 2) if w_taken > 0 else None,
+                "productive_rate": _rate_or_none(sum(1 for r in grp if r["productive"]), len(grp)),
+            })
+        by_weapon_block.sort(key=lambda r: (-r["fights"], r["weapon"]))
+
     rings_block = {
-        "macro": _aggregate_ring_bucket(macro_rings),
-        "micro": _aggregate_ring_bucket(micro_rings),
+        "macro": _aggregate_ring_records(macro_records, spectate_rounds=macro_spectate_cnt, is_macro=True),
+        "micro": _aggregate_ring_records(micro_records, spectate_rounds=micro_spectate_cnt, is_macro=False),
+        "macro_to_micro": _build_macro_to_micro(match_ring_meta),
     }
 
     overview_block = {
@@ -604,6 +1223,9 @@ def build_multi_match_report(
         "total_self_breaks": tot_self_breaks,
     }
 
+    highlight_cands.sort(key=lambda pair: -pair[0])
+    casualty_cands.sort(key=lambda pair: pair[0])
+
     date_vals = [e["when"] for e in picked if e.get("when") and e["when"] != "—"]
     date_range = [date_vals[-1], date_vals[0]] if date_vals else []
     insights = _build_insights(
@@ -613,6 +1235,8 @@ def build_multi_match_report(
         offense=offense_block,
         rings=rings_block,
         formations=formations_block,
+        fight_durations=fight_durations_block,
+        match_rows=match_rows,
     )
 
     return {
@@ -642,315 +1266,20 @@ def build_multi_match_report(
                 if picked
                 else "暂无已封存的赛后复盘数据。"
             ),
+            "principle4_note": _PRINCIPLE4_NOTE,
         },
         "overview": overview_block,
+        "trends_svg": _render_trend_svgs(match_rows),
         "defense_pressure": defense_block,
         "offense_and_counter": offense_block,
         "ring_decisions": rings_block,
+        "fight_durations": fight_durations_block,
         "formations": formations_block,
+        "by_map": _aggregate_dim_rows(match_dim_records, "map_slug", "map_label"),
+        "by_legend": _aggregate_dim_rows(match_dim_records, "legend", "legend"),
+        "by_weapon": by_weapon_block,
+        "highlights_top5": [item for _, item in highlight_cands[:5]],
+        "casualties_top5": [item for _, item in casualty_cands[:5]],
         "insights": insights,
         "matches": match_rows,
     }
-
-
-def render_report_markdown(report: dict[str, Any]) -> str:
-    """将多局复盘聚合报告导出为纯文本 Markdown 零本机路径与隐私字段"""
-    meta = report.get("meta") or {}
-    ov = report.get("overview") or {}
-    dp = report.get("defense_pressure") or {}
-    oc = report.get("offense_and_counter") or {}
-    cr = oc.get("counter_relief") or {}
-    off_c = oc.get("offense_commit") or {}
-    rings = report.get("ring_decisions") or {}
-    forms = report.get("formations") or []
-    insights = report.get("insights") or []
-    matches = report.get("matches") or []
-
-    lines: list[str] = [
-        f"# Evo 多局复盘总览报告（共 {meta.get('match_count', 0)} 局）",
-        "",
-        f"- 生成时间：{report.get('generated_at', '')}",
-        f"- 数据口径：{meta.get('observability_note', '')}",
-    ]
-    dr = meta.get("date_range") or []
-    if len(dr) == 2:
-        lines.append(f"- 时间跨度：{dr[0]} ～ {dr[1]}")
-    lines.append("")
-
-    if insights:
-        lines.append("## 复盘要点")
-        for ins in insights:
-            lines.append(f"- **{ins.get('title', '')}**：{ins.get('detail', '')}")
-        lines.append("")
-
-    lines.extend([
-        "## 核心总览",
-        "",
-        "| 场均伤害 | 整体换血比 | 场均交火 | 单波均伤 | 有效交火率 | 场均击杀 |",
-        "|---:|---:|---:|---:|---:|---:|",
-        f"| {ov.get('avg_damage') if ov.get('avg_damage') is not None else '—'}"
-        f" | {_fmt_ratio(ov.get('overall_trade_ratio'))}"
-        f" | {ov.get('avg_fights') if ov.get('avg_fights') is not None else '—'}"
-        f" | {ov.get('avg_fight_damage') if ov.get('avg_fight_damage') is not None else '—'}"
-        f" | {_fmt_pct(ov.get('productive_fight_rate'))}"
-        f" | {ov.get('avg_kills') if ov.get('avg_kills') is not None else '—'} |",
-        "",
-    ])
-
-    by_lvl = dp.get("by_level") or {}
-    if by_lvl:
-        lines.extend([
-            "## 防守抗压分层（L1–L4）",
-            "",
-            "| 压力等级 | 次数 | 重整成功率 | 减员率 | 15s 零减员 | 30s 零减员 | 中位重整耗时 |",
-            "|---|---:|---:|---:|---:|---:|---:|",
-        ])
-        for lvl in ("L1", "L2", "L3", "L4"):
-            row = by_lvl.get(lvl)
-            if not row:
-                continue
-            lbl = f"{lvl} {replay_pressure.DEFENSE_LABELS.get(lvl, '')}"
-            if lvl == "L4" and (row.get("unanswered") or row.get("traded")):
-                lbl += f"（无互换 {row.get('unanswered', 0)} / 互换 {row.get('traded', 0)}）"
-            rst_s = f"{row['median_reset_sec']}s" if row.get("median_reset_sec") is not None else "—"
-            lines.append(
-                f"| {lbl} | {row.get('count', 0)} | {_fmt_pct(row.get('reset_rate'))}"
-                f" | {_fmt_pct(row.get('casualty_rate'))} | {_fmt_pct(row.get('survive_15s_rate'))}"
-                f" | {_fmt_pct(row.get('survive_30s_rate'))} | {rst_s} |"
-            )
-        lines.append(f"\n> 瞬换甲合计：{dp.get('total_armor_swaps', 0)} 次")
-        lines.append("")
-
-    lines.extend([
-        "## 进攻施压与抗压化解",
-        "",
-        f"- 团战推进 {oc.get('commit_count', 0)} 波 / 远程消耗 {oc.get('poke_count', 0)} 波（团战占比 {_fmt_pct(oc.get('commit_share'))}）",
-        f"- 团战破甲转击倒率：{_fmt_pct(off_c.get('crack_to_knock_rate'))} · 击倒转收割率：{_fmt_pct(off_c.get('knock_to_finish_rate'))}"
-        + (f" · 中位收割 {off_c['median_knock_to_finish_sec']}s" if off_c.get("median_knock_to_finish_sec") is not None else ""),
-        f"- L2+ 承压反打 {cr.get('counter_count', 0)}/{cr.get('l2plus_alive_episodes', 0)} 次 · 化解成功率 {_fmt_pct(cr.get('success_rate'))}"
-        f" · 同级反打重整 {_fmt_pct(cr.get('reset_rate_with_counter'))} vs 纯躲拉电 {_fmt_pct(cr.get('reset_rate_without_counter'))}",
-        "",
-    ])
-
-    for title, key in (("大圈进圈决策（R1–R2）", "macro"), ("小圈进圈决策（R3–R6）", "micro")):
-        bucket = rings.get(key) or {}
-        st_list = bucket.get("strategies") or []
-        if not st_list:
-            continue
-        lines.extend([
-            f"## {title}（共观测 {bucket.get('total_rounds', 0)} 圈）",
-            "",
-            "| 进圈方式 | 圈次 | 占比 | 平均圈内时长占比 | 圈内交火 | 圈外交火 |",
-            "|---|---:|---:|---:|---:|---:|",
-        ])
-        for st in st_list:
-            lines.append(
-                f"| {st['label']} | {st['count']} | {_fmt_pct(st.get('share'))}"
-                f" | {_fmt_pct(st.get('avg_inside_ratio'))} | {st.get('fights_inside', 0)} | {st.get('fights_outside', 0)} |"
-            )
-        lines.append("")
-
-    if forms:
-        lines.extend([
-            "## 交火阵型对比",
-            "",
-            "| 阵型 | 波次 | 占比 | 单波均伤 | 整体换血比 | 有效交火率 | 己方减员率 |",
-            "|---|---:|---:|---:|---:|---:|---:|",
-        ])
-        for fm in forms:
-            tr_s = f"{fm['trade_ratio']:.2f}×" if fm.get("trade_ratio") is not None else "—"
-            avg_d = int(fm["avg_damage"]) if fm.get("avg_damage") is not None else "—"
-            lines.append(
-                f"| {fm['label']} | {fm['fights']} | {_fmt_pct(fm.get('share'))}"
-                f" | {avg_d} | {tr_s} | {_fmt_pct(fm.get('productive_rate'))} | {_fmt_pct(fm.get('casualty_rate'))} |"
-            )
-        lines.append("")
-
-    if matches:
-        lines.extend([
-            "## 纳入对局明细",
-            "",
-            "| 时间 | 地图 | 传奇 | 时长 | 伤害 | 击杀 | 交火 | 换血比 | L2+ 承压 |",
-            "|---|---|---|---:|---:|---:|---:|---:|---:|",
-        ])
-        for m in matches:
-            tr_s = f"{m['trade_ratio']:.2f}×" if m.get("trade_ratio") is not None else "—"
-            dmg_s = str(m["damage"]) if m.get("damage") is not None else "—"
-            k_s = str(m["kills"]) if m.get("kills") is not None else "—"
-            l2_s = f"{m['l2plus_count']}（减员 {m['l2plus_casualties']}）" if m.get("l2plus_count") else "0"
-            lines.append(
-                f"| {m['when']} | {m['map_label']} | {m['legend']} | {m['clock']}"
-                f" | {dmg_s} | {k_s} | {m['fights_count']} | {tr_s} | {l2_s} |"
-            )
-        lines.append("")
-
-    return "\n".join(lines)
-
-
-def render_report_html(report: dict[str, Any]) -> str:
-    """将多局复盘聚合报告导出为独立自包含 HTML 零外部依赖零本机路径"""
-    esc = html_lib.escape
-    meta = report.get("meta") or {}
-    ov = report.get("overview") or {}
-    dp = report.get("defense_pressure") or {}
-    oc = report.get("offense_and_counter") or {}
-    cr = oc.get("counter_relief") or {}
-    off_c = oc.get("offense_commit") or {}
-    rings = report.get("ring_decisions") or {}
-    forms = report.get("formations") or []
-    insights = report.get("insights") or []
-    matches = report.get("matches") or []
-
-    insight_html = ""
-    if insights:
-        items = []
-        for ins in insights:
-            tone = esc(str(ins.get("tone") or "info"))
-            items.append(
-                f'<div class="ins is-{tone}"><strong>{esc(str(ins.get("title") or ""))}</strong>'
-                f'<span>{esc(str(ins.get("detail") or ""))}</span></div>'
-            )
-        insight_html = f'<section class="card"><h2>复盘要点</h2><div class="ins-grid">{"".join(items)}</div></section>'
-
-    kpi_cells = [
-        ("场均伤害", str(ov["avg_damage"]) if ov.get("avg_damage") is not None else "—", f"累计 {ov.get('total_damage', 0):,}"),
-        ("整体换血比", f"{ov['overall_trade_ratio']:.2f}×" if ov.get("overall_trade_ratio") is not None else "—",
-         f"总承伤 {ov['total_damage_taken']:,}" if ov.get("total_damage_taken") else "暂无承伤数据"),
-        ("场均交火", f"{ov['avg_fights']} 波" if ov.get("avg_fights") is not None else "—", f"共 {ov.get('total_fights', 0)} 波"),
-        ("单波均伤", str(ov["avg_fight_damage"]) if ov.get("avg_fight_damage") is not None else "—", f"有效交火率 {_fmt_pct(ov.get('productive_fight_rate'))}"),
-        ("场均击杀", str(ov["avg_kills"]) if ov.get("avg_kills") is not None else "—", f"击杀 {ov.get('total_kills', 0)} · 击倒 {ov.get('total_knocks', 0)}"),
-        ("破甲 / 碎甲", f"{ov.get('total_enemy_cracks', 0)} / {ov.get('total_self_breaks', 0)}", f"瞬换甲 {dp.get('total_armor_swaps', 0)} 次"),
-    ]
-    kpi_html = "".join(
-        f'<div class="kpi"><span class="k">{esc(k)}</span><strong class="v">{esc(v)}</strong><span class="s">{esc(s)}</span></div>'
-        for k, v, s in kpi_cells
-    )
-
-    def_rows = []
-    by_lvl = dp.get("by_level") or {}
-    for lvl in ("L1", "L2", "L3", "L4"):
-        row = by_lvl.get(lvl)
-        if not row:
-            continue
-        lbl = f"{lvl} {replay_pressure.DEFENSE_LABELS.get(lvl, '')}"
-        if lvl == "L4" and (row.get("unanswered") or row.get("traded")):
-            lbl += f"（无互换 {row.get('unanswered', 0)} / 互换 {row.get('traded', 0)}）"
-        rst_s = f"{row['median_reset_sec']}s" if row.get("median_reset_sec") is not None else "—"
-        def_rows.append(
-            f"<tr><th>{esc(lbl)}</th><td>{row.get('count', 0)}</td><td>{_fmt_pct(row.get('reset_rate'))}</td>"
-            f"<td>{_fmt_pct(row.get('casualty_rate'))}</td><td>{_fmt_pct(row.get('survive_15s_rate'))}</td>"
-            f"<td>{_fmt_pct(row.get('survive_30s_rate'))}</td><td>{esc(rst_s)}</td></tr>"
-        )
-    def_table = (
-        '<table><thead><tr><th>压力等级</th><th>次数</th><th>重整率</th><th>减员率</th><th>15s 零减员</th><th>30s 零减员</th><th>中位重整</th></tr></thead>'
-        f'<tbody>{"".join(def_rows)}</tbody></table>'
-        if def_rows
-        else '<p class="note">暂无防守承压采样。</p>'
-    )
-
-    ring_sections = []
-    for title, key in (("大圈（R1–R2）", "macro"), ("小圈（R3–R6）", "micro")):
-        bucket = rings.get(key) or {}
-        st_list = bucket.get("strategies") or []
-        if not st_list:
-            ring_sections.append(f'<div class="sub"><h3>{esc(title)}</h3><p class="note">暂无已观测安全区。</p></div>')
-            continue
-        r_trs = "".join(
-            f"<tr><th>{esc(st['label'])}</th><td>{st['count']}</td><td>{_fmt_pct(st.get('share'))}</td>"
-            f"<td>{_fmt_pct(st.get('avg_inside_ratio'))}</td><td>{st.get('fights_inside', 0)} / {st.get('fights_outside', 0)}</td></tr>"
-            for st in st_list
-        )
-        ring_sections.append(
-            f'<div class="sub"><h3>{esc(title)} · 共 {bucket.get("total_rounds", 0)} 圈</h3>'
-            f'<table><thead><tr><th>策略</th><th>圈次</th><th>占比</th><th>圈内占比</th><th>圈内/外交火</th></tr></thead>'
-            f'<tbody>{r_trs}</tbody></table></div>'
-        )
-
-    form_rows = "".join(
-        f"<tr><th>{esc(fm['label'])}</th><td>{fm['fights']}</td><td>{_fmt_pct(fm.get('share'))}</td>"
-        f"<td>{int(fm['avg_damage']) if fm.get('avg_damage') is not None else '—'}</td>"
-        f"<td>{_fmt_ratio(fm.get('trade_ratio'))}</td>"
-        f"<td>{_fmt_pct(fm.get('productive_rate'))}</td><td>{_fmt_pct(fm.get('casualty_rate'))}</td></tr>"
-        for fm in forms
-    )
-    form_table = (
-        '<table><thead><tr><th>阵型</th><th>波次</th><th>占比</th><th>均伤</th><th>换血比</th><th>有效交火率</th><th>己方减员率</th></tr></thead>'
-        f'<tbody>{form_rows}</tbody></table>'
-        if form_rows
-        else '<p class="note">暂无阵型标注交火。</p>'
-    )
-
-    m_rows = "".join(
-        f"<tr><th>{esc(str(m['when']))}</th><td>{esc(str(m['map_label']))}</td><td>{esc(str(m['legend']))}</td>"
-        f"<td>{esc(str(m['clock']))}</td><td>{m['damage'] if m.get('damage') is not None else '—'}</td>"
-        f"<td>{m['kills'] if m.get('kills') is not None else '—'}</td><td>{m['fights_count']}</td>"
-        f"<td>{_fmt_ratio(m.get('trade_ratio'))}</td>"
-        f"<td>{m['l2plus_count']} / 减员 {m['l2plus_casualties']}</td></tr>"
-        for m in matches
-    )
-
-    return f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Evo 多局复盘总览报告 · {meta.get('match_count', 0)} 局</title>
-<style>
-:root{{--bg:#0d1016;--card:#141923;--line:rgba(148,163,184,.18);--fg:#e6ebf3;--muted:#8d99ae;--good:#34d399;--warn:#f59e0b;--info:#60a5fa;}}
-*{{box-sizing:border-box;}}
-body{{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.6 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;}}
-.wrap{{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px;}}
-header{{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--line);}}
-h1{{margin:0;font-size:22px;}} h2{{margin:0 0 12px;font-size:15px;}} h3{{margin:0 0 8px;font-size:14px;}}
-.note{{color:var(--muted);font-size:12px;margin:4px 0 0;}}
-.card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;}}
-.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;}}
-.kpi{{padding:10px 12px;border:1px solid var(--line);border-radius:8px;display:flex;flex-direction:column;gap:3px;}}
-.kpi .k{{color:var(--muted);font-size:12px;}} .kpi .v{{font-size:20px;font-variant-numeric:tabular-nums;}} .kpi .s{{color:var(--muted);font-size:12px;}}
-.ins-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;}}
-.ins{{padding:10px 12px;border-radius:8px;border:1px solid var(--line);display:flex;flex-direction:column;gap:4px;}}
-.ins.is-good{{border-color:rgba(52,211,153,.4);}} .ins.is-warn{{border-color:rgba(245,158,11,.45);}} .ins.is-info{{border-color:rgba(96,165,250,.4);}}
-.ins span{{color:var(--muted);font-size:12px;}}
-.two{{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;}}
-.sub{{min-width:0;}}
-.tbl-wrap{{overflow:auto;}}
-table{{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;}}
-th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap;}}
-thead th{{color:var(--muted);font-size:12px;font-weight:600;}}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>Evo 多局复盘总览报告（共 {meta.get('match_count', 0)} 局）</h1>
-      <p class="note">{esc(str(meta.get('observability_note') or ''))}</p>
-    </div>
-    <span class="note">生成时间：{esc(str(report.get('generated_at') or ''))}</span>
-  </header>
-  {insight_html}
-  <section class="card"><h2>核心总览</h2><div class="kpis">{kpi_html}</div></section>
-  <section class="card"><h2>防守抗压分层（L1–L4）</h2><div class="tbl-wrap">{def_table}</div></section>
-  <section class="card">
-    <h2>进攻施压与抗压化解</h2>
-    <div class="kpis">
-      <div class="kpi"><span class="k">团战推进 / 远程消耗</span><strong class="v">{oc.get('commit_count', 0)} / {oc.get('poke_count', 0)}</strong><span class="s">团战占比 {_fmt_pct(oc.get('commit_share'))}</span></div>
-      <div class="kpi"><span class="k">破甲转倒 / 击倒收割</span><strong class="v">{_fmt_pct(off_c.get('crack_to_knock_rate'))} / {_fmt_pct(off_c.get('knock_to_finish_rate'))}</strong><span class="s">前压同步 {_fmt_pct(off_c.get('median_push_sync'))}</span></div>
-      <div class="kpi"><span class="k">抗压反打化解</span><strong class="v">{cr.get('counter_count', 0)} / {cr.get('l2plus_alive_episodes', 0)}</strong><span class="s">化解成功率 {_fmt_pct(cr.get('success_rate'))} · 翻盘 {_fmt_pct(cr.get('reversal_rate'))}</span></div>
-      <div class="kpi"><span class="k">L2–L3 反打 vs 纯躲重整</span><strong class="v">{_fmt_pct(cr.get('reset_rate_with_counter'))} vs {_fmt_pct(cr.get('reset_rate_without_counter'))}</strong><span class="s">15s 零减员 {_fmt_pct(cr.get('survive_15s_with_counter'))} vs {_fmt_pct(cr.get('survive_15s_without_counter'))}</span></div>
-    </div>
-  </section>
-  <section class="card"><h2>大小圈进圈决策</h2><div class="two">{"".join(ring_sections)}</div></section>
-  <section class="card"><h2>交火阵型对比</h2><div class="tbl-wrap">{form_table}</div></section>
-  <section class="card">
-    <h2>纳入对局明细</h2>
-    <div class="tbl-wrap">
-      <table>
-        <thead><tr><th>时间</th><th>地图</th><th>传奇</th><th>时长</th><th>伤害</th><th>击杀</th><th>交火</th><th>换血比</th><th>L2+ 承压</th></tr></thead>
-        <tbody>{m_rows}</tbody>
-      </table>
-    </div>
-  </section>
-</div>
-</body>
-</html>"""

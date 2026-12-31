@@ -26,6 +26,40 @@ _CAPS_CACHE: dict[str, "FfmpegCaps"] = {}
 _MICRO_BATCH_FRAMES = 64
 _CRNN_CHUNK_SIZE = 256
 _CRNN_INFER_WIDTH = 128
+_SELF_COMBAT_FIELDS = ("kills", "assists", "participation", "damage", "rp_delta")
+_GLOBAL_HUD_FIELDS = ("squads_left", "players_left")
+_PREGAME_PROBE_MAX_SEC = 120.0
+_PREGAME_PROBE_INTERVAL_SEC = 1.0
+
+
+def _debounce_spectated_legends(slots: list[dict[str, Any]]) -> None:
+    """对按时间排序的观战槽位执行两帧防抖 仅连续两帧一致时切换当前观战传奇"""
+    confirmed: str | None = None
+    pending: str | None = None
+    for slot in slots:
+        raw = slot.get("spectated_legend_raw")
+        if raw:
+            if raw == confirmed:
+                pending = None
+            elif raw == pending:
+                confirmed = raw
+                pending = None
+            else:
+                pending = raw
+        else:
+            pending = None
+        slot["spectated_legend"] = confirmed
+
+
+def _lazy_load_legend_detector() -> Any:
+    """懒加载纯边缘模板传奇检测器 零识别引擎 不可用时安全降级为空"""
+    try:
+        import legends as legends_mod
+
+        det = legends_mod.LegendDetector()
+        return det if det.templates else None
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -466,9 +500,16 @@ def _decode_one_shard_stream(
     raw_ticks: list[dict[str, Any]] = []
     hud_crop_refs: list[tuple[int, str, np.ndarray]] = []
     mm_slots: list[dict[str, Any]] = []
+    spectate_mm_slots: list[dict[str, Any]] = []
+    pregame_probes: list[tuple[float, np.ndarray]] = []
     vitals_ticks: list[Any] = []
-    fullmap_candidates: list[tuple[float, float, int]] = []
+    fullmap_candidates: list[tuple[float, float, int, bool]] = []
     frames_decoded = 0
+    first_alive_start = min((float(s["t_start"]) for s in segments), default=0.0) if segments else 0.0
+    spectate_box = ((hud.cfg.get("spectate") or {}).get("player_box")) if isinstance(hud.cfg, dict) else None
+    spec_dy = int(round(replay_crops.SPECTATE_TOP_HUD_DY_1080 * vh / 1080.0))
+    spec_full_buf: np.ndarray | None = None
+    legend_det: Any = False
 
     for try_hw, try_noref, try_skip in attempts:
         prof = governor.current_profile()
@@ -496,15 +537,22 @@ def _decode_one_shard_stream(
         raw_ticks.clear()
         hud_crop_refs.clear()
         mm_slots.clear()
+        spectate_mm_slots.clear()
+        pregame_probes.clear()
         vitals_ticks.clear()
         fullmap_candidates.clear()
         ink_diff = InkMaskDiff()
         last_bgr_t = -1e9
+        last_spec_bgr_t = -1e9
         last_phase_t = -1e9
         last_swatch_t = -1e9
         last_fm_t = -1e9
+        last_probe_t = -1e9
         prev_mm_gray: np.ndarray | None = None
+        prev_spec_mm_gray: np.ndarray | None = None
         prev_closing: bool | None = None
+        prev_spectating: bool | None = None
+        last_alive_seg = 0
         fidx = 0
 
         try:
@@ -517,6 +565,12 @@ def _decode_one_shard_stream(
                 t_abs = t_abs_start + (fidx / float(fps))
                 t_sec = max(0.0, t_abs - t0_win)
                 seg_cur = _segment_for_time(t_sec, segments)
+                if seg_cur is not None:
+                    last_alive_seg = int(seg_cur)
+                is_spectating = bool(segments) and seg_cur is None and (t_sec > first_alive_start + 0.5)
+                if prev_spectating is not None and prev_spectating != is_spectating:
+                    ink_diff = InkMaskDiff()
+                prev_spectating = is_spectating
                 fidx += 1
 
                 if use_pack:
@@ -526,41 +580,75 @@ def _decode_one_shard_stream(
                     for rk in ("top_left", "compass", "bottom_left"):
                         sx0, sy0, sx1, sy1 = src_boxes[rk]
                         kx0, ky0, kx1, ky1 = pack_boxes[rk]
-                        canvas[sy0:sy1, sx0:sx1] = f_raw[ky0:ky1, kx0:kx1]
+                        if is_spectating and spec_dy > 0 and rk in ("top_left", "compass") and (ky1 - ky0) > spec_dy:
+                            # 观战顶栏会将左上小地图与指南针整体下移四十八像素 按上移对齐常规裁框
+                            h_use = (ky1 - ky0) - spec_dy
+                            canvas[sy0 : sy0 + h_use, sx0:sx1] = f_raw[ky0 + spec_dy : ky1, kx0:kx1]
+                            canvas[sy0 + h_use : sy1, sx0:sx1] = 0
+                        else:
+                            canvas[sy0:sy1, sx0:sx1] = f_raw[ky0:ky1, kx0:kx1]
                     work_frame = canvas
+                    if is_spectating and spec_dy > 0 and with_map_track and not replay_crops.has_minimap_frame(work_frame, game_ratio=game_ratio):
+                        # 无观战顶栏偏移时自动回退原始未移位坐标
+                        for rk in ("top_left", "compass"):
+                            sx0, sy0, sx1, sy1 = src_boxes[rk]
+                            kx0, ky0, kx1, ky1 = pack_boxes[rk]
+                            canvas[sy0:sy1, sx0:sx1] = f_raw[ky0:ky1, kx0:kx1]
                     probe_img = None
                     if "probe" in pack_boxes:
                         rx0, ry0, rx1, ry1 = pack_boxes["probe"]
                         probe_img = f_raw[ry0:ry1, rx0:rx1]
                 else:
                     work_frame = f_raw
+                    if is_spectating and spec_dy > 0 and with_map_track and not replay_crops.has_minimap_frame(work_frame, game_ratio=game_ratio):
+                        if spec_full_buf is None or spec_full_buf.shape != f_raw.shape:
+                            spec_full_buf = np.zeros_like(f_raw)
+                        spec_full_buf[: vh - spec_dy] = f_raw[spec_dy:]
+                        spec_full_buf[vh - spec_dy :] = f_raw[vh - spec_dy :]
+                        if replay_crops.has_minimap_frame(spec_full_buf, game_ratio=game_ratio):
+                            work_frame = spec_full_buf
                     strip = cv2.resize(f_raw[ty0:ty1, tx0:tx1], (585, 120), interpolation=cv2.INTER_AREA)
                     probe_img = None
 
-                # 右上角 HUD 经 InkMaskDiff 门控 仅对数字有变化的帧保留小块供 CRNN 推理
+                if (
+                    with_map_track
+                    and probe_img is not None
+                    and t_sec <= _PREGAME_PROBE_MAX_SEC
+                    and (t_sec - last_probe_t) >= _PREGAME_PROBE_INTERVAL_SEC - 1e-6
+                ):
+                    pregame_probes.append((round(t_sec, 3), probe_img.copy()))
+                    last_probe_t = t_sec
+
+                # 右上角 HUD 经门控筛选 观战态严禁采集本人伤害击杀助攻参与分与分数变化
                 tick_idx = len(raw_ticks)
+                seg_tag = int(seg_cur) if seg_cur is not None else int(last_alive_seg)
                 tick_entry: dict[str, Any] = {
                     "t": round(t_sec, 3),
-                    "segment_id": 0 if seg_cur is None else int(seg_cur),
+                    "segment_id": seg_tag,
+                    "is_spectating": is_spectating,
                     "ring_closing": None,
                 }
+                if is_spectating:
+                    for ckey in _SELF_COMBAT_FIELDS:
+                        tick_entry[ckey] = None
                 raw_ticks.append(tick_entry)
 
                 snip = _make_fake_snip(strip, hud)
                 field_crops = replay_crops.extract_hud_field_crops(hud, snip)
                 if field_crops:
-                    dirty_names, _ = ink_diff.dirty_fields(field_crops)
-                    for fname in dirty_names:
-                        hud_crop_refs.append((tick_idx, fname, field_crops[fname].copy()))
+                    if is_spectating:
+                        field_crops = {k: v for k, v in field_crops.items() if k in _GLOBAL_HUD_FIELDS}
+                    if field_crops:
+                        dirty_names, _ = ink_diff.dirty_fields(field_crops)
+                        for fname in dirty_names:
+                            hud_crop_refs.append((tick_idx, fname, field_crops[fname].copy()))
 
                 if not with_map_track:
                     continue
-                if seg_cur is None:
-                    prev_mm_gray = None
-                    continue
 
-                # 优先用 160x90 探针或全帧检测 M 键全屏大地图 若外部注入覆盖判定器则优先走覆盖回调
+                # 优先用缩略探针或全帧检测大地图 观战态同样保留大地图安全区候选
                 has_mm = replay_crops.has_minimap_frame(work_frame, game_ratio=game_ratio)
+                tick_entry["has_minimap"] = bool(has_mm)
                 fm_hit = False
                 if replay_crops._FULLMAP_DETECTOR_OVERRIDE is not None:
                     fm_hit = replay_crops.is_fullmap_open(work_frame, game_ratio=game_ratio)
@@ -571,7 +659,7 @@ def _decode_one_shard_stream(
                         fm_hit = replay_crops.is_fullmap_open(work_frame, game_ratio=game_ratio)
                 if fm_hit:
                     if (t_sec - last_fm_t) >= replay_crops.FULLMAP_MIN_INTERVAL_SEC - 1e-6:
-                        fullmap_candidates.append((round(t_abs, 3), round(t_sec, 3), int(seg_cur)))
+                        fullmap_candidates.append((round(t_abs, 3), round(t_sec, 3), seg_tag, is_spectating))
                         last_fm_t = t_sec
                     continue
 
@@ -580,6 +668,71 @@ def _decode_one_shard_stream(
                 ring_phase: int | None = None
                 mm_blobs: list[Any] = []
                 mm_frame: np.ndarray | None = None
+
+                if is_spectating:
+                    prev_mm_gray = None
+                    if has_mm:
+                        mm_bgr = replay_crops.extract_minimap_96_bgr(work_frame, game_ratio=game_ratio)
+                        if mm_bgr is not None:
+                            mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
+                            dt_bgr = t_sec - last_spec_bgr_t
+                            want_bgr = (dt_bgr >= replay_crops.MINIMAP_BGR_MAX_INTERVAL_SEC - 1e-6) or (
+                                dt_bgr >= replay_crops.MINIMAP_BGR_MIN_INTERVAL_SEC - 1e-6
+                                and replay_crops.is_minimap_steady(prev_spec_mm_gray, mm_gray)
+                            )
+                            mm_frame = mm_bgr if want_bgr else mm_gray
+                            if want_bgr:
+                                last_spec_bgr_t = t_sec
+                            prev_spec_mm_gray = mm_gray
+                        clock_bgr, ring_closing = replay_crops.extract_clock_crop(work_frame, game_ratio=game_ratio)
+                        tick_entry["ring_closing"] = ring_closing
+                        if not ring_closing and (
+                            (t_sec - last_phase_t) >= replay_crops.RING_PHASE_SAMPLE_INTERVAL_SEC - 1e-6
+                            or prev_closing is True
+                        ):
+                            rp, _ = replay_crops.read_ring_phase_badge(work_frame, game_ratio=game_ratio, ring_closing=False)
+                            if rp is not None:
+                                ring_phase = rp
+                                tick_entry["ring_phase"] = rp
+                                last_phase_t = t_sec
+                        prev_closing = ring_closing
+                    else:
+                        prev_spec_mm_gray = None
+                    cmp_bgr = replay_crops.extract_compass_heading_crop(work_frame, game_ratio=game_ratio) if has_mm else None
+                    spec_leg_raw: str | None = None
+                    if spectate_box is not None:
+                        if legend_det is False:
+                            legend_det = _lazy_load_legend_detector()
+                        if legend_det is not None:
+                            prev_leg_asp = layout.game_aspect()
+                            try:
+                                if game_ratio is not None:
+                                    layout.set_game_aspect(float(game_ratio))
+                                spec_leg_raw = legend_det.identify(work_frame, box=spectate_box)
+                            except Exception:
+                                spec_leg_raw = None
+                            finally:
+                                if game_ratio is not None:
+                                    layout.set_game_aspect(prev_leg_asp)
+                    spectate_mm_slots.append(
+                        {
+                            "t": round(t_sec, 3),
+                            "segment_id": seg_tag,
+                            "frame_96": mm_frame,
+                            "has_minimap": bool(has_mm and mm_frame is not None),
+                            "compass_bgr": cmp_bgr,
+                            "clock_bgr": clock_bgr,
+                            "ring_closing": ring_closing if has_mm else None,
+                            "ring_phase": ring_phase,
+                            "spectated_legend_raw": spec_leg_raw,
+                            "is_spectating": True,
+                        }
+                    )
+                    continue
+
+                if seg_cur is None:
+                    prev_mm_gray = None
+                    continue
 
                 if has_mm:
                     mm_bgr = replay_crops.extract_minimap_96_bgr(work_frame, game_ratio=game_ratio)
@@ -656,6 +809,8 @@ def _decode_one_shard_stream(
         "raw_ticks": raw_ticks,
         "hud_crop_refs": hud_crop_refs,
         "mm_slots": mm_slots,
+        "spectate_mm_slots": spectate_mm_slots,
+        "pregame_probes": pregame_probes,
         "vitals_ticks": vitals_ticks,
         "fullmap_candidates": fullmap_candidates,
         "frames_decoded": frames_decoded,
@@ -763,8 +918,10 @@ def decode_video_unified(
         batch_fields: list[str] = []
         batch_refs: list[tuple[int, str]] = []
         mm_slots: list[dict[str, Any]] = []
+        spectate_mm_slots: list[dict[str, Any]] = []
+        pregame_probes: list[tuple[float, np.ndarray]] = []
         vitals_ticks: list[Any] = []
-        fm_cands: list[tuple[float, float, int]] = []
+        fm_cands: list[tuple[float, float, int, bool]] = []
         total_frames = 0
 
         for sr in shard_results:
@@ -776,8 +933,15 @@ def decode_video_unified(
                 batch_fields.append(fname)
                 batch_refs.append((base_idx + local_i, fname))
             mm_slots.extend(sr["mm_slots"])
+            spectate_mm_slots.extend(sr.get("spectate_mm_slots") or ())
+            pregame_probes.extend(sr.get("pregame_probes") or ())
             vitals_ticks.extend(sr["vitals_ticks"])
             fm_cands.extend(sr["fullmap_candidates"])
+
+        spectate_mm_slots.sort(key=lambda s: float(s["t"]))
+        if spectate_mm_slots:
+            _debounce_spectated_legends(spectate_mm_slots)
+        pregame_probes.sort(key=lambda x: float(x[0]))
 
         if not raw_ticks:
             return None
@@ -802,28 +966,39 @@ def decode_video_unified(
                         except ValueError:
                             pass
 
-        # 对因 InkMaskDiff 跳过推理的未变帧 按同段前向补齐已确认的稳定字段
-        last_seen: dict[str, int] = {}
+        # 对未变帧按通道前向补齐 观战态严禁补齐本人战斗数字
+        last_seen_global: dict[str, int] = {}
+        last_seen_self: dict[str, int] = {}
         last_seg: int | None = None
         for rt in raw_ticks:
+            is_spec = bool(rt.get("is_spectating"))
+            for fk in _GLOBAL_HUD_FIELDS:
+                if fk in rt and rt[fk] is not None:
+                    last_seen_global[fk] = int(rt[fk])
+                elif fk in last_seen_global:
+                    rt[fk] = last_seen_global[fk]
+            if is_spec:
+                for fk in _SELF_COMBAT_FIELDS:
+                    rt[fk] = None
+                continue
             cur_s = int(rt.get("segment_id") or 0)
             if last_seg is not None and cur_s != last_seg:
-                last_seen.clear()
+                last_seen_self.clear()
             last_seg = cur_s
-            for fk in ("squads_left", "players_left", "kills", "assists", "participation", "damage", "rp_delta"):
+            for fk in _SELF_COMBAT_FIELDS:
                 if fk in rt and rt[fk] is not None:
-                    last_seen[fk] = int(rt[fk])
-                elif fk in last_seen:
-                    rt[fk] = last_seen[fk]
+                    last_seen_self[fk] = int(rt[fk])
+                elif fk in last_seen_self:
+                    rt[fk] = last_seen_self[fk]
 
-        # 对探针命中的 M 键候选按 5 秒去重后并发单帧精准抓 512x512 JPEG
+        # 对探针命中的大地图候选按五秒去重并发精准抓帧 并保留观战标记
         fullmap_frames: list[dict[str, Any]] = []
         if with_map_track and fm_cands:
             fm_cands.sort(key=lambda x: x[1])
-            dedup_cands: list[tuple[float, float, int]] = []
-            for t_abs, t_sec, seg_id in fm_cands:
+            dedup_cands: list[tuple[float, float, int, bool]] = []
+            for t_abs, t_sec, seg_id, is_spec_fm in fm_cands:
                 if not dedup_cands or (t_sec - dedup_cands[-1][1]) >= replay_crops.FULLMAP_MIN_INTERVAL_SEC - 1e-6:
-                    dedup_cands.append((t_abs, t_sec, seg_id))
+                    dedup_cands.append((t_abs, t_sec, seg_id, bool(is_spec_fm)))
             if len(dedup_cands) > replay_crops.MAX_FULLMAP_FRAMES:
                 step_k = max(1, len(dedup_cands) // replay_crops.MAX_FULLMAP_FRAMES)
                 dedup_cands = dedup_cands[::step_k][: replay_crops.MAX_FULLMAP_FRAMES]
@@ -836,14 +1011,21 @@ def decode_video_unified(
                         t_abs,
                         game_ratio=game_ratio,
                         governor=gov,
-                    ): (t_sec, seg_id)
-                    for t_abs, t_sec, seg_id in dedup_cands
+                    ): (t_sec, seg_id, is_spec_fm)
+                    for t_abs, t_sec, seg_id, is_spec_fm in dedup_cands
                 }
                 for fut in as_completed(fm_futs):
-                    t_sec, seg_id = fm_futs[fut]
+                    t_sec, seg_id, is_spec_fm = fm_futs[fut]
                     jpg = fut.result()
                     if jpg:
-                        fullmap_frames.append({"t": round(t_sec, 3), "segment_id": seg_id, "jpeg": jpg})
+                        fullmap_frames.append(
+                            {
+                                "t": round(t_sec, 3),
+                                "segment_id": seg_id,
+                                "jpeg": jpg,
+                                "is_spectating": bool(is_spec_fm),
+                            }
+                        )
             fullmap_frames.sort(key=lambda x: float(x["t"]))
 
         elapsed = max(0.01, time.perf_counter() - t_bench0)
@@ -855,6 +1037,8 @@ def decode_video_unified(
             "duration": span,
             "raw_ticks": raw_ticks,
             "mm_slots": mm_slots,
+            "spectate_mm_slots": spectate_mm_slots,
+            "pregame_probes": pregame_probes,
             "vitals_ticks": vitals_ticks,
             "fullmap_frames": fullmap_frames,
             "decode_meta": {

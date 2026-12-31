@@ -27,6 +27,7 @@ import recorder
 import replay_audio_events
 import replay_governor
 import replay_io
+import replay_pregame
 import replay_pressure
 import replay_video_decoder
 from crnn_runtime import (
@@ -786,6 +787,89 @@ def _collect_high_freq_windows(
     return capped
 
 
+def _prepare_spectate_slots_and_rings(
+    spectate_mm_slots: list[dict[str, Any]],
+    *,
+    inferencer: CrnnInferencer | None,
+) -> tuple[list[dict[str, Any]], list[tuple[float, int | None, bool | None, int | None]]]:
+    """识别观战槽位指南针与缩圈时钟 返回可用于轨迹隔离配准的槽位与全局毒圈观测"""
+    if not spectate_mm_slots:
+        return [], []
+    ready: list[dict[str, Any]] = [dict(s) for s in spectate_mm_slots]
+    if inferencer is not None:
+        crops_b: list[np.ndarray] = []
+        fields_b: list[str] = []
+        refs_b: list[tuple[int, str]] = []
+        for idx, slot in enumerate(ready):
+            cb = slot.get("compass_bgr")
+            if cb is not None and getattr(cb, "size", 0):
+                crops_b.append(cb)
+                fields_b.append("compass_heading")
+                refs_b.append((idx, "compass_heading"))
+            ck = slot.get("clock_bgr")
+            if ck is not None and getattr(ck, "size", 0):
+                crops_b.append(ck)
+                fields_b.append("ring_clock")
+                refs_b.append((idx, "ring_clock"))
+        for start in range(0, len(crops_b), 256):
+            decs = inferencer.infer_crops(
+                crops_b[start : start + 256],
+                fields=fields_b[start : start + 256],
+                width=CRNN_INFER_WIDTH,
+            )
+            for (idx, fname), dec in zip(refs_b[start : start + 256], decs):
+                if dec.rejected:
+                    continue
+                if fname == "compass_heading":
+                    try:
+                        ready[idx]["heading_deg"] = float(int(dec.text))
+                    except ValueError:
+                        pass
+                elif fname == "ring_clock":
+                    ready[idx]["ring_clock_sec"] = parse_clock_seconds(dec.text)
+    clk_raw = [(float(s["t"]), s.get("ring_clock_sec"), s.get("ring_closing")) for s in ready]
+    clk_flt = _filter_ring_clocks(clk_raw)
+    ring_obs: list[tuple[float, int | None, bool | None, int | None]] = []
+    for slot, flt in zip(ready, clk_flt):
+        slot["ring_clock_sec"] = flt[0]
+        slot["ring_closing"] = flt[2]
+        ring_obs.append((float(slot["t"]), flt[0], flt[2], slot.get("ring_phase")))
+    return ready, ring_obs
+
+
+def _load_legend_zh_map() -> dict[str, str]:
+    """读取传奇编号到中文名表 缺文件时安全返回空表"""
+    cfg_p = Path(__file__).resolve().parent.parent / "config" / "legends.json"
+    try:
+        raw = json.loads(cfg_p.read_text(encoding="utf-8")).get("legends") or {}
+        return {str(k).lower(): str(v.get("zh") or k) for k, v in raw.items() if isinstance(v, dict)}
+    except (OSError, ValueError):
+        return {}
+
+
+def _detect_pregame_bounds(raw_ticks: Sequence[dict[str, Any]]) -> tuple[float | None, float | None]:
+    """从逐帧遥测定位运输机起跳与落地时刻"""
+    t_ds: float | None = None
+    t_land: float | None = None
+    for rt in raw_ticks:
+        if rt.get("is_spectating"):
+            continue
+        t_val = float(rt.get("t") or 0.0)
+        sq = rt.get("squads_left")
+        if t_ds is None and ((isinstance(sq, int) and sq >= 15) or bool(rt.get("has_minimap"))):
+            t_ds = t_val
+        if (
+            t_ds is not None
+            and t_land is None
+            and t_val >= t_ds
+            and rt.get("minimap_state") == "locked"
+            and rt.get("minimap_xy") is not None
+        ):
+            t_land = t_val
+            break
+    return t_ds, t_land
+
+
 def analyze_video_to_replay(
     video_path: str | Path,
     *,
@@ -806,6 +890,7 @@ def analyze_video_to_replay(
     governor: replay_governor.AnalyzeResourceGovernor | None = None,
     high_freq_combat: bool = True,
     compress: bool = True,
+    match_roster: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """对整局录像执行单次多核流式离线分析 并原子写入压缩复盘文件与摘要索引"""
     def _report(stage: str, label: str, pct: int) -> None:
@@ -950,6 +1035,10 @@ def analyze_video_to_replay(
         if start_sec is not None or end_sec is not None:
             priors_all["video_window"] = [start_sec, end_sec]
         match_meta = dict(sidecar.get("match") or {})
+        if isinstance(match_roster, dict):
+            for rk in ("id", "player_name", "legend", "legend_zh", "icon", "teammates"):
+                if match_roster.get(rk) is not None and not match_meta.get(rk):
+                    match_meta[rk] = match_roster[rk]
         if map_slug and not match_meta.get("map"):
             match_meta["map"] = map_slug
         norm_arg_slug = resolve_map_info({"match": {"map": str(map_slug)}})[0] if map_slug else None
@@ -970,9 +1059,11 @@ def analyze_video_to_replay(
             seg_rt = _segment_for_time(float(rt["t"]), segments)
             if seg_rt is not None:
                 rt["segment_id"] = seg_rt
+                rt["is_spectating"] = False
 
         reg_meta: dict[str, Any] = {}
         scan_out: dict[str, Any] = {}
+        spectate_tracks: list[dict[str, Any]] = []
 
         if with_map_track:
             _report("map", "正在解算移动轨迹与朝向…", 58)
@@ -983,6 +1074,10 @@ def analyze_video_to_replay(
                     vitals_ticks=unified.get("vitals_ticks") or [],
                     inferencer=engine,
                     minimap_rotate=minimap_rotate,
+                )
+                spectate_ready, spec_ring_obs = _prepare_spectate_slots_and_rings(
+                    unified.get("spectate_mm_slots") or [],
+                    inferencer=engine,
                 )
             else:
                 scan = _scan_video_map_channel(
@@ -995,6 +1090,7 @@ def analyze_video_to_replay(
                     end_sec=end_sec,
                     segments=segments if len(segments) > 1 else None,
                 )
+                spectate_ready, spec_ring_obs = [], []
             _report("map", "正在配准地图位置与安全区…", 70)
             scan_out = scan
             vo_steps: list[minimap_vo.VoStep] = scan["vo_steps"]
@@ -1004,6 +1100,19 @@ def analyze_video_to_replay(
             ring_clk_scan: list[int | None] = scan.get("ring_clock_secs") or []
             ring_cls_scan: list[bool] = scan.get("ring_closings") or []
             ring_ph_scan: list[int | None] = scan.get("ring_phases") or []
+
+            # 合并存活与观战全局毒圈观测 按时间排序供全轮次窗口切分
+            merged_ring = [
+                (float(ring_t_scan[i]), ring_clk_scan[i], ring_cls_scan[i], ring_ph_scan[i])
+                for i in range(min(len(ring_t_scan), len(ring_clk_scan), len(ring_cls_scan), len(ring_ph_scan)))
+            ]
+            merged_ring.extend(spec_ring_obs)
+            merged_ring.sort(key=lambda r: r[0])
+            ring_t_merged = [r[0] for r in merged_ring]
+            ring_clk_merged = [r[1] for r in merged_ring]
+            ring_cls_merged = [r[2] for r in merged_ring]
+            ring_ph_merged = [r[3] for r in merged_ring]
+
             priors_all["fullmap_frames_buffered"] = len(fullmap_frames)
             inferred_rot = next((st.minimap_rotate for st in vo_steps if st.minimap_rotate is not None), None)
             if inferred_rot is not None:
@@ -1016,14 +1125,17 @@ def analyze_video_to_replay(
                 skydive_mask=scan.get("skydive_mask"),
                 headings_deg=headings_scan,
                 minimap_rotate=minimap_rotate,
-                ring_t_secs=ring_t_scan,
-                ring_clock_secs=ring_clk_scan,
-                ring_closings=ring_cls_scan,
-                ring_phases=ring_ph_scan,
+                ring_t_secs=ring_t_merged,
+                ring_clock_secs=ring_clk_merged,
+                ring_closings=ring_cls_merged,
+                ring_phases=ring_ph_merged,
                 map_slug=eff_slug,
                 base_dir=base_dir,
                 out_meta=reg_meta,
+                spectate_mm_slots=spectate_ready,
+                legend_names=_load_legend_zh_map(),
             )
+            spectate_tracks = list(reg_meta.get("spectate_tracks") or [])
             if reg_meta.get("resolved_map_slug"):
                 eff_slug = str(reg_meta["resolved_map_slug"])
                 match_meta.setdefault("map", eff_slug)
@@ -1042,6 +1154,18 @@ def analyze_video_to_replay(
             ]
             for rt in raw_ticks:
                 t_rt = float(rt["t"])
+                if rt.get("is_spectating"):
+                    # 观战帧仅回填全局毒圈时钟与圈号 严禁写入本人位置与朝向
+                    if spec_ring_obs:
+                        best_rt, best_ck, best_cls, best_ph = min(spec_ring_obs, key=lambda row: abs(row[0] - t_rt))
+                        if abs(best_rt - t_rt) <= 2.5:
+                            if best_ck is not None and rt.get("ring_clock_sec") is None:
+                                rt["ring_clock_sec"] = best_ck
+                            if best_cls is not None and rt.get("ring_closing") is None:
+                                rt["ring_closing"] = best_cls
+                            if best_ph is not None and rt.get("ring_phase") is None:
+                                rt["ring_phase"] = best_ph
+                    continue
                 if vo_by_t:
                     best_t_s, best_st, best_hdg, best_ck, best_cls, best_ph = min(
                         vo_by_t, key=lambda row: abs(row[0] - t_rt)
@@ -1073,6 +1197,26 @@ def analyze_video_to_replay(
                         if best_fp.get("ring_phase") is not None and rt.get("ring_phase") is None:
                             rt["ring_phase"] = best_fp["ring_phase"]
 
+        pregame_phases: dict[str, Any] | None = None
+        if with_map_track and unified is not None:
+            t_ds, t_land = _detect_pregame_bounds(raw_ticks)
+            known_legs: list[str] = []
+            if isinstance(match_roster, dict):
+                if match_roster.get("legend"):
+                    known_legs.append(str(match_roster["legend"]))
+                for tm in match_roster.get("teammates") or ():
+                    if isinstance(tm, dict) and tm.get("legend"):
+                        known_legs.append(str(tm["legend"]))
+            pregame_phases = replay_pregame.detect_pregame_phases(
+                unified.get("pregame_probes") or (),
+                t_dropship_start=t_ds,
+                t_landing=t_land,
+                video_path=video,
+                known_squad_legends=known_legs or None,
+                caps=replay_video_decoder.probe_ffmpeg_caps(),
+                governor=gov,
+            )
+
         if audio_fut is not None:
             _report("audio", "正在等待破甲与缩圈音效分析…", 80)
             try:
@@ -1093,6 +1237,8 @@ def analyze_video_to_replay(
             model_meta=engine.model_summary(),
             ended_at=sidecar.get("ended"),
             source="offline_video",
+            spectate_tracks=spectate_tracks,
+            pregame_phases=pregame_phases,
         )
 
         # 交火与承压高能窗口自动高频精解 精确捕捉瞬换甲 碎甲与甩枪朝向

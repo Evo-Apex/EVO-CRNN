@@ -843,18 +843,34 @@
     if (ringsSecEl && ringsEl) {
       ringsEl.innerHTML = "";
       var rDecs = Array.isArray(data.ring_decisions) ? data.ring_decisions : [];
-      var hasAnyObserved = rDecs.some(function (x) { return x && x.observed; });
+      var hasAnyObserved = rDecs.some(function (x) { return x && (x.observed || x.scope === "spectating_no_pos"); });
       ringsSecEl.hidden = !rDecs.length || !hasAnyObserved;
       var ringBtnRefs = [];
       rDecs.forEach(function (rd) {
         if (!rd) return;
+        var isSquadSpec = rd.scope === "squad_spectate";
+        var isSpecNoPos = rd.scope === "spectating_no_pos";
+        var tierLbl = rd.tier_label || (rd.round <= 2 ? "大圈" : "小圈");
         if (!rd.observed) {
           var rowU = document.createElement("div");
           rowU.className = "rpage-ring-unobs";
-          rowU.innerHTML =
-            '<span class="rpage-ring-head"><strong>R' + rd.round + " " + (rd.tier_label || "") + "</strong>" +
-            '<span class="rpage-ring-badge is-muted">未观测</span></span>' +
-            '<span class="note">' + (rd.reason || "缺少大地图或圈边画面") + "</span>";
+          var uHead = document.createElement("span");
+          uHead.className = "rpage-ring-head";
+          var uStrong = document.createElement("strong");
+          uStrong.textContent = isSpecNoPos
+            ? ("R" + rd.round + " " + tierLbl + " · 观战中（无定位）")
+            : ("R" + rd.round + " " + tierLbl);
+          var uBadge = document.createElement("span");
+          uBadge.className = "rpage-ring-badge is-muted";
+          uBadge.textContent = isSpecNoPos ? "观战中" : "未观测";
+          uHead.appendChild(uStrong);
+          uHead.appendChild(uBadge);
+          var uNote = document.createElement("span");
+          uNote.className = "note";
+          uNote.textContent = rd.reason || (isSpecNoPos ? "阵亡观战中，当前无小队定位坐标" : "缺少大地图或圈边画面");
+          if (rd.observer_label) rowU.title = "观战视角：" + rd.observer_label;
+          rowU.appendChild(uHead);
+          rowU.appendChild(uNote);
           ringsEl.appendChild(rowU);
           return;
         }
@@ -867,17 +883,35 @@
         var headR = document.createElement("span");
         headR.className = "rpage-ring-head";
         var strongR = document.createElement("strong");
-        strongR.textContent = "R" + rd.round + " " + (rd.tier_label || (rd.round <= 2 ? "大圈" : "小圈"));
+        strongR.textContent = isSpecNoPos
+          ? ("R" + rd.round + " " + tierLbl + " · 观战中（无定位）")
+          : ("R" + rd.round + " " + tierLbl);
         headR.appendChild(strongR);
-        if (rd.enter_timing) {
+        if (isSpecNoPos) {
+          var badgeN = document.createElement("span");
+          badgeN.className = "rpage-ring-badge is-muted";
+          badgeN.textContent = "观战中";
+          headR.appendChild(badgeN);
+        } else if (rd.enter_timing) {
           var badgeR = document.createElement("span");
           var bCls = rd.enter_timing_key === "early_hold" ? "is-good"
             : (rd.enter_timing_key === "outside_play" ? "is-bad" : (rd.enter_timing_key === "edge_rotate" ? "is-warn" : "is-info"));
           badgeR.className = "rpage-ring-badge " + bCls;
-          badgeR.textContent = rd.enter_timing;
+          badgeR.textContent = isSquadSpec ? (rd.enter_timing + "（小队）") : rd.enter_timing;
           headR.appendChild(badgeR);
+        } else if (isSquadSpec) {
+          var badgeS = document.createElement("span");
+          badgeS.className = "rpage-ring-badge is-info";
+          badgeS.textContent = "小队视角";
+          headR.appendChild(badgeS);
         }
         btnR.appendChild(headR);
+        if (isSquadSpec) {
+          btnR.title = "阵亡观战队友视角，归属小队进圈决策，不计入个人战斗数据" + (rd.observer_label ? (" · " + rd.observer_label) : "");
+          btnR.classList.add("is-squad-spectate");
+        } else if (isSpecNoPos) {
+          btnR.title = "阵亡观战中，当前无小队定位坐标" + (rd.observer_label ? (" · " + rd.observer_label) : "");
+        }
 
         var subPartsR = [];
         if (rd.inside_ratio != null) subPartsR.push("圈内 " + Math.round(Number(rd.inside_ratio) * 100) + "%");
@@ -893,6 +927,12 @@
         subR.className = "note num";
         subR.textContent = subPartsR.length ? subPartsR.join(" · ") : (fmtClock(rd.t_start) + "–" + fmtClock(rd.t_end));
         btnR.appendChild(subR);
+        if (isSquadSpec) {
+          var specNote = document.createElement("span");
+          specNote.className = "note";
+          specNote.textContent = "阵亡观战队友视角，归属小队进圈决策，不计入个人战斗数据";
+          btnR.appendChild(specNote);
+        }
 
         btnR.addEventListener("click", function () {
           var activeR = mapWidget ? mapWidget.focusRound(rd.round) : null;
@@ -1026,7 +1066,14 @@
     if (pressureEl && window.EvoReplayCombatChart && window.EvoReplayCombatChart.renderPressureSummary) {
       window.EvoReplayCombatChart.renderPressureSummary(pressureEl, data);
     }
-    syncTimeUI();
+    if (initialSeekT !== null) {
+      var targetSeek = initialSeekT;
+      initialSeekT = null;
+      curT = Math.max(0, Math.min(duration || 0, targetSeek));
+      syncTimeUI(true);
+    } else {
+      syncTimeUI();
+    }
   }
 
   function clearFixtureSelection() {
@@ -1412,6 +1459,21 @@
   }
   refreshBatchBadge();
   pollBatchStatus();
+
+  // 读取初始跳转时间参数 仅在首次加载完成时生效一次
+  var initialSeekT = null;
+  try {
+    var urlParams = new URLSearchParams(window.location.search || "");
+    var rawT = urlParams.get("t");
+    if (rawT !== null && rawT.trim() !== "") {
+      var parsedT = Number(rawT);
+      if (Number.isFinite(parsedT) && parsedT >= 0) {
+        initialSeekT = parsedT;
+      }
+    }
+  } catch (_err) {
+    initialSeekT = null;
+  }
 
   // 初始化首选数据源：URL 指定 match_id > URL 指定 video > URL 指定 fixture > 选单首项（上一局或首条录像）> 开发样例
   var pickedMatch = root.dataset.pickedMatchId;

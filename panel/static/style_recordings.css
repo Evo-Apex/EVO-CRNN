@@ -1298,72 +1298,209 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
 .rpage-apex-warn-skip { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
 .rpage-apex-warn-foot { justify-content: flex-end; }
 
-/* 多局复盘总览报告页 */
+/* 赛前选人浮层 叠放在地图画布之上 可折叠收起 */
+.rmap-pregame-toggle {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(12, 16, 24, 0.78);
+  color: #f1f5f9;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  backdrop-filter: blur(6px);
+}
+.rmap-pregame-toggle:hover { border-color: rgba(255, 255, 255, 0.42); }
+.rmap-pregame-toggle:focus-visible { outline: 2px solid var(--p3-bg); outline-offset: 2px; }
+.rmap-pregame-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(12, 16, 24, 0.72);
+  backdrop-filter: blur(8px);
+  opacity: 1;
+  transition: opacity 0.2s ease;
+}
+.rmap-pregame-overlay[hidden] { display: none; }
+.rmap-pregame-overlay.is-hidden { opacity: 0; pointer-events: none; }
+.rmap-pregame-card {
+  max-width: 340px;
+  width: 90%;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(17, 23, 34, 0.9);
+  color: #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+}
+.rmap-pregame-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.rmap-pregame-step {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 4px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 10.5px;
+  color: rgba(226, 232, 240, 0.62);
+  text-align: center;
+  user-select: none;
+}
+.rmap-pregame-step.is-done {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.12);
+  color: #a7f3d0;
+}
+.rmap-pregame-step.is-current {
+  border-color: rgba(96, 165, 250, 0.65);
+  background: rgba(96, 165, 250, 0.18);
+  color: #ffffff;
+  font-weight: 600;
+}
+.rmap-pregame-roster {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.rmap-pregame-member {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 6px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  min-width: 0;
+  text-align: center;
+}
+.rmap-pregame-member.is-self { border-color: rgba(124, 232, 184, 0.52); }
+.rmap-pregame-member.is-active {
+  border-color: rgba(96, 165, 250, 0.78);
+  background: rgba(96, 165, 250, 0.14);
+}
+.rmap-pregame-member.is-picked { border-color: rgba(52, 211, 153, 0.55); }
+.rmap-pregame-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  flex: none;
+}
+.rmap-pregame-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.rmap-pregame-legend {
+  font-size: 11px;
+  font-weight: 600;
+  color: #f8fafc;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rmap-pregame-name {
+  font-size: 10.5px;
+  color: rgba(203, 213, 225, 0.76);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rmap-pregame-overlay { transition: none; }
+}
+
+/* 多局复盘总览报告页 全宽文档流 取消内层纵向滚动条 */
 .rrep { width: min(1440px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-.rrep-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 14px; padding: 12px 16px; }
+.rrep-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 14px; padding: 12px 16px; user-select: none; }
 .rrep-filter { display: flex; flex-direction: column; gap: 4px; }
 .rrep-filter select { min-inline-size: 126px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--inset); color: var(--text); font: inherit; font-size: 13px; }
 .rrep-filter-stat { margin-inline-start: auto; align-self: center; }
-.rrep-sec { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
-.rrep-sec h3 { margin: 0; font-size: 14.5px; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
-.rrep-sec h4 { margin: 0 0 8px; font-size: 13px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+
+.rrep-section { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.rrep-section-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; user-select: none; }
+.rrep-section-head h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+.rrep-card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 600; color: var(--text); user-select: none; }
+.rrep-card-head h4 { margin: 0; font-size: 13.5px; font-weight: 600; color: var(--text); }
+.rrep-sub-section { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--row-border); min-width: 0; }
+.rrep-callout { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--inset); min-width: 0; }
+
+.rrep-kpi-label { user-select: none; }
+.rrep-kpi-val { user-select: text; }
+.rrep-insight-detail { user-select: text; }
+.rrep-empty-inline { margin: 2px 0 0; }
+
+.rrep-trends-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 860px) {
+  .rrep-trends-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.rrep-svg-card { margin: 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--inset); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.rrep-svg-wrap { width: 100%; overflow: hidden; }
+.rrep-svg { display: block; width: 100%; height: auto; color: var(--text); }
+.rrep-svg-wrap text, .rrep-svg-label { user-select: none; }
+
 .rrep-ins-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
 .rrep-ins { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--inset); display: flex; flex-direction: column; gap: 4px; }
 .rrep-ins.is-good { border-color: color-mix(in srgb, var(--good) 48%, var(--border)); }
 .rrep-ins.is-warn { border-color: var(--warn-border); }
 .rrep-ins.is-info { border-color: var(--info-border); }
-.rrep-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; }
-.rrep-press-grid { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
-.rrep-rings-split { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
-.rrep-ring-box { min-width: 0; }
+
+.rrep-sub-strip { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 .rrep-lvl-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-inline-end: 6px; vertical-align: middle; }
 .rrep-lvl-dot.is-l1 { background: #FCA5A5; }
 .rrep-lvl-dot.is-l2 { background: #FB923C; }
 .rrep-lvl-dot.is-l3 { background: #EF4444; }
 .rrep-lvl-dot.is-l4 { background: #E11D48; }
-.rrep-tag { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
-.rrep-tag.is-good { border-color: color-mix(in srgb, var(--good) 48%, var(--border)); color: var(--good); }
 
-/* 响应式数据表 遵循容器查询堆叠与粘性表头 */
-.rrep-tbl-wrap { overflow: auto; max-inline-size: 100%; max-block-size: min(460px, 68vh); container-type: inline-size; border-radius: 6px; }
-.rrep-tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+.rrep-badge, .rrep-pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); user-select: none; vertical-align: middle; }
+.rrep-badge.is-good { border-color: color-mix(in srgb, var(--good) 48%, var(--border)); color: var(--good); }
+.rrep-badge.is-warn { border-color: var(--warn-border); color: var(--warn-text); }
+.rrep-is-muted-row { opacity: 0.62; }
+
+.rrep-bar-cell { min-width: 110px; }
+.rrep-inline-bar { display: inline-block; width: 48px; height: 5px; margin-inline-start: 6px; border-radius: 999px; background: color-mix(in srgb, var(--text) 12%, transparent); overflow: hidden; vertical-align: middle; }
+.rrep-inline-bar i { display: block; height: 100%; border-radius: 999px; background: var(--info-text); }
+.rrep-inline-bar.is-good i { background: var(--good); }
+.rrep-inline-bar.is-warn i { background: #F59E0B; }
+
+/* 全宽数据表 仅在超窄视口允许横向滑动 禁止纵向裁剪滚动条 */
+.rrep-tbl-wrap { overflow-x: auto; overflow-y: visible; max-inline-size: 100%; border-radius: 6px; }
+.rrep-tbl { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 .rrep-tbl th, .rrep-tbl td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--row-border); white-space: nowrap; }
-.rrep-tbl thead { position: sticky; inset-block-start: 0; z-index: 1; background: var(--card); }
-.rrep-tbl thead th { color: var(--muted); font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); }
-.rrep-tbl tbody th { font-weight: 500; position: sticky; inset-inline-start: 0; background: var(--card); }
+.rrep-tbl thead { user-select: none; }
+.rrep-tbl thead th { color: var(--muted); font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); user-select: none; }
+.rrep-tbl tbody th { font-weight: 500; }
+.rrep-tbl tbody td { user-select: text; }
 
-@container (width < 520px) {
-  .rrep-tbl, .rrep-tbl thead, .rrep-tbl tbody, .rrep-tbl tr, .rrep-tbl th, .rrep-tbl td { display: block; }
-  .rrep-tbl thead { display: none; }
-  .rrep-tbl tr { margin-block-end: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--inset); padding: 6px 8px; }
-  .rrep-tbl tbody th { position: static; background: transparent; font-weight: 600; border-bottom: 1px solid var(--row-border); padding: 4px 2px 6px; }
-  .rrep-tbl td { border-bottom: 0; padding: 3px 2px; display: flex; justify-content: space-between; gap: 10px; }
-  .rrep-tbl-def td:nth-child(2)::before { content: "次数"; color: var(--muted); }
-  .rrep-tbl-def td:nth-child(3)::before { content: "重整率"; color: var(--muted); }
-  .rrep-tbl-def td:nth-child(4)::before { content: "减员率"; color: var(--muted); }
-  .rrep-tbl-def td:nth-child(5)::before { content: "15s 零减员"; color: var(--muted); }
-  .rrep-tbl-def td:nth-child(6)::before { content: "30s 零减员"; color: var(--muted); }
-  .rrep-tbl-def td:nth-child(7)::before { content: "中位重整"; color: var(--muted); }
-  .rrep-tbl-ring td:nth-child(2)::before { content: "圈次"; color: var(--muted); }
-  .rrep-tbl-ring td:nth-child(3)::before { content: "占比"; color: var(--muted); }
-  .rrep-tbl-ring td:nth-child(4)::before { content: "圈内占比"; color: var(--muted); }
-  .rrep-tbl-ring td:nth-child(5)::before { content: "圈内/外交火"; color: var(--muted); }
-  .rrep-tbl-form td:nth-child(2)::before { content: "波次"; color: var(--muted); }
-  .rrep-tbl-form td:nth-child(3)::before { content: "占比"; color: var(--muted); }
-  .rrep-tbl-form td:nth-child(4)::before { content: "单波均伤"; color: var(--muted); }
-  .rrep-tbl-form td:nth-child(5)::before { content: "换血比"; color: var(--muted); }
-  .rrep-tbl-form td:nth-child(6)::before { content: "有效交火"; color: var(--muted); }
-  .rrep-tbl-form td:nth-child(7)::before { content: "己方减员"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(2)::before { content: "地图"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(3)::before { content: "传奇"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(4)::before { content: "时长"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(5)::before { content: "伤害"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(6)::before { content: "击杀"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(7)::before { content: "交火"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(8)::before { content: "换血比"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(9)::before { content: "L2+ 承压"; color: var(--muted); }
-  .rrep-tbl-matches td:nth-child(10)::before { content: "口径"; color: var(--muted); }
-}
+.rrep-expand-row { display: flex; justify-content: center; padding-top: 6px; }
+.rrep-footnote { padding: 10px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); line-height: 1.55; user-select: none; }
 
 
 

@@ -201,6 +201,238 @@ def _bridge_gps_tunnel_estimates(
     return track_points
 
 
+def _is_non_black_frame(frame: Any, min_mean: float = 8.0) -> bool:
+    """判定小地图帧是否非黑屏"""
+    if frame is None:
+        return False
+    if isinstance(frame, np.ndarray) and frame.size > 0:
+        return float(frame.mean()) > min_mean
+    if isinstance(frame, (bytes, bytearray, memoryview)):
+        return len(frame) > 32
+    return False
+
+
+def _split_semantic_spectate_runs(
+    slots: Sequence[dict[str, Any]],
+    *,
+    max_gap_sec: float = 10.0,
+) -> list[tuple[str | None, str, list[dict[str, Any]]]]:
+    """第一层语义切分 观战传奇变更或断档超十秒时切入新子段"""
+    usable = sorted(
+        (s for s in slots if isinstance(s, dict) and s.get("has_minimap") and s.get("frame_96") is not None),
+        key=lambda s: float(s["t"]),
+    )
+    if not usable:
+        return []
+    runs: list[tuple[str | None, str, list[dict[str, Any]]]] = []
+    cur_leg: str | None = usable[0].get("spectated_legend")
+    cur_zh = str(usable[0].get("legend_zh") or "")
+    cur_items: list[dict[str, Any]] = [usable[0]]
+    for slot in usable[1:]:
+        leg = slot.get("spectated_legend")
+        gap = float(slot["t"]) - float(cur_items[-1]["t"])
+        if gap > max_gap_sec or (leg is not None and cur_leg is not None and leg != cur_leg):
+            runs.append((cur_leg, cur_zh, cur_items))
+            cur_leg = leg
+            cur_zh = str(slot.get("legend_zh") or "")
+            cur_items = [slot]
+        else:
+            if cur_leg is None and leg is not None:
+                cur_leg = leg
+                cur_zh = str(slot.get("legend_zh") or "")
+            cur_items.append(slot)
+    runs.append((cur_leg, cur_zh, cur_items))
+    return runs
+
+
+def _split_vo_teleport_chunks(
+    items: list[dict[str, Any]],
+    vo_steps: Sequence[minimap_vo.VoStep],
+    *,
+    max_step_px: float,
+    max_dt_sec: float = 2.5,
+) -> list[list[dict[str, Any]]]:
+    """第二层视觉瞬移切分 内点归零失效或单步大幅跳变时硬切并重置里程计"""
+    if len(items) < 2 or len(vo_steps) != len(items):
+        return [items]
+    cuts: list[int] = [0]
+    for i in range(1, len(items)):
+        st = vo_steps[i]
+        dt = float(items[i]["t"]) - float(items[i - 1]["t"])
+        if dt > max_dt_sec:
+            cuts.append(i)
+            continue
+        both_lit = _is_non_black_frame(items[i - 1].get("frame_96")) and _is_non_black_frame(items[i].get("frame_96"))
+        if not both_lit:
+            continue
+        dx = float(st.dx_px) if st.dx_px is not None else 0.0
+        dy = float(st.dy_px) if st.dy_px is not None else 0.0
+        jump_px = math.hypot(dx, dy)
+        if jump_px > max_step_px:
+            cuts.append(i)
+            continue
+        collapsed = (st.state == "lost") or (int(st.inliers) == 0 and st.method in ("lost", "none", "fft_fail"))
+        if collapsed and (i + 1 < len(vo_steps)):
+            nxt = vo_steps[i + 1]
+            nxt_dt = float(items[i + 1]["t"]) - float(items[i]["t"])
+            if nxt_dt <= max_dt_sec and nxt.state == "locked":
+                cuts.append(i)
+    cuts.append(len(items))
+    return [items[a:b] for a, b in zip(cuts, cuts[1:]) if b - a >= 2]
+
+
+def build_spectate_tracks(
+    spectate_mm_slots: Sequence[dict[str, Any]],
+    *,
+    atlas_ref: Any,
+    map_calib: dict[str, Any] | None,
+    minimap_rotate: bool | None = None,
+    legend_names: dict[str, str] | None = None,
+    mod: Any = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """三层防瞬移子段隔离配准 输出观战轨迹列表与供安全区重建的高置信观测"""
+    if not spectate_mm_slots or atlas_ref is None or map_calib is None:
+        return [], []
+    if mod is None:
+        mod = try_load_map_register()
+    if mod is None:
+        return [], []
+    mosaic_fn = getattr(mod, "register_vo_mosaic_to_map", None)
+    fuse_fn = getattr(mod, "fuse_vo_and_anchors", None)
+    if not callable(mosaic_fn) or not callable(fuse_fn):
+        return [], []
+
+    prior_px4k_per_px96 = float(map_calib.get("atlas_px4k_per_minimap_px96") or 8.64583)
+    prior_norm_per_px96 = prior_px4k_per_px96 / 4096.0
+    max_step_px = 0.12 / max(prior_norm_per_px96, 1e-6)
+    max_xy_jump = 0.12
+
+    runs = _split_semantic_spectate_runs(spectate_mm_slots)
+    tracks: list[dict[str, Any]] = []
+    aux_obs: list[dict[str, Any]] = []
+    track_id = 0
+    subseg_id = 1000
+
+    for leg_key, leg_zh_raw, run_items in runs:
+        if len(run_items) < 2:
+            continue
+        run_frames = [it["frame_96"] for it in run_items]
+        run_ts = [float(it["t"]) for it in run_items]
+        run_segs = [subseg_id] * len(run_items)
+        run_hdgs = [it.get("heading_deg") for it in run_items]
+        run_vo = minimap_vo.estimate_trajectory_odometry(
+            run_frames,
+            run_ts,
+            run_segs,
+            headings_deg=run_hdgs,
+            minimap_rotate=minimap_rotate,
+        )
+        chunks = _split_vo_teleport_chunks(run_items, run_vo, max_step_px=max_step_px)
+        leg_zh = (legend_names.get(leg_key) if (legend_names and leg_key) else None) or leg_zh_raw or "队友"
+
+        for chunk in chunks:
+            if len(chunk) < 2:
+                continue
+            subseg_id += 1
+            c_frames = [it["frame_96"] for it in chunk]
+            c_ts = [float(it["t"]) for it in chunk]
+            c_segs = [subseg_id] * len(chunk)
+            c_hdgs = [it.get("heading_deg") for it in chunk]
+            # 第三层隔离配准 独立重算里程计并禁止跨子段桥接或借用自身锚点
+            c_vo = minimap_vo.estimate_trajectory_odometry(
+                c_frames,
+                c_ts,
+                c_segs,
+                headings_deg=c_hdgs,
+                minimap_rotate=minimap_rotate,
+            )
+            eff_rot = minimap_rotate
+            if eff_rot is None:
+                eff_rot = next((st.minimap_rotate for st in c_vo if getattr(st, "minimap_rotate", None) is not None), None)
+            m_kwargs: dict[str, Any] = {"max_anchors": 8}
+            try:
+                params = inspect.signature(mosaic_fn).parameters
+                if "headings_deg" in params:
+                    m_kwargs["headings_deg"] = c_hdgs
+                if "minimap_rotate" in params:
+                    m_kwargs["minimap_rotate"] = eff_rot
+            except (TypeError, ValueError):
+                pass
+            c_anchors = list(mosaic_fn(c_frames, c_vo, atlas_ref, map_calib, **m_kwargs) or [])
+            c_fused = list(fuse_fn(c_vo, c_anchors, map_calib) or [])
+            if not c_fused:
+                continue
+            c_anc_pairs = sorted(
+                (float(a.t), float(a.sz4k))
+                for a in c_anchors
+                if getattr(a, "sz4k", None) is not None and float(a.sz4k) > 200.0
+            )
+            c_anc_t = np.array([p[0] for p in c_anc_pairs], dtype=np.float64) if c_anc_pairs else None
+            c_anc_sz = np.array([p[1] for p in c_anc_pairs], dtype=np.float64) if c_anc_pairs else None
+
+            cur_pts: list[dict[str, Any]] = []
+            cur_aux: list[dict[str, Any]] = []
+            prev_xy: tuple[float, float] | None = None
+            prev_t = -1e9
+
+            def _flush_track() -> None:
+                nonlocal track_id, cur_pts, cur_aux
+                if len(cur_pts) >= 2:
+                    tracks.append(
+                        {
+                            "track_id": track_id,
+                            "t_start": round(float(cur_pts[0]["t"]), 3),
+                            "t_end": round(float(cur_pts[-1]["t"]), 3),
+                            "legend": leg_key,
+                            "legend_zh": leg_zh,
+                            "points": cur_pts,
+                        }
+                    )
+                    track_id += 1
+                    aux_obs.extend(cur_aux)
+                cur_pts = []
+                cur_aux = []
+
+            for idx_p, pt in enumerate(c_fused):
+                xy = _obj_field(pt, "minimap_xy") or _obj_field(pt, "xy")
+                st_name = str(_obj_field(pt, "minimap_state") or _obj_field(pt, "state") or "lost")
+                conf_v = float(_obj_field(pt, "minimap_conf") or _obj_field(pt, "conf") or 0.0)
+                if xy is None or len(xy) < 2 or st_name in ("lost", "skydive"):
+                    prev_xy = None
+                    continue
+                fx, fy = float(xy[0]), float(xy[1])
+                ft = float(c_ts[idx_p])
+                if prev_xy is not None and (ft - prev_t) <= 2.5 and math.hypot(fx - prev_xy[0], fy - prev_xy[1]) > max_xy_jump:
+                    _flush_track()
+                prev_xy = (fx, fy)
+                prev_t = ft
+                hdg_v = c_hdgs[idx_p] if c_hdgs[idx_p] is not None else getattr(c_vo[idx_p], "heading_deg", None)
+                cur_pts.append(
+                    {
+                        "t": round(ft, 3),
+                        "xy": [round(fx, 4), round(fy, 4)],
+                        "state": st_name,
+                        "heading_deg": round(float(hdg_v), 1) if hdg_v is not None else None,
+                        "conf": round(conf_v, 4),
+                    }
+                )
+                if st_name == "locked" or conf_v >= 0.45:
+                    aux_item: dict[str, Any] = {
+                        "t": ft,
+                        "frame_96": c_frames[idx_p],
+                        "xy": (fx, fy),
+                        "ring_phase": chunk[idx_p].get("ring_phase"),
+                        "heading_deg": float(hdg_v) if hdg_v is not None else None,
+                        "conf": conf_v,
+                    }
+                    if c_anc_t is not None and c_anc_sz is not None:
+                        aux_item["sz4k"] = float(np.interp(ft, c_anc_t, c_anc_sz))
+                    cur_aux.append(aux_item)
+            _flush_track()
+
+    return tracks, aux_obs
+
+
 def register_sealed_trajectory(
     *,
     frames_96: Sequence[np.ndarray | bytes],
@@ -216,6 +448,8 @@ def register_sealed_trajectory(
     map_slug: str | None = None,
     base_dir: Path | None = None,
     out_meta: dict[str, Any] | None = None,
+    spectate_mm_slots: Sequence[dict[str, Any]] | None = None,
+    legend_names: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """热插拔桥接 code/map_register.py：跨 6 图盲认与变体择优 + M 锚点硬种子 + 小地图配准 + 零 M 键安全区重建。"""
     mod = try_load_map_register()
@@ -344,6 +578,7 @@ def register_sealed_trajectory(
         return None
 
     raw_anchors: list[Any] = []
+    spectate_fm_objs: list[Any] = []
     serialized_anchors: list[dict[str, Any]] = []
     extract_fn = getattr(mod, "extract_fullmap_anchor", None)
     if callable(extract_fn):
@@ -357,8 +592,9 @@ def register_sealed_trajectory(
                 continue
             t_fm = float(fm["t"])
             seg_fm = int(fm.get("segment_id", 0))
+            is_spec_fm = bool(fm.get("is_spectating"))
             ext_kwargs: dict[str, Any] = {}
-            if "nearby_minimap_96" in ext_params:
+            if not is_spec_fm and "nearby_minimap_96" in ext_params:
                 nb_mm, nb_hdg = _find_nearby_minimap_for_fullmap(
                     t_fm,
                     seg_fm,
@@ -376,28 +612,53 @@ def register_sealed_trajectory(
                 ext_kwargs["minimap_rotate"] = bool(eff_rotate)
             if "ring_phase" in ext_params:
                 rp_fm = _round_for_t(t_fm)
-                # 若落在轮次切换边界 ±8s 内（新圈已切出而 wait_streak 尚未满 6 帧），交由 extract_fullmap_anchor 凭实测半径自动吸附精确圈号
+                # 若落在轮次切换边界八秒内 交由大地图锚点按实测半径自动吸附精确圈号
                 near_boundary = any(abs(t_fm - float(rw.t_end)) <= 8.0 for rw in ring_windows)
                 if rp_fm is not None and not near_boundary:
                     ext_kwargs["ring_phase"] = rp_fm
             anc = extract_fn(img_data, t_fm, seg_fm, atlas_ref, map_calib, **ext_kwargs)
-            if anc is not None:
-                raw_anchors.append(anc)
+            if anc is None:
+                continue
+            if is_spec_fm:
                 s_anc = _serialize_anchor(anc)
-                if s_anc is not None:
-                    if isinstance(s_anc.get("safe_zone"), dict):
-                        if "ring_phase" in ext_kwargs:
-                            s_anc["safe_zone"].setdefault("round", int(ext_kwargs["ring_phase"]))
-                        else:
-                            radii_fn = getattr(mod, "get_known_ring_radii_norm", None)
-                            if callable(radii_fn) and s_anc["safe_zone"].get("r") is not None:
-                                r_obs = float(s_anc["safe_zone"]["r"])
-                                known_r = radii_fn(map_calib)
-                                if known_r:
-                                    best_rk, best_rv = min(known_r.items(), key=lambda kv: abs(kv[1] - r_obs))
-                                    if abs(best_rv - r_obs) / max(best_rv, 1e-6) <= 0.12:
-                                        s_anc["safe_zone"].setdefault("round", int(best_rk))
-                    serialized_anchors.append(s_anc)
+                if s_anc is None or not isinstance(s_anc.get("safe_zone"), dict):
+                    continue
+                if "ring_phase" in ext_kwargs:
+                    s_anc["safe_zone"].setdefault("round", int(ext_kwargs["ring_phase"]))
+                else:
+                    radii_fn = getattr(mod, "get_known_ring_radii_norm", None)
+                    if callable(radii_fn) and s_anc["safe_zone"].get("r") is not None:
+                        r_obs = float(s_anc["safe_zone"]["r"])
+                        known_r = radii_fn(map_calib)
+                        if known_r:
+                            best_rk, best_rv = min(known_r.items(), key=lambda kv: abs(kv[1] - r_obs))
+                            if abs(best_rv - r_obs) / max(best_rv, 1e-6) <= 0.12:
+                                s_anc["safe_zone"].setdefault("round", int(best_rk))
+                s_anc["player_xy"] = None
+                s_anc["teammates_xy"] = None
+                s_anc["source"] = "fullmap_spectate"
+                s_anc["is_spectating"] = True
+                serialized_anchors.append(s_anc)
+                if hasattr(anc, "viewport_norm"):
+                    spectate_fm_objs.append(anc)
+                continue
+
+            raw_anchors.append(anc)
+            s_anc = _serialize_anchor(anc)
+            if s_anc is not None:
+                if isinstance(s_anc.get("safe_zone"), dict):
+                    if "ring_phase" in ext_kwargs:
+                        s_anc["safe_zone"].setdefault("round", int(ext_kwargs["ring_phase"]))
+                    else:
+                        radii_fn = getattr(mod, "get_known_ring_radii_norm", None)
+                        if callable(radii_fn) and s_anc["safe_zone"].get("r") is not None:
+                            r_obs = float(s_anc["safe_zone"]["r"])
+                            known_r = radii_fn(map_calib)
+                            if known_r:
+                                best_rk, best_rv = min(known_r.items(), key=lambda kv: abs(kv[1] - r_obs))
+                                if abs(best_rv - r_obs) / max(best_rv, 1e-6) <= 0.12:
+                                    s_anc["safe_zone"].setdefault("round", int(best_rk))
+                serialized_anchors.append(s_anc)
 
     # 始终将已有 M 锚点作为 seed_anchors 传入小地图配准，防止开局按两次 M 后半场长达十余分钟失锁
     mosaic_fn = getattr(mod, "register_vo_mosaic_to_map", None)
@@ -418,13 +679,27 @@ def register_sealed_trajectory(
         mosaic_anchors = list(mosaic_fn(frames_96, vo_steps, atlas_ref, map_calib, **mosaic_kwargs) or [])
         all_anchors.extend(mosaic_anchors)
 
+    spectate_tracks: list[dict[str, Any]] = []
+    spectate_aux_obs: list[dict[str, Any]] = []
+    if spectate_mm_slots:
+        spectate_tracks, spectate_aux_obs = build_spectate_tracks(
+            spectate_mm_slots,
+            atlas_ref=atlas_ref,
+            map_calib=map_calib,
+            minimap_rotate=eff_rotate,
+            legend_names=legend_names,
+            mod=mod,
+        )
+    if out_meta is not None:
+        out_meta["spectate_tracks"] = spectate_tracks
+
     fuse_fn = getattr(mod, "fuse_vo_and_anchors", None)
     track_points: list[dict[str, Any]] = []
     eff_skydive_mask = _classify_true_skydive_mask(vo_steps, skydive_mask)
     if vo_steps and callable(fuse_fn):
         fused = list(fuse_fn(vo_steps, all_anchors, map_calib, skydive_mask=eff_skydive_mask) or [])
 
-        # 零 M 键确定性安全区重建：仅在存在验证通过的视觉证据时补齐无 M 键轮次，绝不覆盖已有 M 真圈
+        # 联合自身与观战高置信小地图观测重建缺失轮次安全区 不覆盖已有大地图真圈
         recon_fn = getattr(mod, "reconstruct_safe_zones_from_minimap", None)
         attach_fn = getattr(mod, "attach_safe_zones_to_track", None)
         if (
@@ -434,8 +709,21 @@ def register_sealed_trajectory(
             and callable(recon_fn)
             and hasattr(fused[0], "minimap_xy")
         ):
-            fm_objs = [a for a in raw_anchors if hasattr(a, "viewport_norm")]
+            fm_objs = [a for a in raw_anchors if hasattr(a, "viewport_norm")] + spectate_fm_objs
             ma_objs = [a for a in mosaic_anchors if hasattr(a, "sz4k")]
+            recon_kwargs: dict[str, Any] = {
+                "ring_windows": ring_windows,
+                "anchors": ma_objs,
+                "fullmap_anchors": fm_objs,
+                "headings_deg": headings_deg,
+                "minimap_rotate": eff_rotate,
+            }
+            if spectate_aux_obs:
+                try:
+                    if "aux_track_obs" in inspect.signature(recon_fn).parameters:
+                        recon_kwargs["aux_track_obs"] = spectate_aux_obs
+                except (TypeError, ValueError):
+                    pass
             reconstructed = list(
                 recon_fn(
                     frames_96,
@@ -443,11 +731,7 @@ def register_sealed_trajectory(
                     vo_steps,
                     atlas_ref,
                     map_calib,
-                    ring_windows=ring_windows,
-                    anchors=ma_objs,
-                    fullmap_anchors=fm_objs,
-                    headings_deg=headings_deg,
-                    minimap_rotate=eff_rotate,
+                    **recon_kwargs,
                 )
                 or []
             )

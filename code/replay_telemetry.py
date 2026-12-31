@@ -22,7 +22,7 @@ def _obj_field(obj: Any, name: str, default: Any = None) -> Any:
         return obj.get(name, default)
     return getattr(obj, name, default)
 
-ANALYSIS_REVISION = 4
+ANALYSIS_REVISION = 5
 CRNN_INFER_WIDTH = 128
 
 _WEAPONS_CFG_PATH = CONFIG_DIR / "weapons.json"
@@ -97,8 +97,9 @@ def _build_ring_decisions(
     fullmap_anchors: list[dict[str, Any]],
     fights: list[dict[str, Any]],
     map_span_meters: float | None,
+    spectate_tracks: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """按轮次汇总客观大圈/小圈进圈节奏（仅统计实际观测到安全区的轮次，未观测轮次诚实标注原因）。"""
+    """按轮次汇总客观大圈与小圈进圈节奏 观战轮次切换小队视角且零个人交火归因"""
     phase_windows: dict[int, dict[str, Any]] = {}
     for s in samples:
         if not isinstance(s, dict):
@@ -188,7 +189,7 @@ def _build_ring_decisions(
 
     usable_pts: list[tuple[float, float, float]] = []
     for s in samples:
-        if not isinstance(s, dict):
+        if not isinstance(s, dict) or s.get("is_spectating"):
             continue
         xy = s.get("minimap_xy")
         if (
@@ -200,6 +201,53 @@ def _build_ring_decisions(
                 usable_pts.append((float(s.get("t") or 0.0), float(xy[0]), float(xy[1])))
             except (TypeError, ValueError):
                 pass
+
+    spec_pts: list[tuple[float, float, float]] = []
+    for trk in spectate_tracks or ():
+        if not isinstance(trk, dict):
+            continue
+        for p in trk.get("points") or ():
+            if not isinstance(p, dict) or p.get("state") in ("lost", "skydive"):
+                continue
+            xy = p.get("xy")
+            if isinstance(xy, (list, tuple)) and len(xy) == 2:
+                try:
+                    spec_pts.append((float(p.get("t") or 0.0), float(xy[0]), float(xy[1])))
+                except (TypeError, ValueError):
+                    pass
+    spec_pts.sort(key=lambda r: r[0])
+
+    def _compute_zone_metrics(
+        pts_win: list[tuple[float, float, float]],
+        cx: float,
+        cy: float,
+        r: float,
+        t_start: float,
+        t_close: float | None,
+    ) -> tuple[float | None, float | None, float | None, str | None, str | None]:
+        edge_norms = [r - math.hypot(x - cx, y - cy) for (_, x, y) in pts_win]
+        if not edge_norms:
+            return None, None, None, None, None
+        inside_n = sum(1 for d in edge_norms if d >= 0.0)
+        inside_ratio = round(inside_n / len(edge_norms), 3)
+        median_edge_m = (
+            round(float(np.median(edge_norms)) * float(map_span_meters), 1)
+            if (map_span_meters and map_span_meters > 0)
+            else None
+        )
+        enter_t: float | None = None
+        for (pt_t, _, _), d in zip(pts_win, edge_norms):
+            if d >= 0.0:
+                enter_t = round(pt_t, 2)
+                break
+        started_inside = edge_norms[0] >= 0.0
+        if inside_ratio >= 0.70 and (started_inside or (enter_t is not None and enter_t - t_start <= 20.0)):
+            return inside_ratio, median_edge_m, enter_t, "early_hold", "提前占位"
+        if enter_t is not None and (t_close is None or enter_t <= t_close + 5.0):
+            return inside_ratio, median_edge_m, enter_t, "wait_rotate", "等待期进圈"
+        if enter_t is not None:
+            return inside_ratio, median_edge_m, enter_t, "edge_rotate", "缩圈贴边"
+        return inside_ratio, median_edge_m, enter_t, "outside_play", "圈外拉扯"
 
     decisions: list[dict[str, Any]] = []
     for rnd in all_rounds:
@@ -229,50 +277,54 @@ def _build_ring_decisions(
 
         cx, cy, r = zone["cx"], zone["cy"], zone["r"]
         pts_r = [(t, x, y) for (t, x, y) in usable_pts if t_start <= t <= t_end]
-        edge_norms = [r - math.hypot(x - cx, y - cy) for (_, x, y) in pts_r]
-        inside_ratio: float | None = None
-        median_edge_m: float | None = None
-        enter_t: float | None = None
-        timing_key: str | None = None
-        timing_label: str | None = None
+        spec_pts_r = [(t, x, y) for (t, x, y) in spec_pts if t_start <= t <= t_end]
+        has_spec_in_round = any(
+            isinstance(s, dict) and s.get("is_spectating") and t_start <= float(s.get("t") or 0.0) <= t_end
+            for s in samples
+        )
 
-        if edge_norms:
-            inside_n = sum(1 for d in edge_norms if d >= 0.0)
-            inside_ratio = round(inside_n / len(edge_norms), 3)
-            if map_span_meters and map_span_meters > 0:
-                median_edge_m = round(float(np.median(edge_norms)) * float(map_span_meters), 1)
-            for (pt_t, _, _), d in zip(pts_r, edge_norms):
-                if d >= 0.0:
-                    enter_t = round(pt_t, 2)
-                    break
-            started_inside = edge_norms[0] >= 0.0
-            if inside_ratio >= 0.70 and (started_inside or (enter_t is not None and enter_t - t_start <= 20.0)):
-                timing_key, timing_label = "early_hold", "提前占位"
-            elif enter_t is not None and (t_close is None or enter_t <= t_close + 5.0):
-                timing_key, timing_label = "wait_rotate", "等待期进圈"
-            elif enter_t is not None:
-                timing_key, timing_label = "edge_rotate", "缩圈贴边"
-            else:
-                timing_key, timing_label = "outside_play", "圈外拉扯"
-
-        fights_in = 0
-        fights_out = 0
-        for fw in fights:
-            if not isinstance(fw, dict):
-                continue
-            ft0 = float(fw.get("t_start") or 0.0)
-            ft1 = max(ft0, float(fw.get("t_last") or ft0))
-            if not (t_start - 2.0 <= ft0 <= t_end + 2.0):
-                continue
-            fpts = [(x, y) for (t, x, y) in usable_pts if ft0 - 2.0 <= t <= ft1 + 2.0]
-            if not fpts:
-                continue
-            mx = sum(p[0] for p in fpts) / len(fpts)
-            my = sum(p[1] for p in fpts) / len(fpts)
-            if math.hypot(mx - cx, my - cy) <= r:
-                fights_in += 1
-            else:
-                fights_out += 1
+        if len(pts_r) >= 3 or (pts_r and not has_spec_in_round and len(spec_pts_r) < 3):
+            inside_ratio, median_edge_m, enter_t, timing_key, timing_label = _compute_zone_metrics(
+                pts_r, cx, cy, r, t_start, t_close
+            )
+            scope = "self"
+            observer_label: str | None = None
+            fights_in = 0
+            fights_out = 0
+            for fw in fights:
+                if not isinstance(fw, dict):
+                    continue
+                ft0 = float(fw.get("t_start") or 0.0)
+                ft1 = max(ft0, float(fw.get("t_last") or ft0))
+                if not (t_start - 2.0 <= ft0 <= t_end + 2.0):
+                    continue
+                fpts = [(x, y) for (t, x, y) in usable_pts if ft0 - 2.0 <= t <= ft1 + 2.0]
+                if not fpts:
+                    continue
+                mx = sum(p[0] for p in fpts) / len(fpts)
+                my = sum(p[1] for p in fpts) / len(fpts)
+                if math.hypot(mx - cx, my - cy) <= r:
+                    fights_in += 1
+                else:
+                    fights_out += 1
+        elif len(spec_pts_r) >= 3:
+            inside_ratio, median_edge_m, enter_t, timing_key, timing_label = _compute_zone_metrics(
+                spec_pts_r, cx, cy, r, t_start, t_close
+            )
+            scope = "squad_spectate"
+            observer_label = "小队视角（观战中）"
+            fights_in = 0
+            fights_out = 0
+        else:
+            inside_ratio = None
+            median_edge_m = None
+            enter_t = None
+            timing_key = "spectating"
+            timing_label = "观战中（无定位）"
+            scope = "spectating_no_pos"
+            observer_label = "观战中（无定位）"
+            fights_in = 0
+            fights_out = 0
 
         decisions.append(
             {
@@ -280,6 +332,8 @@ def _build_ring_decisions(
                 "tier": tier,
                 "tier_label": tier_label,
                 "observed": True,
+                "scope": scope,
+                "observer_label": observer_label,
                 "t_start": t_start,
                 "t_end": t_end,
                 "t_close": t_close,
@@ -578,11 +632,17 @@ def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[d
         rows[i]["squads_left"] = sq
         rows[i]["players_left"] = pl
 
-    # 6 累计伤害 击杀 助攻单调前向保持 以及同段四秒内朝向圆弧插值
+    # 6 累计伤害击杀助攻单调保持 观战帧严格清零且不回填
     last_dmg: int | None = None
     last_k: int | None = None
     last_a: int | None = None
     for i in range(n):
+        if rows[i].get("is_spectating"):
+            rows[i]["damage"] = None
+            rows[i]["kills"] = None
+            rows[i]["assists"] = None
+            rows[i]["participation"] = None
+            continue
         d = rows[i].get("damage")
         if isinstance(d, (int, float)) and (last_dmg is None or int(d) >= last_dmg):
             last_dmg = int(d)
@@ -601,6 +661,9 @@ def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[d
 
     prev_h_idx: int | None = None
     for i in range(n):
+        if rows[i].get("is_spectating"):
+            prev_h_idx = None
+            continue
         hv = rows[i].get("heading_deg")
         if isinstance(hv, (int, float)):
             if prev_h_idx is not None and i > prev_h_idx + 1:
@@ -735,7 +798,13 @@ def normalize_replay_payload(data: dict[str, Any]) -> dict[str, Any]:
         out["fights"] = _attach_fight_formations(fights, samples, out["squad_spread"])
         fights = out["fights"]
     if "ring_decisions" not in out or not isinstance(out.get("ring_decisions"), list):
-        out["ring_decisions"] = _build_ring_decisions(samples, anchors, fights, float(span_m) if span_m else None)
+        out["ring_decisions"] = _build_ring_decisions(
+            samples,
+            anchors,
+            fights,
+            float(span_m) if span_m else None,
+            spectate_tracks=out.get("spectate_tracks") if isinstance(out.get("spectate_tracks"), list) else None,
+        )
     if not isinstance(out.get("pressure"), dict):
         out["pressure"] = replay_pressure.solve_pressure_analytics(
             samples=samples,
@@ -1008,6 +1077,8 @@ def build_replay_payload(
     vitals_summary: dict[str, Any] | None = None,
     squad_spread: dict[str, Any] | None = None,
     death_diagnosis: list[dict[str, Any]] | None = None,
+    spectate_tracks: list[dict[str, Any]] | None = None,
+    pregame_phases: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """将原始离散解码帧统一过单调棘轮、交火分段、缩圈滤波并封装成 v3.1 .replay.json。"""
     tracker = DamageStreamTracker()
@@ -1066,6 +1137,33 @@ def build_replay_payload(
                     else:
                         pending_players = (pl, 1)
 
+        is_spec = bool(tick.get("is_spectating"))
+        clk_sec, clk_str, clk_closing = clock_filtered[idx]
+        if is_spec:
+            samples.append(
+                {
+                    "t": t,
+                    "segment_id": seg_id,
+                    "is_spectating": True,
+                    "damage": None,
+                    "kills": None,
+                    "assists": None,
+                    "participation": None,
+                    "dps_3s": 0.0,
+                    "squads_left": last_squads,
+                    "players_left": last_players,
+                    "ring_phase": tick.get("ring_phase"),
+                    "ring_clock": clk_str,
+                    "ring_clock_sec": clk_sec,
+                    "ring_closing": clk_closing,
+                    "heading_deg": None,
+                    "minimap_xy": None,
+                    "minimap_conf": None,
+                    "minimap_state": "spectating",
+                }
+            )
+            continue
+
         if tick.get("damage") is not None:
             has_damage_obs = True
         prev_pending = tracker._pending_dmg
@@ -1077,7 +1175,7 @@ def build_replay_payload(
             participation=tick.get("participation"),
         )
         if deltas["delta_damage"] > 0:
-            # 若本次增量是由前序 pending 确认触发，真实命中时间取 pending 首现时刻，避免静默期误挂到 30 秒后的确认帧
+            # 确认触发的增量取前序待确认首现时刻 避免静默期误挂到后续确认帧
             hit_t = float(prev_pending[0]) if prev_pending is not None else t
             damage_hit_times.append(hit_t)
         segmenter.ingest(
@@ -1087,10 +1185,10 @@ def build_replay_payload(
             delta_kills=deltas["delta_kills"],
             delta_assists=deltas["delta_assists"],
         )
-        clk_sec, clk_str, clk_closing = clock_filtered[idx]
         sample_row = {
             "t": t,
             "segment_id": seg_id,
+            "is_spectating": False,
             "damage": tracker.damage_committed if (tick.get("damage") is not None or tracker.damage_committed > 0) else None,
             "kills": tracker.kills_committed if (tick.get("kills") is not None or tracker.kills_committed > 0) else None,
             "assists": tracker.assists_committed if (tick.get("assists") is not None or tracker.assists_committed > 0) else None,
@@ -1117,9 +1215,10 @@ def build_replay_payload(
     if flushed["delta_damage"] > 0:
         damage_hit_times.append(float(tail_pending[0]) if tail_pending is not None else last_t)
         segmenter.ingest(last_t, segment_id=last_seg, delta_damage=flushed["delta_damage"])
-        if samples:
-            samples[-1]["damage"] = tracker.damage_committed
-            samples[-1]["dps_3s"] = segmenter.rolling_dps(last_t, 3.0)
+        target_s = next((s for s in reversed(samples) if not s.get("is_spectating")), None)
+        if target_s is not None:
+            target_s["damage"] = tracker.damage_committed
+            target_s["dps_3s"] = segmenter.rolling_dps(float(target_s["t"]), 3.0)
 
     # 音画时间窗交叉校验：
     # 1) shield_crack 在 [-0.6s, +0.9s] 内有真实伤害增量则保留并标 verified=True / kind=enemy_shield_crack；
@@ -1208,6 +1307,8 @@ def build_replay_payload(
         "vitals_summary": vitals_summary,
         "squad_spread": squad_spread,
         "death_diagnosis": list(death_diagnosis or []),
+        "spectate_tracks": list(spectate_tracks or []),
+        "pregame_phases": pregame_phases,
     })
 
 

@@ -341,6 +341,87 @@ def _extract_minimap_arc_votes(
     return np.stack([qx[in_map], qy[in_map], vx[in_map], vy[in_map]], axis=1).astype(np.float32), dg_sm
 
 
+def _collect_round_obs_from_aux(
+    aux_track_obs: Sequence[dict[str, Any]] | None,
+    *,
+    round_idx: int,
+    t_lo: float,
+    t_hi: float,
+    pyr: MapAtlasPyramid,
+    r_n: float,
+    anc_t: np.ndarray,
+    anc_sz: np.ndarray,
+    default_sz4k: float,
+    use_rot: bool,
+    max_samples_per_round: int,
+) -> tuple[list[tuple[float, float, float, float, float, float, float]], list[tuple[float, float, float, bool, float]], list[np.ndarray], list[tuple[float, float, float, np.ndarray, bool]]]:
+    """从观战轨迹高置信小地图观测中提取白弧投票与引导线特征"""
+    if not aux_track_obs:
+        return [], [], [], []
+    cands: list[dict[str, Any]] = []
+    for obs in aux_track_obs:
+        if not isinstance(obs, dict):
+            continue
+        t_v = obs.get("t")
+        xy = obs.get("xy")
+        fr = obs.get("frame_96")
+        if t_v is None or fr is None or not isinstance(xy, (list, tuple)) or len(xy) < 2:
+            continue
+        tf = float(t_v)
+        if not (t_lo <= tf <= t_hi):
+            continue
+        rp = obs.get("ring_phase")
+        if rp is not None and int(rp) != int(round_idx):
+            continue
+        if use_rot and obs.get("heading_deg") is None:
+            continue
+        cands.append(obs)
+    if len(cands) < 3:
+        return [], [], [], []
+    cands.sort(key=lambda o: float(o["t"]))
+    if len(cands) > max_samples_per_round:
+        edges = np.linspace(0, len(cands), max_samples_per_round + 1, dtype=int)
+        picked: list[dict[str, Any]] = []
+        for b in range(max_samples_per_round):
+            chunk = cands[int(edges[b]) : int(edges[b + 1])]
+            if not chunk:
+                continue
+            bgr_in_c = [o for o in chunk if _is_color_frame_fast(o["frame_96"])]
+            picked.append(bgr_in_c[len(bgr_in_c) // 2] if bgr_in_c else chunk[len(chunk) // 2])
+        cands = picked
+
+    rays: list[tuple[float, float, float, float, float, float, float]] = []
+    ray_series: list[tuple[float, float, float, bool, float]] = []
+    arc_pts_list: list[np.ndarray] = []
+    snaps: list[tuple[float, float, float, np.ndarray, bool]] = []
+    for obs in cands:
+        px, py = float(obs["xy"][0]), float(obs["xy"][1])
+        tf = float(obs["t"])
+        sz_opt = obs.get("sz4k")
+        sz4k = float(sz_opt) if sz_opt else (float(np.interp(tf, anc_t, anc_sz)) if len(anc_t) else default_sz4k)
+        mm, is_bgr = _decode_minimap_keep_mode(obs["frame_96"])
+        if mm is None:
+            continue
+        hdg = float(obs["heading_deg"]) if (use_rot and obs.get("heading_deg") is not None) else None
+        if use_rot:
+            if hdg is None:
+                continue
+            mm = _derotate_any_96(mm, hdg)
+        ag, ab = _sample_atlas_patch_96(pyr, px, py, sz4k, need_bgr=is_bgr)
+        ang, sc, ratio, dg = detect_minimap_guide_ray(mm, ag, ab, is_rot=use_rot, heading_deg=hdg)
+        thr_sc = 100.0 if is_bgr else 65.0
+        has_ray = sc >= thr_sc and ratio >= 2.0
+        ray_series.append((tf, px, py, has_ray, ang))
+        if has_ray:
+            rad = math.radians(ang)
+            rays.append((px, py, math.sin(rad), -math.cos(rad), min(sc / 120.0, 5.0), ang, tf))
+        pts4, dg_sm = _extract_minimap_arc_votes(mm, dg, px, py, sz4k, r_n, use_rot)
+        if len(pts4):
+            arc_pts_list.append(pts4)
+        snaps.append((px, py, sz4k, dg_sm, use_rot))
+    return rays, ray_series, arc_pts_list, snaps
+
+
 def reconstruct_safe_zones_from_minimap(
     frames_96: Sequence[np.ndarray | bytes | bytearray | memoryview | None],
     track_points: Sequence[MapTrackPoint],
@@ -354,6 +435,7 @@ def reconstruct_safe_zones_from_minimap(
     headings_deg: Sequence[float | None] | None = None,
     minimap_rotate: bool | None = None,
     max_samples_per_round: int = 48,
+    aux_track_obs: Sequence[dict[str, Any]] | None = None,
 ) -> list[ReconstructedSafeZone]:
     """在全程不按大地图键条件下联合白弧投票与引导线约束重建各轮安全区"""
     n = min(len(frames_96), len(track_points), len(vo_steps))
@@ -678,6 +760,166 @@ def reconstruct_safe_zones_from_minimap(
             )
             if best_ver is None or vsc > best_ver[0]:
                 best_ver = (vsc, cand_obj)
+
+        if best_ver is None and aux_track_obs:
+            a_rays, a_series, a_arc_list, a_snaps = _collect_round_obs_from_aux(
+                aux_track_obs,
+                round_idx=int(win.round_idx),
+                t_lo=t_lo,
+                t_hi=t_hi,
+                pyr=pyr,
+                r_n=r_n,
+                anc_t=anc_t,
+                anc_sz=anc_sz,
+                default_sz4k=default_sz4k,
+                use_rot=use_rot,
+                max_samples_per_round=max_samples_per_round,
+            )
+            if a_snaps:
+                aux_arc = np.concatenate(a_arc_list, axis=0) if a_arc_list else np.empty((0, 4), dtype=np.float32)
+                aux_acc_a = np.zeros((grid_sz, grid_sz), dtype=np.float32)
+                if len(aux_arc):
+                    gxi = np.clip(np.rint(aux_arc[:, 2] * (grid_sz - 1)).astype(np.int32), 0, grid_sz - 1)
+                    gyi = np.clip(np.rint(aux_arc[:, 3] * (grid_sz - 1)).astype(np.int32), 0, grid_sz - 1)
+                    np.add.at(aux_acc_a, (gyi, gxi), 1.0)
+                    ks = 3 if r_n < 0.05 else 5
+                    aux_acc_a = cv2.GaussianBlur(aux_acc_a, (ks, ks), ks * 0.3)
+                aux_acc_r = np.zeros((grid_sz, grid_sz), dtype=np.float32)
+                aux_r_span = 0.0
+                if len(a_rays) >= 4:
+                    a_angs = np.array([r_item[5] for r_item in a_rays], dtype=np.float64)
+                    aux_r_span = float(np.max(np.abs(((a_angs - a_angs[0] + 180.0) % 360.0) - 180.0)))
+                    for px, py, ux, uy, w, _, _ in a_rays:
+                        x1 = int(round((px + max(r_n - 0.01, 0.01) * ux) * (grid_sz - 1)))
+                        y1 = int(round((py + max(r_n - 0.01, 0.01) * uy) * (grid_sz - 1)))
+                        x2 = int(round((px + 0.85 * ux) * (grid_sz - 1)))
+                        y2 = int(round((py + 0.85 * uy) * (grid_sz - 1)))
+                        tmp_line.fill(0)
+                        cv2.line(tmp_line, (x1, y1), (x2, y2), 1, thickness=3)
+                        aux_acc_r += tmp_line.astype(np.float32) * float(w)
+                    aux_acc_r = cv2.GaussianBlur(aux_acc_r, (5, 5), 1.2)
+                am_aux = aux_acc_a * valid_mask
+                rm_aux = aux_acc_r * valid_mask
+                a_max = float(np.max(am_aux))
+                r_max = float(np.max(rm_aux))
+                aux_cands: list[tuple[str, float, float]] = []
+                if a_max >= 1.5:
+                    _, _, _, al = cv2.minMaxLoc(am_aux)
+                    aux_cands.append(("arc", al[0] / float(grid_sz - 1), al[1] / float(grid_sz - 1)))
+                if r_max >= 5.0 and aux_r_span >= 12.0:
+                    _, _, _, rl = cv2.minMaxLoc(rm_aux)
+                    aux_cands.append(("ray", rl[0] / float(grid_sz - 1), rl[1] / float(grid_sz - 1)))
+                if a_max >= 1.0 and r_max >= 3.0:
+                    j_aux = 1.2 * (am_aux / max(a_max, 1e-6)) + 1.4 * (rm_aux / max(r_max, 1e-6))
+                    _, _, _, jl = cv2.minMaxLoc(j_aux)
+                    aux_cands.append(("joint", jl[0] / float(grid_sz - 1), jl[1] / float(grid_sz - 1)))
+                aux_ver_snaps = a_snaps[:: max(1, len(a_snaps) // 32)]
+                for _, cx0, cy0 in aux_cands:
+                    cx, cy = float(cx0), float(cy0)
+                    for _ in range(4):
+                        j_rows_a: list[np.ndarray] = []
+                        r_rows_a: list[np.ndarray] = []
+                        if len(aux_arc):
+                            dv = np.hypot(aux_arc[:, 2] - cx, aux_arc[:, 3] - cy)
+                            near = dv <= max(0.016, r_n * 0.25)
+                            if int(near.sum()) >= 12:
+                                qx, qy = aux_arc[near, 0], aux_arc[near, 1]
+                                di = np.hypot(qx - cx, qy - cy)
+                                ok_d = np.abs(di - r_n) <= 0.016
+                                if int(ok_d.sum()) >= 12:
+                                    qx_k, qy_k = qx[ok_d], qy[ok_d]
+                                    di_k = np.maximum(di[ok_d], 1e-6)
+                                    wa = 1.0 / math.sqrt(len(qx_k))
+                                    j_rows_a.append(np.column_stack([-(qx_k - cx) / di_k, -(qy_k - cy) / di_k]) * wa)
+                                    r_rows_a.append((di_k - r_n) * wa)
+                        if len(a_rays) >= 4:
+                            for px, py, ux, uy, w, _, _ in a_rays:
+                                proj = (cx - px) * ux + (cy - py) * uy
+                                perp = -(cx - px) * uy + (cy - py) * ux
+                                if proj >= r_n - 0.015 and abs(perp) <= 0.025:
+                                    wr = 0.30 * math.sqrt(w) / math.sqrt(len(a_rays))
+                                    j_rows_a.append(np.array([[-uy * wr, ux * wr]], dtype=np.float64))
+                                    r_rows_a.append(np.array([perp * wr], dtype=np.float64))
+                        if not j_rows_a:
+                            break
+                        sol, _, _, _ = np.linalg.lstsq(np.vstack(j_rows_a), -np.concatenate(r_rows_a), rcond=None)
+                        cx += float(np.clip(sol[0], -0.015, 0.015))
+                        cy += float(np.clip(sol[1], -0.015, 0.015))
+                        if prev_c is not None and max_nest_d is not None:
+                            dn = math.hypot(cx - prev_c[0], cy - prev_c[1])
+                            if dn > max_nest_d:
+                                cx = prev_c[0] + (cx - prev_c[0]) * (max_nest_d / dn)
+                                cy = prev_c[1] + (cy - prev_c[1]) * (max_nest_d / dn)
+                    if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
+                        continue
+                    r_inl = 0
+                    for px, py, ux, uy, _, _, _ in a_rays:
+                        proj = (cx - px) * ux + (cy - py) * uy
+                        perp = abs(-(cx - px) * uy + (cy - py) * ux)
+                        if proj >= r_n - 0.015 and math.degrees(math.atan2(perp, max(proj, 1e-6))) <= 8.0:
+                            r_inl += 1
+                    rf = r_inl / max(len(a_rays), 1)
+                    if len(a_rays) >= 6 and rf < 0.45:
+                        continue
+                    circ_x, circ_y = cx + r_n * cos_a, cy + r_n * sin_a
+                    st_v: list[float] = []
+                    gf_a = vf_a = 0
+                    va = np.zeros(180, dtype=bool)
+                    for px_n, py_n, sz4k, dg_sm, ir in aux_ver_snaps:
+                        npp = (sz4k / 4096.0) / 96.0
+                        ux_p = (circ_x - px_n) / npp + 47.5
+                        uy_p = (circ_y - py_n) / npp + 47.5
+                        inb = (ux_p >= 9) & (ux_p < 87) & (uy_p >= 9) & (uy_p < 87)
+                        if ir:
+                            inb &= np.hypot(ux_p - 47.5, uy_p - 47.5) <= 38.0
+                        if int(inb.sum()) < 5:
+                            continue
+                        vf_a += 1
+                        ix = np.clip(np.rint(ux_p[inb] - 4.0 * cos_a[inb]).astype(np.int32), 0, 95)
+                        iy = np.clip(np.rint(uy_p[inb] - 4.0 * sin_a[inb]).astype(np.int32), 0, 95)
+                        ox = np.clip(np.rint(ux_p[inb] + 4.0 * cos_a[inb]).astype(np.int32), 0, 95)
+                        oy = np.clip(np.rint(uy_p[inb] + 4.0 * sin_a[inb]).astype(np.int32), 0, 95)
+                        ms = float(np.median(dg_sm[iy, ix] - dg_sm[oy, ox]))
+                        st_v.append(ms)
+                        if ms >= 12.0:
+                            gf_a += 1
+                            va |= inb
+                    mst_a = float(np.median(st_v)) if st_v else 0.0
+                    arc_d = float(va.mean() * 360.0)
+                    min_ad = 120.0 if r_n < 0.032 else 30.0
+                    # 观战存在切人弹窗与界面遮挡 足够多强步进帧且弧度充分时允许按八以上中位核验
+                    aux_arc_ok = (
+                        (gf_a >= 3 and mst_a >= 12.0 and (gf_a / max(vf_a, 1)) >= 0.35 and arc_d >= min_ad)
+                        or (gf_a >= 5 and mst_a >= 8.0 and (gf_a / max(vf_a, 1)) >= 0.35 and arc_d >= max(min_ad, 45.0))
+                    )
+                    if not (
+                        aux_arc_ok
+                        or (r_inl >= 6 and rf >= 0.60 and aux_r_span >= 14.0)
+                        or (gf_a >= 2 and mst_a >= 11.0 and r_inl >= 5 and rf >= 0.50)
+                    ):
+                        continue
+                    vsc = gf_a * max(mst_a, 0.0) * (1.0 + arc_d / 180.0) + r_inl * 25.0 * rf
+                    conf_e = min(
+                        0.90,
+                        max(
+                            min(0.88, 0.42 + 0.012 * gf_a * max(mst_a, 0.0) / 10.0),
+                            min(0.84, 0.38 + 0.42 * rf * min(r_inl / 12.0, 1.0)),
+                        ),
+                    )
+                    cand_a = ReconstructedSafeZone(
+                        round_idx=int(win.round_idx),
+                        t_start=round(float(win.t_start), 3),
+                        t_end=round(float(win.t_end), 3),
+                        cx=round(cx, 5),
+                        cy=round(cy, 5),
+                        r=round(float(r_n), 5),
+                        source="minimap_spectate_arc",
+                        conf=round(float(conf_e), 4),
+                        arc_frames=int(gf_a),
+                        ray_inliers=int(r_inl),
+                    )
+                    if best_ver is None or vsc > best_ver[0]:
+                        best_ver = (vsc, cand_a)
 
         if best_ver is not None:
             chosen = best_ver[1]

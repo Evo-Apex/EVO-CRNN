@@ -540,6 +540,9 @@ def extract_fullmap_512_jpeg(
     return buf.tobytes() if ok else None
 
 
+SPECTATE_TOP_HUD_DY_1080 = 48
+
+
 def compute_video_roi_boxes(vw: int, vh: int, game_ratio: float | None = None) -> dict[str, tuple[int, int, int, int]]:
     """按目标分辨率与画面比例计算四块核心区域的偶数像素裁框 用于单次多区域滤镜打包"""
     def _even_box(x0: int, y0: int, x1: int, y1: int, pad: int = 0) -> tuple[int, int, int, int]:
@@ -563,7 +566,8 @@ def compute_video_roi_boxes(vw: int, vh: int, game_ratio: float | None = None) -
         tr_map = layout.Mapping((vh, vw), hud_base, top_anchor)
         tx0, ty0, tx1, ty1 = tr_map.box(top_box)
 
-        # 左上超级框同时覆盖小地图 缩圈条 时钟与圈号徽章
+        # 左上超级框同时覆盖小地图 缩圈条 时钟 圈号徽章与观战下移四十八像素余量
+        spec_dy = int(round(SPECTATE_TOP_HUD_DY_1080 * vh / 1080.0))
         tl_xs, tl_ys = [], []
         for rkey in ("minimap", "ring_closing_bar", "ring_clock_wait", "ring_clock_close", "ring_phase_badge"):
             spec = _MINIMAP_REGIONS.get(rkey)
@@ -574,17 +578,17 @@ def compute_video_roi_boxes(vw: int, vh: int, game_ratio: float | None = None) -
             tl_xs.extend((bx0, bx1))
             tl_ys.extend((by0, by1))
         if tl_xs and tl_ys:
-            tl_box = _even_box(min(tl_xs), min(tl_ys), max(tl_xs), max(tl_ys), pad=12)
+            tl_box = _even_box(min(tl_xs), min(tl_ys), max(tl_xs), max(tl_ys) + spec_dy, pad=12)
         else:
-            tl_box = _even_box(0, 0, int(vw * 0.22), int(vh * 0.36))
+            tl_box = _even_box(0, 0, int(vw * 0.22), int(vh * 0.36) + spec_dy)
 
         cspec = _MINIMAP_REGIONS.get("compass_heading")
         if cspec:
             cm = layout.Mapping((vh, vw), _MINIMAP_BASE, tuple(cspec["anchor"]))
             cx0, cy0, cx1, cy1 = cm.box(tuple(cspec["roi"]))
-            cmp_box = _even_box(cx0, cy0, cx1, cy1, pad=8)
+            cmp_box = _even_box(cx0, cy0, cx1, cy1 + spec_dy, pad=8)
         else:
-            cmp_box = _even_box(int(vw * 0.44), 0, int(vw * 0.56), int(vh * 0.08))
+            cmp_box = _even_box(int(vw * 0.44), 0, int(vw * 0.56), int(vh * 0.08) + spec_dy)
 
         # 左下血甲区覆盖自身与两位队友全部血条 护甲 倒地与复活提示框
         bl_map = layout.Mapping((vh, vw), (1920, 1080), ("bottom", "left"))

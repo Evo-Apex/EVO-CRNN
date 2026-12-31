@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}多局复盘报告 · Evo{% endblock %}
 
-{# 多局复盘总览报告 汇总已封存复盘 零数据库改动 支持筛选与独立导出 #}
+{# 多局复盘总览报告 全宽文档流 汇总已封存复盘 零数据库改动 支持筛选与独立导出 #}
 
 {% block content %}
 {% set meta = report.meta %}
@@ -11,9 +11,11 @@
 {% set cr = oc.counter_relief %}
 {% set off_c = oc.offense_commit %}
 {% set rings = report.ring_decisions %}
+{% set trends = report.trends_svg %}
 {% set f = report.filters %}
 
 {% macro pct(v) -%}{{ (v * 100) | round | int ~ '%' if v is not none else '—' }}{%- endmacro %}
+{% macro ratio(v) -%}{{ '%.2f×' | format(v) if v is not none else '—' }}{%- endmacro %}
 
 <div class="rrep" id="rrep">
   <header class="rpage-top">
@@ -83,173 +85,373 @@
   {% else %}
 
   {% if report.insights %}
-  <section class="card rrep-sec" aria-label="复盘要点">
-    <h3>客观复盘要点</h3>
+  <section class="card rrep-section" aria-label="客观复盘要点">
+    <div class="rrep-section-head">
+      <h3>客观复盘要点</h3>
+      <span class="note num">基于当前 {{ meta.match_count }} 局自动提炼</span>
+    </div>
     <div class="rrep-ins-grid">
       {% for ins in report.insights %}
       <div class="rrep-ins is-{{ ins.tone }}">
         <strong>{{ ins.title }}</strong>
-        <span class="note">{{ ins.detail }}</span>
+        <span class="note rrep-insight-detail">{{ ins.detail }}</span>
       </div>
       {% endfor %}
     </div>
   </section>
   {% endif %}
 
-  <section class="card rrep-sec" aria-label="多局核心总览">
-    <h3><span>核心总览</span><span class="note num">3 人完整护甲 {{ meta.full_3p_count }} 局 · 含地图轨迹 {{ meta.trajectory_count }} 局</span></h3>
+  <section class="card rrep-section" aria-label="核心总览与多局走势">
+    <div class="rrep-section-head">
+      <h3>核心总览与走势</h3>
+      <span class="note num">3 人完整护甲 {{ meta.full_3p_count }} 局 · 含地图轨迹 {{ meta.trajectory_count }} 局</span>
+    </div>
     <div class="rec-combat-stats" data-count="6">
       <div class="rec-combat-stat">
-        <span class="rec-combat-k">场均伤害</span>
-        <strong class="rec-combat-v num">{{ ov.avg_damage if ov.avg_damage is not none else '—' }}</strong>
+        <span class="rec-combat-k rrep-kpi-label">场均伤害</span>
+        <strong class="rec-combat-v num rrep-kpi-val">{{ ov.avg_damage if ov.avg_damage is not none else '—' }}</strong>
         <span class="rec-combat-sub num">累计 {{ '{:,}'.format(ov.total_damage) }}</span>
       </div>
       <div class="rec-combat-stat">
-        <span class="rec-combat-k">整体换血比</span>
-        <strong class="rec-combat-v num">{{ '%.2f×' | format(ov.overall_trade_ratio) if ov.overall_trade_ratio is not none else '—' }}</strong>
+        <span class="rec-combat-k rrep-kpi-label">整体换血比</span>
+        <strong class="rec-combat-v num rrep-kpi-val">{{ ratio(ov.overall_trade_ratio) }}</strong>
         <span class="rec-combat-sub num">{% if ov.total_damage_taken %}累计承伤 {{ '{:,}'.format(ov.total_damage_taken) }}{% else %}暂无承伤统计{% endif %}</span>
       </div>
       <div class="rec-combat-stat">
-        <span class="rec-combat-k">场均交火</span>
-        <strong class="rec-combat-v num">{{ ov.avg_fights ~ ' 波' if ov.avg_fights is not none else '—' }}</strong>
+        <span class="rec-combat-k rrep-kpi-label">场均交火</span>
+        <strong class="rec-combat-v num rrep-kpi-val">{{ ov.avg_fights ~ ' 波' if ov.avg_fights is not none else '—' }}</strong>
         <span class="rec-combat-sub num">共 {{ ov.total_fights }} 波</span>
       </div>
       <div class="rec-combat-stat">
-        <span class="rec-combat-k">单波均伤</span>
-        <strong class="rec-combat-v num">{{ ov.avg_fight_damage if ov.avg_fight_damage is not none else '—' }}</strong>
+        <span class="rec-combat-k rrep-kpi-label">单波均伤</span>
+        <strong class="rec-combat-v num rrep-kpi-val">{{ ov.avg_fight_damage if ov.avg_fight_damage is not none else '—' }}</strong>
         <span class="rec-combat-sub num">有效交火率 {{ pct(ov.productive_fight_rate) }}</span>
       </div>
       <div class="rec-combat-stat">
-        <span class="rec-combat-k">场均击杀</span>
-        <strong class="rec-combat-v num">{{ ov.avg_kills if ov.avg_kills is not none else '—' }}</strong>
+        <span class="rec-combat-k rrep-kpi-label">场均击杀</span>
+        <strong class="rec-combat-v num rrep-kpi-val">{{ ov.avg_kills if ov.avg_kills is not none else '—' }}</strong>
         <span class="rec-combat-sub num">击杀 {{ ov.total_kills }} · 击倒 {{ ov.total_knocks }}</span>
       </div>
       <div class="rec-combat-stat">
-        <span class="rec-combat-k">破甲 / 碎甲</span>
-        <strong class="rec-combat-v num">{{ ov.total_enemy_cracks }} / {{ ov.total_self_breaks }}</strong>
+        <span class="rec-combat-k rrep-kpi-label">破甲 / 碎甲</span>
+        <strong class="rec-combat-v num rrep-kpi-val">{{ ov.total_enemy_cracks }} / {{ ov.total_self_breaks }}</strong>
         <span class="rec-combat-sub num">瞬换甲 {{ dp.total_armor_swaps }} 次</span>
       </div>
     </div>
+
+    {% if trends and trends.damage_svg and trends.efficiency_svg %}
+    <div class="rrep-trends-grid">
+      <figure class="rrep-svg-card">
+        <figcaption class="rrep-card-head">
+          <span>伤害与换血比走势</span>
+          <span class="note num">共 {{ trends.sample_count }} 局</span>
+        </figcaption>
+        <div class="rrep-svg-wrap">{{ trends.damage_svg | safe }}</div>
+      </figure>
+      <figure class="rrep-svg-card">
+        <figcaption class="rrep-card-head">
+          <span>有效交火率与 L2+ 减员率</span>
+          <span class="note num">按时间正序</span>
+        </figcaption>
+        <div class="rrep-svg-wrap">{{ trends.efficiency_svg | safe }}</div>
+      </figure>
+    </div>
+    {% else %}
+    <p class="note rrep-empty-inline">纳入满 3 局后展示多局走势图。</p>
+    {% endif %}
   </section>
 
-  <div class="rrep-two">
-    <section class="card rrep-sec">
-      <h3><span>防守抗压分层（L1–L4）</span><span class="note num">L2+ 共 {{ dp.total_l2plus }} 次 · 瞬换甲 {{ dp.total_armor_swaps }} 次</span></h3>
-      {% if dp.by_level %}
-      <div tabindex="0" role="region" aria-label="防守抗压分层数据表" class="rrep-tbl-wrap">
-        <table class="rrep-tbl rrep-tbl-def">
+  <section class="card rrep-section" aria-label="大圈决策分析">
+    <div class="rrep-section-head">
+      <h3>大圈决策分析（R1–R2 布局期）</h3>
+      <span class="note num">已观测 {{ rings.macro.total_rounds }} 圈 · 覆盖 {{ meta.ring_match_count }} 局</span>
+    </div>
+    {% if rings.macro.strategies %}
+    <div tabindex="0" role="region" aria-label="大圈决策分析表" class="rrep-tbl-wrap">
+      <table class="rrep-tbl">
+        <thead>
+          <tr>
+            <th>进圈方式</th>
+            <th>圈次</th>
+            <th>占比</th>
+            <th>圈内占比</th>
+            <th>距边均距</th>
+            <th>圈内 / 外战</th>
+            <th>波均伤</th>
+            <th>换血比</th>
+            <th>L2+ 减员率</th>
+            <th>进 R3 率</th>
+            <th>复活率</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for st in rings.macro.strategies %}
+          <tr>
+            <th>{{ st.label }}</th>
+            <td class="num">{{ st.count }}</td>
+            <td class="num">{{ pct(st.share) }}</td>
+            <td class="num">{{ pct(st.avg_inside_ratio) }}</td>
+            <td class="num">{{ (st.avg_edge_m | round | int ~ 'm') if st.avg_edge_m is not none else '—' }}</td>
+            <td class="num">{{ st.fights_inside }} / {{ st.fights_outside }}</td>
+            <td class="num">{{ st.avg_fight_damage | int if st.avg_fight_damage is not none else '—' }}</td>
+            <td class="num">{{ ratio(st.trade_ratio) }}</td>
+            <td class="num">{{ pct(st.l2plus_casualty_rate) }}</td>
+            <td class="num">{{ pct(st.reach_r3_rate) }}</td>
+            <td class="num">{{ pct(st.respawn_rate) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="note">暂无 R1–R2 安全区观测记录。</p>
+    {% endif %}
+    {% if rings.macro.spectate_rounds %}
+    <p class="note">已纳入观战队友安全区观测 {{ rings.macro.spectate_rounds }} 圈；个人交战伤害、换血比与减员率统计已自动排除观战圈次。</p>
+    {% endif %}
+  </section>
+
+  <section class="card rrep-section" aria-label="小圈决策与 3v3 决断分析">
+    <div class="rrep-section-head">
+      <h3>小圈决策与 3v3 决断分析（R3–R6 压缩与终局期）</h3>
+      <span class="note num">已观测 {{ rings.micro.total_rounds }} 圈</span>
+    </div>
+
+    {% if rings.micro.strategies %}
+    <div tabindex="0" role="region" aria-label="小圈决策分析表" class="rrep-tbl-wrap">
+      <table class="rrep-tbl">
+        <thead>
+          <tr>
+            <th>进圈方式</th>
+            <th>圈次</th>
+            <th>占比</th>
+            <th>圈内占比</th>
+            <th>距边均距</th>
+            <th>圈内 / 外战</th>
+            <th>波均伤</th>
+            <th>换血比</th>
+            <th>L2+ 重整率</th>
+            <th>L2+ 减员率</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for st in rings.micro.strategies %}
+          <tr>
+            <th>{{ st.label }}</th>
+            <td class="num">{{ st.count }}</td>
+            <td class="num">{{ pct(st.share) }}</td>
+            <td class="num">{{ pct(st.avg_inside_ratio) }}</td>
+            <td class="num">{{ (st.avg_edge_m | round | int ~ 'm') if st.avg_edge_m is not none else '—' }}</td>
+            <td class="num">{{ st.fights_inside }} / {{ st.fights_outside }}</td>
+            <td class="num">{{ st.avg_fight_damage | int if st.avg_fight_damage is not none else '—' }}</td>
+            <td class="num">{{ ratio(st.trade_ratio) }}</td>
+            <td class="num">{{ pct(st.l2plus_reset_rate) }}</td>
+            <td class="num">{{ pct(st.l2plus_casualty_rate) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="note">暂无 R3–R6 安全区观测记录。</p>
+    {% endif %}
+    {% if rings.micro.spectate_rounds %}
+    <p class="note">已纳入观战队友安全区观测 {{ rings.micro.spectate_rounds }} 圈；个人交战统计已自动排除观战圈次。</p>
+    {% endif %}
+
+    {% if rings.macro_to_micro %}
+    <div class="rrep-callout">
+      <div class="rrep-card-head">
+        <h4>大圈向小圈传导对照</h4>
+        <span class="note">按每局 R1–R2 主导策略分组</span>
+      </div>
+      <div tabindex="0" role="region" aria-label="大圈向小圈传导对照表" class="rrep-tbl-wrap">
+        <table class="rrep-tbl">
           <thead>
             <tr>
-              <th>压力等级</th>
-              <th>次数</th>
-              <th>重整率</th>
-              <th>减员率</th>
-              <th>15s 零减员</th>
-              <th>30s 零减员</th>
-              <th>中位重整</th>
+              <th>大圈主导策略</th>
+              <th>局数</th>
+              <th>进 R3 率</th>
+              <th>小圈提前占位率</th>
+              <th>小圈换血比</th>
+              <th>前 5 率</th>
+              <th>平均名次</th>
             </tr>
           </thead>
           <tbody>
-            {% for lvl, cname in (('L1','轻度消耗'),('L2','单人碎甲'),('L3','多人碎甲'),('L4','己方减员')) %}
-            {% set row = dp.by_level.get(lvl) %}
-            {% if row %}
+            {% for row in rings.macro_to_micro %}
             <tr>
-              <th>
-                <span class="rrep-lvl-dot is-{{ lvl | lower }}" aria-hidden="true"></span>{{ lvl }} {{ cname }}
-                {% if lvl == 'L4' and (row.unanswered or row.traded) %}
-                <span class="note">（无互换 {{ row.unanswered or 0 }} / 互换 {{ row.traded or 0 }}）</span>
-                {% endif %}
-              </th>
-              <td class="num">{{ row.count }}</td>
-              <td class="num">{{ pct(row.reset_rate) }}</td>
-              <td class="num">{{ pct(row.casualty_rate) }}</td>
-              <td class="num">{{ pct(row.survive_15s_rate) }}</td>
-              <td class="num">{{ pct(row.survive_30s_rate) }}</td>
-              <td class="num">{{ row.median_reset_sec ~ 's' if row.median_reset_sec is not none else '—' }}</td>
+              <th>{{ row.label }}</th>
+              <td class="num">{{ row.matches }}</td>
+              <td class="num">{{ pct(row.reach_r3_rate) }}</td>
+              <td class="num">{{ pct(row.micro_early_hold_rate) }}</td>
+              <td class="num">{{ ratio(row.micro_trade_ratio) }}</td>
+              <td class="num">{{ pct(row.top5_rate) }}</td>
+              <td class="num">{{ '%.1f' | format(row.avg_placement) if row.avg_placement is not none else '—' }}</td>
             </tr>
-            {% endif %}
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="rrep-sub-section">
+      <div class="rrep-card-head">
+        <h4>3v3 交火时长窗口（20–30 秒法则）</h4>
+        <span class="note">衡量交火是否快速形成人数差</span>
+      </div>
+      {% if report.fight_durations %}
+      <div tabindex="0" role="region" aria-label="3v3 交火时长窗口表" class="rrep-tbl-wrap">
+        <table class="rrep-tbl">
+          <thead>
+            <tr>
+              <th>时长区间</th>
+              <th>波次</th>
+              <th>占比</th>
+              <th>单波均伤</th>
+              <th>换血比</th>
+              <th>有效交火率</th>
+              <th>L2+ 减员率</th>
+              <th>中位重整耗时</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for fb in report.fight_durations %}
+            <tr>
+              <th>{{ fb.label }}</th>
+              <td class="num">{{ fb.fights }}</td>
+              <td class="num">{{ pct(fb.share) }}</td>
+              <td class="num">{{ fb.avg_damage | int if fb.avg_damage is not none else '—' }}</td>
+              <td class="num">{{ ratio(fb.trade_ratio) }}</td>
+              <td class="num">{{ pct(fb.productive_rate) }}</td>
+              <td class="num">{{ pct(fb.l2plus_casualty_rate) }}</td>
+              <td class="num">{{ fb.median_reset_sec ~ 's' if fb.median_reset_sec is not none else '—' }}</td>
+            </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
       {% else %}
-      <p class="note">纳入对局中暂无防守承压采样。</p>
+      <p class="note">暂无可分层的交火记录。</p>
       {% endif %}
-    </section>
+    </div>
+  </section>
 
-    <section class="card rrep-sec">
-      <h3><span>进攻施压与抗压化解对照</span><span class="note num">团战 {{ oc.commit_count }} 波 · 远程 {{ oc.poke_count }} 波</span></h3>
-      <div class="rcpress-grid rrep-press-grid">
-        <div class="rcpress-card is-off">
-          <span class="rcpress-k"><i class="rcpress-dot" aria-hidden="true"></i>团战转化</span>
-          <strong class="rcpress-v num">破甲转倒 {{ pct(off_c.crack_to_knock_rate) }}</strong>
-          <span class="rcpress-sub num">击倒收割 {{ pct(off_c.knock_to_finish_rate) }}{% if off_c.median_knock_to_finish_sec is not none %}（{{ off_c.median_knock_to_finish_sec }}s）{% endif %} · 前压同步 {{ pct(off_c.median_push_sync) }}</span>
-        </div>
-        <div class="rcpress-card is-rel">
-          <span class="rcpress-k"><i class="rcpress-dot" aria-hidden="true"></i>抗压反打</span>
-          <strong class="rcpress-v num">{{ cr.counter_count or 0 }} / {{ cr.l2plus_alive_episodes or 0 }} 次</strong>
-          <span class="rcpress-sub num">化解成功 {{ pct(cr.success_rate) }} · 反打翻盘 {{ pct(cr.reversal_rate) }}</span>
-        </div>
-        <div class="rcpress-card is-def">
-          <span class="rcpress-k"><i class="rcpress-dot" aria-hidden="true"></i>L2–L3 反打 vs 纯躲</span>
-          <strong class="rcpress-v num">{{ pct(cr.reset_rate_with_counter) }} vs {{ pct(cr.reset_rate_without_counter) }}</strong>
-          <span class="rcpress-sub num">重整率对比 · 15s 零减员 {{ pct(cr.survive_15s_with_counter) }} vs {{ pct(cr.survive_15s_without_counter) }}</span>
-        </div>
-      </div>
-    </section>
-  </div>
-
-  <div class="rrep-two">
-    <section class="card rrep-sec">
-      <h3><span>大小圈进圈决策</span><span class="note num">已覆盖 {{ meta.ring_match_count }} 局</span></h3>
-      <div class="rrep-rings-split">
-        {% for title, bkey in (('大圈（R1–R2）', 'macro'), ('小圈（R3–R6）', 'micro')) %}
-        {% set bucket = rings.get(bkey) %}
-        <div class="rrep-ring-box">
-          <h4><span>{{ title }}</span><span class="note num">共 {{ bucket.total_rounds }} 圈</span></h4>
-          {% if bucket.strategies %}
-          <div tabindex="0" role="region" aria-label="{{ title }}策略统计" class="rrep-tbl-wrap">
-            <table class="rrep-tbl rrep-tbl-ring">
-              <thead>
-                <tr><th>方式</th><th>圈次</th><th>占比</th><th>圈内占比</th><th>圈内/外交火</th></tr>
-              </thead>
-              <tbody>
-                {% for st in bucket.strategies %}
-                <tr>
-                  <th>{{ st.label }}</th>
-                  <td class="num">{{ st.count }}</td>
-                  <td class="num">{{ pct(st.share) }}</td>
-                  <td class="num">{{ pct(st.avg_inside_ratio) }}</td>
-                  <td class="num">{{ st.fights_inside }} / {{ st.fights_outside }}</td>
-                </tr>
-                {% endfor %}
-              </tbody>
-            </table>
-          </div>
-          {% else %}
-          <p class="note">暂无该阶段安全区记录。</p>
+  <section class="card rrep-section" aria-label="防守抗压分层与进攻施压对照">
+    <div class="rrep-section-head">
+      <h3>防守抗压分层（L1–L4）与进攻施压对照</h3>
+      <span class="note num">L2+ 共 {{ dp.total_l2plus }} 次 · 瞬换甲 {{ dp.total_armor_swaps }} 次</span>
+    </div>
+    {% if dp.by_level %}
+    <div tabindex="0" role="region" aria-label="防守抗压分层表" class="rrep-tbl-wrap">
+      <table class="rrep-tbl">
+        <thead>
+          <tr>
+            <th>压力等级</th>
+            <th>次数</th>
+            <th>重整率</th>
+            <th>减员率</th>
+            <th>15s 零减员</th>
+            <th>30s 零减员</th>
+            <th>反打率</th>
+            <th>圈外占比</th>
+            <th>中位重整</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for lvl, cname in (('L1','轻度消耗'),('L2','单人碎甲'),('L3','多人碎甲'),('L4','己方减员')) %}
+          {% set row = dp.by_level.get(lvl) %}
+          {% if row %}
+          {% set cas_w = ((row.casualty_rate or 0) * 100) | round | int %}
+          {% set rst_w = ((row.reset_rate or 0) * 100) | round | int %}
+          <tr>
+            <th>
+              <span class="rrep-lvl-dot is-{{ lvl | lower }}" aria-hidden="true"></span>{{ lvl }} {{ cname }}
+              {% if lvl == 'L4' and (row.unanswered or row.traded) %}
+              <span class="rrep-badge">无互换 {{ row.unanswered or 0 }}（{{ pct(row.unanswered_rate) }}）</span>
+              {% endif %}
+            </th>
+            <td class="num">{{ row.count }}</td>
+            <td class="num rrep-bar-cell">
+              <span>{{ pct(row.reset_rate) }}</span>
+              {% if row.reset_rate is not none %}<span class="rrep-inline-bar is-good" aria-hidden="true"><i style="width:{{ rst_w }}%"></i></span>{% endif %}
+            </td>
+            <td class="num rrep-bar-cell">
+              <span>{{ pct(row.casualty_rate) }}</span>
+              {% if row.casualty_rate is not none %}<span class="rrep-inline-bar is-warn" aria-hidden="true"><i style="width:{{ cas_w }}%"></i></span>{% endif %}
+            </td>
+            <td class="num">{{ pct(row.survive_15s_rate) }}</td>
+            <td class="num">{{ pct(row.survive_30s_rate) }}</td>
+            <td class="num">{{ pct(row.counter_rate) }}</td>
+            <td class="num">{{ pct(row.outside_ring_rate) }}</td>
+            <td class="num">{{ row.median_reset_sec ~ 's' if row.median_reset_sec is not none else '—' }}</td>
+          </tr>
           {% endif %}
-        </div>
-        {% endfor %}
-      </div>
-    </section>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="note">纳入对局中暂无防守承压采样。</p>
+    {% endif %}
 
-    <section class="card rrep-sec">
-      <h3><span>交火阵型与团战表现</span><span class="note num">已覆盖 {{ meta.formation_match_count }} 局</span></h3>
+    <div class="rcpress-grid rrep-sub-strip">
+      <div class="rcpress-card is-off">
+        <span class="rcpress-k rrep-kpi-label"><i class="rcpress-dot" aria-hidden="true"></i>团战推进 / 远程消耗</span>
+        <strong class="rcpress-v num rrep-kpi-val">{{ oc.commit_count }} / {{ oc.poke_count }} 波</strong>
+        <span class="rcpress-sub num">团战占比 {{ pct(oc.commit_share) }} · 前压同步 {{ pct(off_c.median_push_sync) }}</span>
+      </div>
+      <div class="rcpress-card is-off">
+        <span class="rcpress-k rrep-kpi-label"><i class="rcpress-dot" aria-hidden="true"></i>破甲转倒 / 击倒收割</span>
+        <strong class="rcpress-v num rrep-kpi-val">{{ pct(off_c.crack_to_knock_rate) }} / {{ pct(off_c.knock_to_finish_rate) }}</strong>
+        <span class="rcpress-sub num">{% if off_c.median_knock_to_finish_sec is not none %}中位收割 {{ off_c.median_knock_to_finish_sec }}s{% else %}暂无收割耗时样本{% endif %}</span>
+      </div>
+      <div class="rcpress-card is-rel">
+        <span class="rcpress-k rrep-kpi-label"><i class="rcpress-dot" aria-hidden="true"></i>抗压反打化解</span>
+        <strong class="rcpress-v num rrep-kpi-val">{{ cr.counter_count or 0 }} / {{ cr.l2plus_alive_episodes or 0 }} 次</strong>
+        <span class="rcpress-sub num">化解成功 {{ pct(cr.success_rate) }} · 反打翻盘 {{ pct(cr.reversal_rate) }}</span>
+      </div>
+      <div class="rcpress-card is-def">
+        <span class="rcpress-k rrep-kpi-label"><i class="rcpress-dot" aria-hidden="true"></i>L2–L3 反打 vs 纯躲</span>
+        <strong class="rcpress-v num rrep-kpi-val">{{ pct(cr.reset_rate_with_counter) }} vs {{ pct(cr.reset_rate_without_counter) }}</strong>
+        <span class="rcpress-sub num">15s 零减员 {{ pct(cr.survive_15s_with_counter) }} vs {{ pct(cr.survive_15s_without_counter) }}</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card rrep-section" aria-label="交火阵型与分维度表现">
+    <div class="rrep-section-head">
+      <h3>交火阵型与分维度表现</h3>
+      <span class="note num">含阵型标注 {{ meta.formation_match_count }} 局</span>
+    </div>
+
+    <div class="rrep-sub-section">
+      <div class="rrep-card-head"><h4>交火阵型对比</h4></div>
       {% if report.formations %}
       <div tabindex="0" role="region" aria-label="交火阵型对比表" class="rrep-tbl-wrap">
-        <table class="rrep-tbl rrep-tbl-form">
+        <table class="rrep-tbl">
           <thead>
-            <tr><th>阵型</th><th>波次</th><th>占比</th><th>单波均伤</th><th>换血比</th><th>有效交火</th><th>己方减员</th></tr>
+            <tr>
+              <th>阵型</th>
+              <th>波次</th>
+              <th>占比</th>
+              <th>单波均伤</th>
+              <th>3s 峰值均伤</th>
+              <th>换血比</th>
+              <th>有效交火率</th>
+              <th>己方减员率</th>
+            </tr>
           </thead>
           <tbody>
             {% for fm in report.formations %}
             <tr>
-              <th>{{ fm.label }}{% if fm.median_nearest_m is not none %} <span class="note num">{{ fm.median_nearest_m | round | int }}m</span>{% endif %}</th>
+              <th>{{ fm.label }}{% if fm.median_nearest_m is not none %} <span class="rrep-pill num">{{ fm.median_nearest_m | round | int }}m</span>{% endif %}</th>
               <td class="num">{{ fm.fights }}</td>
               <td class="num">{{ pct(fm.share) }}</td>
               <td class="num">{{ fm.avg_damage | int if fm.avg_damage is not none else '—' }}</td>
-              <td class="num">{{ '%.2f×' | format(fm.trade_ratio) if fm.trade_ratio is not none else '—' }}</td>
+              <td class="num">{{ fm.avg_peak_3s | int if fm.avg_peak_3s is not none else '—' }}</td>
+              <td class="num">{{ ratio(fm.trade_ratio) }}</td>
               <td class="num">{{ pct(fm.productive_rate) }}</td>
               <td class="num">{{ pct(fm.casualty_rate) }}</td>
             </tr>
@@ -260,13 +462,167 @@
       {% else %}
       <p class="note">暂无带队友位置的交火波次。</p>
       {% endif %}
-    </section>
-  </div>
+    </div>
 
-  <section class="card rrep-sec">
-    <h3><span>纳入对局明细</span><span class="note">点击任意对局查看单局复盘</span></h3>
+    {% for dim_title, dim_rows, col_name in (('按地图拆分', report.by_map, '地图'), ('按传奇拆分', report.by_legend, '传奇')) %}
+    {% if dim_rows %}
+    <div class="rrep-sub-section">
+      <div class="rrep-card-head"><h4>{{ dim_title }}</h4><span class="note">不足 2 局以浅色标出</span></div>
+      <div tabindex="0" role="region" aria-label="{{ dim_title }}表" class="rrep-tbl-wrap">
+        <table class="rrep-tbl">
+          <thead>
+            <tr>
+              <th>{{ col_name }}</th>
+              <th>局数</th>
+              <th>场均伤害</th>
+              <th>场均击杀</th>
+              <th>换血比</th>
+              <th>有效交火率</th>
+              <th>L2+ 减员率</th>
+              <th>小圈提前占位</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for rb in dim_rows %}
+            <tr class="{{ 'rrep-is-muted-row' if rb.small_sample else '' }}">
+              <th>{{ rb.label }}{% if rb.small_sample %} <span class="rrep-badge">小样本</span>{% endif %}</th>
+              <td class="num">{{ rb.matches }}</td>
+              <td class="num">{{ rb.avg_damage | int if rb.avg_damage is not none else '—' }}</td>
+              <td class="num">{{ '%.1f' | format(rb.avg_kills) if rb.avg_kills is not none else '—' }}</td>
+              <td class="num">{{ ratio(rb.trade_ratio) }}</td>
+              <td class="num">{{ pct(rb.productive_rate) }}</td>
+              <td class="num">{{ pct(rb.l2plus_casualty_rate) }}</td>
+              <td class="num">{{ pct(rb.micro_early_hold_rate) }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+    {% endfor %}
+
+    {% if report.by_weapon %}
+    <div class="rrep-sub-section">
+      <div class="rrep-card-head"><h4>按主战武器拆分</h4><span class="note">仅在带武器标注交火满 3 波时展示</span></div>
+      <div tabindex="0" role="region" aria-label="按主战武器拆分表" class="rrep-tbl-wrap">
+        <table class="rrep-tbl">
+          <thead>
+            <tr>
+              <th>主战武器</th>
+              <th>波次</th>
+              <th>单波均伤</th>
+              <th>换血比</th>
+              <th>有效交火率</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for wb in report.by_weapon %}
+            <tr>
+              <th>{{ wb.weapon }}</th>
+              <td class="num">{{ wb.fights }}</td>
+              <td class="num">{{ wb.avg_damage | int if wb.avg_damage is not none else '—' }}</td>
+              <td class="num">{{ ratio(wb.trade_ratio) }}</td>
+              <td class="num">{{ pct(wb.productive_rate) }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="card rrep-section" aria-label="高光交火与关键减员倒推">
+    <div class="rrep-section-head">
+      <h3>高光交火与关键减员倒推 Top 5</h3>
+      <span class="note">点击时间可直达单局复盘对应时刻</span>
+    </div>
+
+    <div class="rrep-sub-section">
+      <div class="rrep-card-head"><h4>高光交火 Top 5</h4></div>
+      {% if report.highlights_top5 %}
+      <div tabindex="0" role="region" aria-label="高光交火 Top 5 表" class="rrep-tbl-wrap">
+        <table class="rrep-tbl">
+          <thead>
+            <tr>
+              <th>时间 / 跳转</th>
+              <th>地图</th>
+              <th>传奇</th>
+              <th>时刻</th>
+              <th>伤害</th>
+              <th>击杀</th>
+              <th>换血比</th>
+              <th>时长</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for hl in report.highlights_top5 %}
+            <tr>
+              <th><a class="text-link num" href="{{ hl.jump_url }}">{{ hl.when }}</a></th>
+              <td>{{ hl.map_label }}</td>
+              <td>{{ hl.legend }}</td>
+              <td class="num">{{ hl.clock }}</td>
+              <td class="num">{{ hl.damage }}</td>
+              <td class="num">{{ hl.kills }}</td>
+              <td class="num">{{ ratio(hl.trade_ratio) }}</td>
+              <td class="num">{{ '%.1f' | format(hl.duration_s) }}s</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="note">暂无可展示的高光交火。</p>
+      {% endif %}
+    </div>
+
+    <div class="rrep-sub-section">
+      <div class="rrep-card-head"><h4>关键减员倒推 Top 5</h4><span class="note">优先列出 L4 无互换减员</span></div>
+      {% if report.casualties_top5 %}
+      <div tabindex="0" role="region" aria-label="关键减员倒推 Top 5 表" class="rrep-tbl-wrap">
+        <table class="rrep-tbl">
+          <thead>
+            <tr>
+              <th>时间 / 跳转</th>
+              <th>地图</th>
+              <th>传奇</th>
+              <th>时刻</th>
+              <th>压力等级</th>
+              <th>时长</th>
+              <th>最近间距</th>
+              <th>前置安全区</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for cs in report.casualties_top5 %}
+            <tr>
+              <th><a class="text-link num" href="{{ cs.jump_url }}">{{ cs.when }}</a></th>
+              <td>{{ cs.map_label }}</td>
+              <td>{{ cs.legend }}</td>
+              <td class="num">{{ cs.clock }}</td>
+              <td><span class="rrep-badge is-warn">{{ cs.pressure_level }}</span></td>
+              <td class="num">{{ '%.1f' | format(cs.duration_s) }}s</td>
+              <td class="num">{{ (cs.spread_m | round | int ~ 'm') if cs.spread_m is not none else '—' }}</td>
+              <td>{{ cs.prior_ring_context }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="note">当前筛选对局中暂无关键减员交火。</p>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="card rrep-section" aria-label="纳入对局明细">
+    <div class="rrep-section-head">
+      <h3>纳入对局明细</h3>
+      <span class="note num">共 {{ report.matches | length }} 局 · 点击任意对局查看单局复盘</span>
+    </div>
     <div tabindex="0" role="region" aria-label="纳入对局明细表" class="rrep-tbl-wrap">
-      <table class="rrep-tbl rrep-tbl-matches">
+      <table class="rrep-tbl">
         <thead>
           <tr>
             <th>时间</th>
@@ -283,24 +639,46 @@
         </thead>
         <tbody>
           {% for m in report.matches %}
-          {% set href = url_for('recordings.replay_view', v=m.video_id) if m.video_id else (url_for('recordings.replay_view', match_id=m.match_id) if m.match_id else url_for('recordings.replay_view')) %}
-          <tr>
-            <th><a class="text-link num" href="{{ href }}">{{ m.when }}</a></th>
+          <tr class="{{ 'rrep-match-extra' if loop.index > 20 else '' }}"{{ ' hidden' if loop.index > 20 }}>
+            <th><a class="text-link num" href="{{ m.jump_url }}">{{ m.when }}</a></th>
             <td>{{ m.map_label }}</td>
             <td>{{ m.legend }}</td>
             <td class="num">{{ m.clock }}</td>
             <td class="num">{{ m.damage if m.damage is not none else '—' }}</td>
             <td class="num">{{ m.kills if m.kills is not none else '—' }}</td>
             <td class="num">{{ m.fights_count }}</td>
-            <td class="num">{{ '%.2f×' | format(m.trade_ratio) if m.trade_ratio is not none else '—' }}</td>
+            <td class="num">{{ ratio(m.trade_ratio) }}</td>
             <td class="num">{{ m.l2plus_count }}（减员 {{ m.l2plus_casualties }}）</td>
-            <td><span class="rrep-tag{{ ' is-good' if m.full_3p else '' }}">{{ '3 人护甲' if m.full_3p else '旧版口径' }}</span></td>
+            <td><span class="rrep-badge{{ ' is-good' if m.full_3p else '' }}">{{ '3 人护甲' if m.full_3p else '旧版口径' }}</span></td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
+    {% if report.matches | length > 20 %}
+    <div class="rrep-expand-row">
+      <button type="button" class="btn rec-watch-soft-btn" id="rrep-expand-matches" data-rest="{{ report.matches | length - 20 }}">展开其余 {{ report.matches | length - 20 }} 局</button>
+    </div>
+    {% endif %}
   </section>
+
+  <footer class="rrep-footnote">{{ meta.principle4_note }}</footer>
   {% endif %}
 </div>
+
+{% if report.matches | length > 20 %}
+<script>
+(function () {
+  var btn = document.getElementById('rrep-expand-matches');
+  if (!btn) return;
+  var expanded = false;
+  btn.addEventListener('click', function () {
+    expanded = !expanded;
+    var rows = document.querySelectorAll('.rrep-match-extra');
+    for (var i = 0; i < rows.length; i++) rows[i].hidden = !expanded;
+    btn.textContent = expanded ? '收起其余 ' + btn.dataset.rest + ' 局' : '展开其余 ' + btn.dataset.rest + ' 局';
+  });
+})();
+</script>
+{% endif %}
 {% endblock %}

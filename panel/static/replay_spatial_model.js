@@ -16,8 +16,42 @@
     revived: { label: "被扶起", color: "#38BDF8", shape: "dot" }
   };
 
+  var MIN_ZOOM = 1.0;
+  var MAX_ZOOM = 12.0;
+
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
+  }
+
+  // 统一镜头边界裁剪 保证任意缩放与拖拽都不会露出画布黑边
+  function clampCamera(panX, panY, zoom) {
+    var z = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(zoom) || MIN_ZOOM));
+    if (z <= 1.0001) return { panX: 0.5, panY: 0.5, zoom: 1.0 };
+    var half = 0.5 / z;
+    var px = Number.isFinite(Number(panX)) ? Number(panX) : 0.5;
+    var py = Number.isFinite(Number(panY)) ? Number(panY) : 0.5;
+    return {
+      panX: Math.max(half, Math.min(1.0 - half, px)),
+      panY: Math.max(half, Math.min(1.0 - half, py)),
+      zoom: z
+    };
+  }
+
+  function resolvePregameWindow(replay, sp) {
+    var pg = (replay && replay.pregame_phases) || (sp && sp.pregamePhases) || null;
+    if (!pg || !pg.available) return null;
+    var tDropship = Number.isFinite(Number(pg.t_dropship_start)) ? Number(pg.t_dropship_start) : null;
+    var tLanding = Number.isFinite(Number(pg.t_landing)) ? Number(pg.t_landing) : null;
+    if (Array.isArray(pg.phases)) {
+      for (var i = 0; i < pg.phases.length; i++) {
+        var ph = pg.phases[i];
+        if (ph && ph.phase === "dropship") {
+          if (tDropship === null && Number.isFinite(Number(ph.t_start))) tDropship = Number(ph.t_start);
+          if (tLanding === null && Number.isFinite(Number(ph.t_end))) tLanding = Number(ph.t_end);
+        }
+      }
+    }
+    return { raw: pg, tDropship: tDropship, tLanding: tLanding };
   }
 
   function fmtClock(sec) {
@@ -340,6 +374,8 @@
     var events = Array.isArray(replay.events) ? replay.events : [];
     var segments = Array.isArray(replay.segments) ? replay.segments : [];
     var ringDecisions = Array.isArray(replay.ring_decisions) ? replay.ring_decisions : [];
+    var rawSpectate = Array.isArray(replay.spectate_tracks) ? replay.spectate_tracks : [];
+    var pregamePhases = (replay.pregame_phases && typeof replay.pregame_phases === "object") ? replay.pregame_phases : null;
     var spreadPts = (replay.squad_spread && Array.isArray(replay.squad_spread.points))
       ? replay.squad_spread.points.slice().sort(function (a, b) { return (Number(a.t) || 0) - (Number(b.t) || 0); })
       : [];
@@ -679,9 +715,44 @@
       }
     }
 
+    // 解析观战轨迹 并与本人轨迹及交火区严格隔离
+    var spectateChains = [];
+    for (var sti = 0; sti < rawSpectate.length; sti++) {
+      var st = rawSpectate[sti];
+      if (!st || !Array.isArray(st.points) || !st.points.length) continue;
+      var sPts = [];
+      for (var spj = 0; spj < st.points.length; spj++) {
+        var spt = st.points[spj];
+        if (!spt || !validXY(spt.xy)) continue;
+        var sT = Number(spt.t);
+        if (!Number.isFinite(sT)) continue;
+        sPts.push({
+          t: sT,
+          xy: [Number(spt.xy[0]), Number(spt.xy[1])],
+          state: spt.state || "spectate",
+          heading_deg: spt.heading_deg != null && Number.isFinite(Number(spt.heading_deg)) ? Number(spt.heading_deg) : null,
+          conf: spt.conf != null && Number.isFinite(Number(spt.conf)) ? Number(spt.conf) : null
+        });
+      }
+      if (!sPts.length) continue;
+      sPts.sort(function (a, b) { return a.t - b.t; });
+      var stStart = Number.isFinite(Number(st.t_start)) ? Number(st.t_start) : sPts[0].t;
+      var stEnd = Number.isFinite(Number(st.t_end)) ? Number(st.t_end) : sPts[sPts.length - 1].t;
+      spectateChains.push({
+        track_id: st.track_id != null ? st.track_id : ("spec-" + sti),
+        t_start: stStart,
+        t_end: Math.max(stStart, stEnd),
+        legend: st.legend || "",
+        legend_zh: st.legend_zh || st.legend || "",
+        points: sPts
+      });
+    }
+
     return {
       pts: pts,
       chains: chains,
+      spectateChains: spectateChains,
+      pregamePhases: pregamePhases,
       segBounds: Object.keys(segBounds).sort(function (a, b) { return Number(a) - Number(b); }).map(function (k) { return segBounds[k]; }),
       allAnchors: allAnchors,
       anchors: ringAnchors,
@@ -984,10 +1055,110 @@
   }
 
 
+  // 按时间查询观战队友姿态 仅在同一段观战轨迹内插值 严禁跨轨迹连接
+  function findSpectatePoseAt(sp, t) {
+    if (!sp || !Array.isArray(sp.spectateChains) || !sp.spectateChains.length) return null;
+    var curT = Number(t);
+    if (!Number.isFinite(curT)) return null;
+    for (var i = 0; i < sp.spectateChains.length; i++) {
+      var tr = sp.spectateChains[i];
+      if (!tr || !Array.isArray(tr.points) || !tr.points.length) continue;
+      if (curT < tr.t_start - 0.001 || curT > tr.t_end + 0.001) continue;
+      var pts = tr.points;
+      if (curT < pts[0].t - 0.001 || curT > pts[pts.length - 1].t + 0.001) continue;
+      if (pts.length === 1) {
+        if (Math.abs(pts[0].t - curT) > 4.0) return null;
+        return {
+          t: curT,
+          xy: [pts[0].xy[0], pts[0].xy[1]],
+          heading_deg: pts[0].heading_deg,
+          legend: tr.legend,
+          legend_zh: tr.legend_zh,
+          track_id: tr.track_id,
+          state: pts[0].state || "spectate"
+        };
+      }
+      if (curT <= pts[0].t) {
+        return {
+          t: curT,
+          xy: [pts[0].xy[0], pts[0].xy[1]],
+          heading_deg: pts[0].heading_deg,
+          legend: tr.legend,
+          legend_zh: tr.legend_zh,
+          track_id: tr.track_id,
+          state: pts[0].state || "spectate"
+        };
+      }
+      if (curT >= pts[pts.length - 1].t) {
+        var last = pts[pts.length - 1];
+        return {
+          t: curT,
+          xy: [last.xy[0], last.xy[1]],
+          heading_deg: last.heading_deg,
+          legend: tr.legend,
+          legend_zh: tr.legend_zh,
+          track_id: tr.track_id,
+          state: last.state || "spectate"
+        };
+      }
+      var lo = 0, hi = pts.length - 1;
+      while (lo + 1 < hi) {
+        var mid = (lo + hi) >> 1;
+        if (pts[mid].t <= curT) lo = mid;
+        else hi = mid;
+      }
+      var a = pts[lo], b = pts[hi];
+      if (Math.abs(curT - a.t) < 0.001) {
+        return {
+          t: curT,
+          xy: [a.xy[0], a.xy[1]],
+          heading_deg: a.heading_deg,
+          legend: tr.legend,
+          legend_zh: tr.legend_zh,
+          track_id: tr.track_id,
+          state: a.state || "spectate"
+        };
+      }
+      if (Math.abs(b.t - curT) < 0.001) {
+        return {
+          t: curT,
+          xy: [b.xy[0], b.xy[1]],
+          heading_deg: b.heading_deg,
+          legend: tr.legend,
+          legend_zh: tr.legend_zh,
+          track_id: tr.track_id,
+          state: b.state || "spectate"
+        };
+      }
+      var span = b.t - a.t;
+      if (span <= 0 || span > 4.0) return null;
+      var u = clamp((curT - a.t) / span, 0, 1);
+      var hdg = a.heading_deg;
+      if (a.heading_deg != null && b.heading_deg != null) {
+        var diff = ((b.heading_deg - a.heading_deg + 540) % 360) - 180;
+        hdg = (a.heading_deg + diff * u + 360) % 360;
+      }
+      return {
+        t: curT,
+        xy: [a.xy[0] + (b.xy[0] - a.xy[0]) * u, a.xy[1] + (b.xy[1] - a.xy[1]) * u],
+        heading_deg: hdg,
+        legend: tr.legend,
+        legend_zh: tr.legend_zh,
+        track_id: tr.track_id,
+        state: a.state || "spectate"
+      };
+    }
+    return null;
+  }
+
   window.EvoReplaySpatialModel = {
     SEG_COLORS: SEG_COLORS,
     EVENT_META: EVENT_META,
+    MIN_ZOOM: MIN_ZOOM,
+    MAX_ZOOM: MAX_ZOOM,
     clamp: clamp,
+    clampCamera: clampCamera,
+    resolvePregameWindow: resolvePregameWindow,
     fmtClock: fmtClock,
     fmtRingClock: fmtRingClock,
     compassDir: compassDir,
@@ -997,6 +1168,7 @@
     installRovingToolbar: installRovingToolbar,
     prepareSpatialData: prepareSpatialData,
     findSampleAt: findSampleAt,
+    findSpectatePoseAt: findSpectatePoseAt,
     interpolatePose: interpolatePose,
     findSpreadAt: findSpreadAt,
     interpolateRings: interpolateRings

@@ -2,13 +2,29 @@
 (function () {
   "use strict";
 
+  var PREGAME_STEPS = [
+    { key: "waiting", label: "等待选角" },
+    { key: "legend_select", label: "选角中" },
+    { key: "squad_banner", label: "捍卫者展示" },
+    { key: "dropship", label: "运输机起跳" }
+  ];
+
+  function isSafeIconUrl(url) {
+    if (!url || typeof url !== "string") return false;
+    var u = url.trim();
+    return Boolean(u) && ((u.indexOf("/") === 0 && u.indexOf("//") !== 0) || /^https?:\/\//i.test(u) || /^data:image\//i.test(u));
+  }
+
   function _M() { return window.EvoReplaySpatialModel; }
   function _R() { return window.EvoReplayMapRenderer; }
   function clamp(v, lo, hi) { return _M().clamp(v, lo, hi); }
+  function clampCamera(px, py, z) { return _M().clampCamera(px, py, z); }
+  function resolvePregameWindow(r, sp) { return _M().resolvePregameWindow(r, sp); }
   function fmtClock(sec) { return _M().fmtClock(sec); }
   function installRovingToolbar(bar) { return _M().installRovingToolbar(bar); }
   function prepareSpatialData(replay) { return _M().prepareSpatialData(replay); }
   function interpolatePose(pts, t, micro) { return _M().interpolatePose(pts, t, micro); }
+  function findSpectatePoseAt(sp, t) { return _M().findSpectatePoseAt(sp, t); }
 
   function mount(host, opts) {
     if (!host) return null;
@@ -44,12 +60,15 @@
           '<canvas class="rmap-canvas" aria-label="赛后 2D 战术轨迹与缩圈复盘画布"></canvas>' +
           '<div class="rmap-hud-tl" data-rmap-tl></div>' +
           '<div class="rmap-hud-bl num" data-rmap-bl></div>' +
+          '<button type="button" class="rmap-pregame-toggle" data-rmap-pregame-toggle hidden aria-expanded="true">收起选角信息</button>' +
+          '<div class="rmap-pregame-overlay" data-rmap-pregame hidden></div>' +
           '<div class="rmap-hover-card" data-rmap-hover hidden aria-hidden="true"></div>' +
         '</div>' +
         '<div class="rmap-legend" aria-label="图例">' +
           '<span class="rmap-leg-item"><i class="rmap-dot rmap-dot-seg0"></i>移动轨迹</span>' +
           '<span class="rmap-leg-item"><i class="rmap-dash"></i>跳伞 / 估算</span>' +
           '<span class="rmap-leg-item" data-leg-respawn hidden><i class="rmap-dot rmap-dot-seg1"></i>复活后</span>' +
+          '<span class="rmap-leg-item" data-leg-spectate hidden><i class="rmap-dash" style="background:transparent;border-top:2px dashed #A78BFA;height:0;"></i>观战轨迹</span>' +
           '<span class="rmap-leg-item" data-leg-anchors hidden><i class="rmap-dot rmap-dot-anchor"></i>大地图校准</span>' +
           '<span class="rmap-leg-item"><i class="rmap-dot rmap-dot-ring"></i>安全区</span>' +
           '<span class="rmap-leg-item"><i class="rmap-dot rmap-dot-kill"></i>击杀</span>' +
@@ -67,7 +86,10 @@
     var tlEl = host.querySelector("[data-rmap-tl]");
     var blEl = host.querySelector("[data-rmap-bl]");
     var hoverEl = host.querySelector("[data-rmap-hover]");
+    var pregameToggleBtn = host.querySelector("[data-rmap-pregame-toggle]");
+    var pregameOverlayEl = host.querySelector("[data-rmap-pregame]");
     var respawnLeg = host.querySelector("[data-leg-respawn]");
+    var spectateLeg = host.querySelector("[data-leg-spectate]");
     var anchorsLeg = host.querySelector("[data-leg-anchors]");
     var liveEl = host.querySelector("[data-rmap-live]");
     var modeBtns = Array.prototype.slice.call(host.querySelectorAll("button[data-mode]"));
@@ -100,8 +122,117 @@
       hoverEntities: [],
       lastTlHtml: "",
       lastBlHtml: "",
-      lastHoverKey: ""
+      lastHoverKey: "",
+      userAdjustedCamera: false,
+      autoZoomedAfterLanding: true,
+      pregameCollapsed: false,
+      lastPregameSig: ""
     };
+
+    function applyCamera(panX, panY, zoom) {
+      var cam = clampCamera(panX, panY, zoom);
+      state.panX = cam.panX;
+      state.panY = cam.panY;
+      state.zoom = cam.zoom;
+      return cam;
+    }
+
+    function getPregameMeta(replay) {
+      var pgInfo = resolvePregameWindow(replay, state.spatial);
+      return (pgInfo && pgInfo.tDropship !== null) ? pgInfo : null;
+    }
+
+    function updatePregameOverlay() {
+      if (!pregameOverlayEl || !pregameToggleBtn) return;
+      var pgMeta = getPregameMeta(state.replay);
+      if (!pgMeta || state.t >= pgMeta.tDropship) {
+        pregameOverlayEl.hidden = true;
+        pregameToggleBtn.hidden = true;
+        state.lastPregameSig = "";
+        return;
+      }
+      pregameToggleBtn.hidden = false;
+      pregameToggleBtn.textContent = state.pregameCollapsed ? "显示选角信息" : "收起选角信息";
+      pregameToggleBtn.setAttribute("aria-expanded", state.pregameCollapsed ? "false" : "true");
+      pregameOverlayEl.hidden = state.pregameCollapsed;
+      if (state.pregameCollapsed) return;
+
+      var phases = Array.isArray(pgMeta.raw.phases) ? pgMeta.raw.phases : [];
+      var curPh = phases.find(function (ph) { return ph && state.t >= Number(ph.t_start) && state.t < Number(ph.t_end); });
+      var stepIdx = curPh ? Math.max(0, PREGAME_STEPS.findIndex(function (s) { return s.key === (curPh.phase || curPh.key); })) : 0;
+
+      var match = (state.replay && state.replay.match) || {};
+      var pickOrder = Array.isArray(pgMeta.raw.pick_order) ? pgMeta.raw.pick_order : [];
+      var rawMembers = pickOrder.length
+        ? pickOrder.slice(0, 3)
+        : [{ is_self: true, legend_zh: match.legend_zh || match.legend, name: match.player_name, icon: match.icon }].concat(
+            Array.isArray(match.teammates) && match.teammates.length
+              ? match.teammates.slice(0, 2)
+              : (match.teammates_legend_zh || match.teammates_legend || []).slice(0, 2).map(function (lz, idx) {
+                  return { slot: idx + 1, legend_zh: lz };
+                })
+          );
+      var members = rawMembers.filter(Boolean).map(function (p, i) {
+        var legRaw = p.legend_zh || p.legend || "";
+        var leg = resolveLegend(legRaw);
+        var hasT = Number.isFinite(Number(p.t_start)) && Number.isFinite(Number(p.t_end));
+        var isSelf = Boolean(p.is_self);
+        return {
+          isSelf: isSelf,
+          isActive: hasT && state.t >= Number(p.t_start) && state.t < Number(p.t_end),
+          isPicked: hasT ? state.t >= Number(p.t_end) : Boolean(legRaw),
+          legend: leg ? leg.name : (legRaw || "待选角"),
+          name: (typeof p.name === "string" && p.name.trim()) ? p.name.trim() : (isSelf ? (match.player_name || "本人") : ("队友 " + (p.slot != null ? p.slot : (i + 1)))),
+          icon: isSafeIconUrl(p.icon) ? p.icon : ((leg && isSafeIconUrl(leg.url)) ? leg.url : "")
+        };
+      });
+
+      var sig = stepIdx + "|" + members.map(function (m) {
+        return [m.isSelf ? 1 : 0, m.isActive ? 1 : 0, m.isPicked ? 1 : 0, m.legend, m.name, m.icon].join(":");
+      }).join("|");
+      if (sig === state.lastPregameSig) return;
+      state.lastPregameSig = sig;
+
+      var makeEl = function (tag, cls, txt) {
+        var el = document.createElement(tag);
+        if (cls) el.className = cls;
+        if (txt != null) el.textContent = txt;
+        return el;
+      };
+      var card = makeEl("div", "rmap-pregame-card");
+      var stepsWrap = makeEl("div", "rmap-pregame-steps");
+      PREGAME_STEPS.forEach(function (st, si) {
+        stepsWrap.appendChild(makeEl("span", "rmap-pregame-step" + (si < stepIdx ? " is-done" : (si === stepIdx ? " is-current" : "")), st.label));
+      });
+      card.appendChild(stepsWrap);
+
+      var rosterWrap = makeEl("div", "rmap-pregame-roster");
+      members.forEach(function (mem) {
+        var mEl = makeEl("div", "rmap-pregame-member" + (mem.isSelf ? " is-self" : "") + (mem.isActive ? " is-active" : "") + (mem.isPicked ? " is-picked" : ""));
+        var ch = mem.legend ? mem.legend.slice(0, 1) : (mem.isSelf ? "我" : "队");
+        if (mem.icon) {
+          var img = makeEl("img", "rmap-pregame-avatar");
+          img.src = mem.icon;
+          img.alt = "";
+          img.addEventListener("error", function () {
+            var badge = makeEl("span", "rmap-pregame-avatar", ch);
+            badge.setAttribute("aria-hidden", "true");
+            if (img.parentNode === mEl) mEl.replaceChild(badge, img);
+          });
+          mEl.appendChild(img);
+        } else {
+          var av = makeEl("span", "rmap-pregame-avatar", ch);
+          av.setAttribute("aria-hidden", "true");
+          mEl.appendChild(av);
+        }
+        mEl.appendChild(makeEl("span", "rmap-pregame-legend", mem.legend));
+        mEl.appendChild(makeEl("span", "rmap-pregame-name", mem.name));
+        rosterWrap.appendChild(mEl);
+      });
+      card.appendChild(rosterWrap);
+      pregameOverlayEl.textContent = "";
+      pregameOverlayEl.appendChild(card);
+    }
 
     function resolveLegend(raw) {
       if (!raw || typeof raw !== "string") return null;
@@ -157,11 +288,14 @@
       state.follow = Boolean(on);
       if (followBtn) followBtn.setAttribute("aria-pressed", state.follow ? "true" : "false");
       if (state.follow && state.spatial) {
-        var p = interpolatePose(state.spatial.pts, state.t, state.spatial.microSamples);
-        if (p && p.xy) {
-          state.panX = p.xy[0];
-          state.panY = p.xy[1];
-          if (state.zoom < 1.8) state.zoom = 2.4;
+        var pgMeta = getPregameMeta(state.replay);
+        if (!pgMeta || state.t >= (pgMeta.tLanding !== null ? pgMeta.tLanding : pgMeta.tDropship)) {
+          var p = interpolatePose(state.spatial.pts, state.t, state.spatial.microSamples);
+          var spPose = (!p || !p.xy || p.state !== "locked") ? findSpectatePoseAt(state.spatial, state.t) : null;
+          var targetXY = (p && p.xy && p.state === "locked") ? p.xy : (spPose && spPose.xy ? spPose.xy : (p && p.xy ? p.xy : null));
+          if (targetXY) {
+            applyCamera(targetXY[0], targetXY[1], state.zoom < 1.8 ? 2.4 : state.zoom);
+          }
         }
       }
       scheduleDraw();
@@ -183,9 +317,7 @@
     function fitToTrajectory() {
       var sp = state.spatial;
       if (!sp || !sp.pts.length) {
-        state.zoom = 1;
-        state.panX = 0.5;
-        state.panY = 0.5;
+        applyCamera(0.5, 0.5, 1.0);
         return;
       }
       var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -198,21 +330,15 @@
         if (xy[1] > maxY) maxY = xy[1];
       }
       if (!Number.isFinite(minX)) {
-        state.zoom = 1;
-        state.panX = 0.5;
-        state.panY = 0.5;
+        applyCamera(0.5, 0.5, 1.0);
         return;
       }
       var span = Math.max(0.18, maxX - minX, maxY - minY);
-      state.panX = clamp((minX + maxX) * 0.5, 0.05, 0.95);
-      state.panY = clamp((minY + maxY) * 0.5, 0.05, 0.95);
-      state.zoom = clamp(0.78 / span, 1.0, 4.5);
+      applyCamera((minX + maxX) * 0.5, (minY + maxY) * 0.5, clamp(0.78 / span, _M().MIN_ZOOM, 4.5));
     }
 
     function resetFullView() {
-      state.zoom = 1.0;
-      state.panX = 0.5;
-      state.panY = 0.5;
+      applyCamera(0.5, 0.5, 1.0);
     }
 
     function loadBackdrop(slug) {
@@ -264,6 +390,7 @@
     }
 
     function draw() {
+      updatePregameOverlay();
       var R = _R();
       if (!R) return;
       R.drawMapCanvas({
@@ -343,12 +470,23 @@
     if (followBtn) {
       followBtn.addEventListener("click", function () { setFollow(!state.follow); });
     }
+    if (pregameToggleBtn) {
+      pregameToggleBtn.addEventListener("click", function () {
+        state.pregameCollapsed = !state.pregameCollapsed;
+        updatePregameOverlay();
+      });
+    }
     host.querySelectorAll("button[data-zoom]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var act = btn.dataset.zoom;
-        if (act === "in") state.zoom = clamp(state.zoom * 1.35, 0.85, 12);
-        else if (act === "out") state.zoom = clamp(state.zoom / 1.35, 0.85, 12);
-        else {
+        if (act === "in") {
+          state.userAdjustedCamera = true;
+          applyCamera(state.panX, state.panY, state.zoom * 1.35);
+        } else if (act === "out") {
+          state.userAdjustedCamera = true;
+          applyCamera(state.panX, state.panY, state.zoom / 1.35);
+        } else {
+          state.userAdjustedCamera = true;
           setFollow(false);
           resetFullView();
         }
@@ -359,16 +497,17 @@
     // 画布交互：滚轮缩放、拖拽平移、单击交火区跳转
     canvas.addEventListener("wheel", function (e) {
       e.preventDefault();
+      state.userAdjustedCamera = true;
       var rect = canvas.getBoundingClientRect();
       var size = Math.max(1, rect.width);
       var sx = e.clientX - rect.left;
       var sy = e.clientY - rect.top;
       var before = screenToWorld(sx, sy, size);
       var factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-      state.zoom = clamp(state.zoom * factor, 0.85, 12);
+      var nextZoom = clamp(state.zoom * factor, _M().MIN_ZOOM, _M().MAX_ZOOM);
+      state.zoom = nextZoom;
       var after = screenToWorld(sx, sy, size);
-      state.panX = clamp(state.panX + (before[0] - after[0]), 0, 1);
-      state.panY = clamp(state.panY + (before[1] - after[1]), 0, 1);
+      applyCamera(state.panX + (before[0] - after[0]), state.panY + (before[1] - after[1]), nextZoom);
       scheduleDraw();
     }, { passive: false });
 
@@ -387,12 +526,12 @@
         var dy = e.clientY - state.drag.y;
         if (!state.drag.moved && Math.hypot(dx, dy) > 4) {
           state.drag.moved = true;
+          state.userAdjustedCamera = true;
           if (state.follow) setFollow(false);
         }
         if (!state.drag.moved) return;
         var size = Math.max(1, canvas.clientWidth);
-        state.panX = clamp(state.drag.panX - dx / (state.zoom * size), 0, 1);
-        state.panY = clamp(state.drag.panY - dy / (state.zoom * size), 0, 1);
+        applyCamera(state.drag.panX - dx / (state.zoom * size), state.drag.panY - dy / (state.zoom * size), state.zoom);
         scheduleDraw();
         return;
       }
@@ -472,6 +611,11 @@
         state.smoothHeading = null;
         state.hoverKey = null;
         state.hoverScale = 1.0;
+        state.userAdjustedCamera = false;
+        state.pregameCollapsed = false;
+        state.lastPregameSig = "";
+        var pgMeta = getPregameMeta(replay);
+        state.autoZoomedAfterLanding = !pgMeta;
         if (allRingsBtn) {
           var hasObsRings = Boolean(state.spatial && state.spatial.observedRings && state.spatial.observedRings.length > 0);
           allRingsBtn.hidden = !hasObsRings;
@@ -485,15 +629,19 @@
           nameEl.textContent = mapLabel;
           var segCnt = (replay.segments || []).length;
           var ancCnt = (state.spatial && state.spatial.allAnchors) ? state.spatial.allAnchors.length : 0;
+          var specCnt = (state.spatial && state.spatial.spectateChains) ? state.spatial.spectateChains.length : 0;
           var subParts = [];
           if (segCnt > 1) subParts.push("有复活");
           if (state.spatial && state.spatial.hasVo) subParts.push("相对位置");
           subEl.textContent = subParts.join(" · ");
           if (respawnLeg) respawnLeg.hidden = segCnt <= 1;
+          if (spectateLeg) spectateLeg.hidden = specCnt === 0;
           if (anchorsLeg) anchorsLeg.hidden = ancCnt === 0;
           renderSquadBadges(replay);
           loadBackdrop(replay.map_slug || null);
-          if (state.mode === "full") {
+          if (pgMeta && state.t < (pgMeta.tLanding !== null ? pgMeta.tLanding : pgMeta.tDropship)) {
+            resetFullView();
+          } else if (state.mode === "full") {
             resetFullView();
           } else if (state.follow && state.spatial && state.spatial.pts && state.spatial.pts.length) {
             var fp = interpolatePose(state.spatial.pts, state.t, state.spatial.microSamples);
@@ -503,9 +651,8 @@
               }
             }
             if (fp && fp.xy) {
-              state.panX = fp.xy[0];
-              state.panY = fp.xy[1];
-              state.zoom = 2.4;
+              applyCamera(fp.xy[0], fp.xy[1], 2.4);
+              state.autoZoomedAfterLanding = true;
             } else {
               fitToTrajectory();
             }
@@ -529,12 +676,11 @@
       },
       focusFight: function (fightId) {
         state.activeFightId = fightId;
+        state.userAdjustedCamera = true;
         if (state.spatial) {
           var fz = state.spatial.fights.find(function (x) { return x.fight_id === fightId; });
           if (fz) {
-            state.panX = fz.cx;
-            state.panY = fz.cy;
-            state.zoom = Math.max(state.zoom, 2.4);
+            applyCamera(fz.cx, fz.cy, Math.max(state.zoom, 2.4));
           }
         }
         scheduleDraw();
@@ -543,6 +689,7 @@
         var nextR = (roundNum == null || state.focusRound === Number(roundNum)) ? null : Number(roundNum);
         state.focusRound = nextR;
         if (nextR != null && state.spatial) {
+          state.userAdjustedCamera = true;
           var rObj = state.spatial.ringsByRound && state.spatial.ringsByRound[nextR];
           var rw = state.spatial.roundWindows && state.spatial.roundWindows[nextR];
           if (rObj) {
@@ -560,11 +707,21 @@
               }
             }
             var span = Math.max(0.16, maxX - minX, maxY - minY);
-            state.panX = clamp((minX + maxX) * 0.5, 0.05, 0.95);
-            state.panY = clamp((minY + maxY) * 0.5, 0.05, 0.95);
-            state.zoom = clamp(0.80 / span, 1.0, 4.5);
+            applyCamera((minX + maxX) * 0.5, (minY + maxY) * 0.5, clamp(0.80 / span, _M().MIN_ZOOM, 4.5));
           }
-          if (liveEl) liveEl.textContent = "已高亮第 " + nextR + " 圈安全区与该阶段轨迹";
+          var rdFocus = null;
+          if (Array.isArray(state.spatial.ringDecisions)) {
+            for (var rfi = 0; rfi < state.spatial.ringDecisions.length; rfi++) {
+              if (state.spatial.ringDecisions[rfi] && Number(state.spatial.ringDecisions[rfi].round) === nextR) {
+                rdFocus = state.spatial.ringDecisions[rfi];
+                break;
+              }
+            }
+          }
+          if (liveEl) {
+            var scopeTxt = (rdFocus && rdFocus.scope === "squad_spectate") ? "（小队视角）" : "";
+            liveEl.textContent = "已高亮第 " + nextR + " 圈安全区与该阶段轨迹" + scopeTxt;
+          }
         } else if (liveEl) {
           liveEl.textContent = "已恢复整局轨迹视图";
         }

@@ -2,19 +2,166 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
+import json
 from pathlib import Path
 import secrets
 import threading
 import time
 from typing import Any
 
-from flask import Response, abort, current_app, jsonify, render_template, request, send_file, url_for
+from flask import Response, abort, current_app, has_request_context, jsonify, render_template, request, send_file, url_for
 
 import replay_io
 import storage
 from evo_log import EVO_LOGW
 from panel_common import LEGEND_ICONS, db_path
+from paths import CONFIG_DIR
+
+_LEGEND_LOOKUP_CACHE: dict[str, tuple[str, str]] | None = None
+
+
+def _legend_lookup_map() -> dict[str, tuple[str, str]]:
+    """按纯标准库缓存传奇中英文键名到编号与中文名映射"""
+    global _LEGEND_LOOKUP_CACHE
+    if _LEGEND_LOOKUP_CACHE is not None:
+        return _LEGEND_LOOKUP_CACHE
+    out: dict[str, tuple[str, str]] = {}
+    cfg_p = CONFIG_DIR / "legends.json"
+    try:
+        raw = json.loads(cfg_p.read_text(encoding="utf-8")).get("legends") or {}
+    except (OSError, ValueError):
+        raw = {}
+    for key, info in raw.items():
+        if not isinstance(info, dict):
+            continue
+        k = str(key).strip().lower()
+        zh = str(info.get("zh") or k).strip()
+        en = str(info.get("en") or "").strip().lower()
+        out[k] = (k, zh)
+        out[k.replace("_", " ")] = (k, zh)
+        out[k.replace("_", "")] = (k, zh)
+        if zh:
+            out[zh.lower()] = (k, zh)
+        if en:
+            out[en] = (k, zh)
+            out[en.replace(" ", "_")] = (k, zh)
+    _LEGEND_LOOKUP_CACHE = out
+    return out
+
+
+def _legend_key_and_icon(raw_legend: str | None) -> tuple[str | None, str, str | None]:
+    """将任意中英文传奇标识规范化为编号 中文名与图标地址"""
+    text = str(raw_legend or "").strip()
+    if not text:
+        return None, "", None
+    lmap = _legend_lookup_map()
+    hit = lmap.get(text.lower())
+    if hit is not None:
+        leg_key, leg_zh = hit
+    else:
+        leg_key, leg_zh = None, text
+    rel = LEGEND_ICONS.get(leg_zh)
+    if not rel and leg_key:
+        for zh_k, rel_v in LEGEND_ICONS.items():
+            if Path(rel_v).stem.lower() == leg_key:
+                rel = rel_v
+                leg_zh = zh_k
+                break
+    icon_url: str | None = None
+    if rel:
+        icon_url = url_for("static", filename=rel) if has_request_context() else f"/static/{rel}"
+    return leg_key, leg_zh, icon_url
+
+
+def _match_roster_for_match_id(match_id: int | None) -> dict[str, Any] | None:
+    """只读读取战绩表中的本人与队友名单及头像地址"""
+    try:
+        mid = int(match_id) if match_id else 0
+    except (TypeError, ValueError):
+        return None
+    if mid <= 0:
+        return None
+    try:
+        with closing(storage.connect(db_path())) as conn:
+            row = conn.execute(
+                "SELECT match_id, player_name, legend, map, mode, placement, kills, damage FROM matches WHERE match_id = ?",
+                (mid,),
+            ).fetchone()
+            if row is None:
+                return None
+            self_key, self_zh, self_icon = _legend_key_and_icon(row["legend"])
+            mate_rows = storage.teammates_of(conn, mid)
+            mates: list[dict[str, Any]] = []
+            for idx, tm in enumerate(mate_rows, 1):
+                tm_key, tm_zh, tm_icon = _legend_key_and_icon(tm["legend"])
+                mates.append(
+                    {
+                        "slot": idx,
+                        "name": str(tm["name"] or ""),
+                        "legend": tm_key,
+                        "legend_zh": tm_zh,
+                        "icon": tm_icon,
+                    }
+                )
+            return {
+                "id": int(row["match_id"]),
+                "player_name": str(row["player_name"] or ""),
+                "legend": self_key,
+                "legend_zh": self_zh,
+                "icon": self_icon,
+                "teammates": mates,
+            }
+    except Exception:
+        return None
+
+
+def _match_roster_for_video(video: Path) -> dict[str, Any] | None:
+    """按录像关联战绩读取本人与队友名单"""
+    try:
+        items = _pr().attach_matches([_pr().load(video, thumb_mtime=_pr()._jpg_mtime(video))])
+        match = items[0].get("match") if items else None
+        if not isinstance(match, dict) or not match.get("id"):
+            return None
+        return _match_roster_for_match_id(match.get("id"))
+    except Exception:
+        return None
+
+
+def _enrich_replay_match_roster(
+    data: dict[str, Any] | None,
+    *,
+    match_id: int | None = None,
+    video: Path | None = None,
+) -> dict[str, Any] | None:
+    """为已封存复盘响应实时补全本人与队友名单 无需重跑离线分析"""
+    if not isinstance(data, dict):
+        return data
+    m_obj = dict(data.get("match") or {}) if isinstance(data.get("match"), dict) else {}
+    target_mid = match_id or m_obj.get("id") or m_obj.get("match_id")
+    roster = _match_roster_for_match_id(target_mid) if target_mid else None
+    if roster is None and video is not None:
+        roster = _match_roster_for_video(video)
+    if roster is None:
+        return data
+    if not m_obj.get("id"):
+        m_obj["id"] = roster["id"]
+    if not m_obj.get("player_name") and roster.get("player_name"):
+        m_obj["player_name"] = roster["player_name"]
+    if roster.get("legend"):
+        m_obj["legend"] = roster["legend"]
+    if roster.get("legend_zh"):
+        m_obj["legend_zh"] = roster["legend_zh"]
+    if roster.get("icon"):
+        m_obj["icon"] = roster["icon"]
+    if roster.get("teammates"):
+        m_obj["teammates"] = roster["teammates"]
+    elif "teammates" not in m_obj:
+        m_obj["teammates"] = []
+    out = dict(data)
+    out["match"] = m_obj
+    return out
 
 
 def _pr():
@@ -53,7 +200,7 @@ def _match_context_for_video(video):
         match_id = match.get("id")
         if not match_id:
             return [], map_name
-        with storage.connect(db_path()) as conn:
+        with closing(storage.connect(db_path())) as conn:
             rows = conn.execute(
                 "SELECT weapon, start_s, end_s FROM weapon_holds WHERE match_id = ? ORDER BY start_s",
                 (match_id,),
@@ -153,6 +300,7 @@ class _ReplayAnalyzeManager:
                 base_dir=item["base_dir"],
                 progress_cb=_on_progress,
                 governor=self._governor,
+                match_roster=item.get("match_roster"),
             )
         except Exception as err:
             EVO_LOGW("panel_recordings", "对局复盘：后台离线分析失败 %s (%s)", item["path"].name, err)
@@ -261,6 +409,7 @@ class _ReplayAnalyzeManager:
         weapon_holds: list[dict[str, Any]],
         base_dir: Path,
         map_slug: str | None = None,
+        match_roster: dict[str, Any] | None = None,
     ) -> tuple[bool, int, dict[str, Any]]:
         with self._lock:
             cur = self._job
@@ -293,6 +442,7 @@ class _ReplayAnalyzeManager:
                 "weapon_holds": weapon_holds,
                 "base_dir": base_dir,
                 "map_slug": map_slug,
+                "match_roster": match_roster,
                 "in_batch": False,
             })
             self._start_worker_locked()
@@ -485,6 +635,7 @@ def replay_data():
             "has_model": _cr().resolve_model_path() is not None,
         })
     else:
+        data = _enrich_replay_match_roster(data, video=path)
         resp = jsonify({"ok": True, "ready": True, "replay": data, "v": request.args.get("v")})
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -518,7 +669,9 @@ def replay_analyze():
         abort(404)
     try:
         holds, map_hint = _match_context_for_video(path)
-        data = _ra().analyze_video_to_replay(path, weapon_holds=holds, map_slug=map_hint)
+        roster = _match_roster_for_video(path)
+        data = _ra().analyze_video_to_replay(path, weapon_holds=holds, map_slug=map_hint, match_roster=roster)
+        data = _enrich_replay_match_roster(data, video=path)
         resp = jsonify({"ok": True, "ready": True, "replay": data})
     except Exception as err:
         EVO_LOGW("panel_recordings", "赛后复盘：离线分析失败 %s (%s)", path.name, err)
@@ -540,10 +693,11 @@ def replay_analyze_start():
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
     holds, map_hint = _match_context_for_video(path)
+    roster = _match_roster_for_video(path)
     item = _pr().load(path, thumb_mtime=_pr()._jpg_mtime(path))
     title = f"{item['title']} · {item['when']}"
     _, status_code, body = _replay_analyze_mgr.start(
-        rid, path, title=title, weapon_holds=holds, base_dir=_pr().DATA_DIR, map_slug=map_hint
+        rid, path, title=title, weapon_holds=holds, base_dir=_pr().DATA_DIR, map_slug=map_hint, match_roster=roster
     )
     resp = jsonify(body)
     resp.headers["Cache-Control"] = "no-store"
@@ -597,6 +751,7 @@ def replay_batch_start():
         if not isinstance(path, Path) or not _pr()._video_visible_fast(path):
             continue
         holds, map_hint = _match_context_for_video(path)
+        roster = _match_roster_for_video(path)
         items.append({
             "v": s["id"],
             "path": path,
@@ -604,6 +759,7 @@ def replay_batch_start():
             "weapon_holds": holds,
             "base_dir": _pr().DATA_DIR,
             "map_slug": map_hint,
+            "match_roster": roster,
         })
     if not items:
         resp = jsonify({"ok": False, "error": "所选录像不可用或已被移除。"})
@@ -696,6 +852,7 @@ def replay_latest():
     if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
         abort(403)
     data = _ra().load_latest_replay()
+    data = _enrich_replay_match_roster(data)
     resp = jsonify({"ok": data is not None, "replay": data})
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -711,6 +868,7 @@ def replay_by_match():
     data = _ra().load_replay_by_match_id(mid, base_dir=_pr().DATA_DIR)
     if data is None:
         abort(404)
+    data = _enrich_replay_match_roster(data, match_id=mid)
     resp = jsonify({"ok": True, "replay": data, "match_id": mid})
     resp.headers["Cache-Control"] = "no-store"
     return resp

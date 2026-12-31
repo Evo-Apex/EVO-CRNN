@@ -13,7 +13,7 @@ from typing import Any, Callable, Sequence
 from paths import DATA_DIR
 
 SCHEMA_VERSION = 1
-ANALYSIS_REVISION = 4
+ANALYSIS_REVISION = 5
 REPLAY_SUFFIX = ".replay.json"
 REPLAY_GZ_SUFFIX = ".replay.json.gz"
 REPLAYS_DIR_NAME = "replays"
