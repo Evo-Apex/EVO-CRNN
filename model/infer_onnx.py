@@ -24,6 +24,33 @@ from .charset import BLANK_INDEX, CHARSET, charset_maps, resolve_charset
 from .decode_v2 import DecodedField, decode_batch_v2, normalize_logits_to_tbc
 from .preprocess_crop import INPUT_MODES, crop_bgr_to_tensor, default_mode_for_channels
 
+DEFAULT_WIDTH_BUCKETS: tuple[int, ...] = (48, 64, 96, 128)
+
+
+def select_width_bucket(
+    crops_bgr: list[np.ndarray],
+    *,
+    height: int = 32,
+    buckets: tuple[int, ...] = DEFAULT_WIDTH_BUCKETS,
+    min_right_pad: int = 8,
+    max_width: int = 128,
+) -> int:
+    """按批量裁片等比缩放后的最大有效宽度自动选择最小宽度桶"""
+    if not crops_bgr:
+        return int(max_width)
+    max_nw = 1
+    for crop in crops_bgr:
+        if crop is None or crop.size == 0 or crop.shape[0] <= 0:
+            continue
+        nw = max(1, round(int(crop.shape[1]) * int(height) / int(crop.shape[0])))
+        if nw > max_nw:
+            max_nw = nw
+    need_w = max_nw + max(0, int(min_right_pad))
+    for b in buckets:
+        if b >= need_w and b <= max_width:
+            return int(b)
+    return int(max_width)
+
 
 def _crop_to_tensor(
     crop_bgr: np.ndarray,
@@ -226,30 +253,59 @@ class OnnxHudInferencer:
             return decode_logits_with_confidence(logits, charset=self.charset)
         return decode_logits(logits, charset=self.charset)
 
-    def infer_crops_v2(
+    def _resolve_target_width(
+        self,
+        crops_bgr: list[np.ndarray],
+        width: int | str | None,
+    ) -> int:
+        if not self.dynamic_width:
+            return self.input_width
+        if isinstance(width, str) and width.lower() == "auto":
+            return select_width_bucket(
+                crops_bgr,
+                height=self.input_height,
+                max_width=self.input_width,
+            )
+        if width is not None:
+            return int(width)
+        return self.input_width
+
+    def infer_crops_v2_raw(
         self,
         crops_bgr: list[np.ndarray],
         *,
-        fields: list[str | None] | None = None,
-        width: int | None = None,
-        temp_ctc: float = 1.0,
-        temp_valid: float = 1.0,
-        min_conf: float | None = None,
-        min_valid_prob: float | None = None,
-        enforce_grammar: bool = True,
-    ) -> list[DecodedField]:
-        """Run V2 field-masked inference with calibrated confidence & valid_crop rejection."""
+        width: int | str | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, int]:
+        """批量前向推理并返回原始四维或三维对数几率与合法性打分"""
         if not crops_bgr:
-            return []
-        eff_conf = self.default_min_conf if min_conf is None else float(min_conf)
-        eff_valid = self.default_min_valid_prob if min_valid_prob is None else float(min_valid_prob)
-        target_w = int(width) if (width is not None and self.dynamic_width) else self.input_width
+            return np.zeros((0, 0, len(self.charset) + 1), dtype=np.float32), None, self.input_width
+        target_w = self._resolve_target_width(crops_bgr, width)
         tensors = [
             _crop_to_tensor(crop, self.input_height, target_w, self.input_mode)
             for crop in crops_bgr
         ]
         batch = np.stack(tensors, axis=0).astype(np.float32)
         logits, valid_logits = self._run_batch(batch)
+        return logits, valid_logits, target_w
+
+    def infer_crops_v2(
+        self,
+        crops_bgr: list[np.ndarray],
+        *,
+        fields: list[str | None] | None = None,
+        width: int | str | None = None,
+        temp_ctc: float = 1.0,
+        temp_valid: float = 1.0,
+        min_conf: float | None = None,
+        min_valid_prob: float | None = None,
+        enforce_grammar: bool = True,
+    ) -> list[DecodedField]:
+        """执行带字段掩码与合法性拒识的批量推理 支持自动宽度分桶"""
+        if not crops_bgr:
+            return []
+        eff_conf = self.default_min_conf if min_conf is None else float(min_conf)
+        eff_valid = self.default_min_valid_prob if min_valid_prob is None else float(min_valid_prob)
+        logits, valid_logits, _ = self.infer_crops_v2_raw(crops_bgr, width=width)
         return decode_batch_v2(
             logits,
             fields=fields,

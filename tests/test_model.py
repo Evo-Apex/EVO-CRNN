@@ -347,6 +347,110 @@ class V2UnifiedTests(unittest.TestCase):
             self.assertEqual(int(batch["targets"].numel()), 0)
             self.assertEqual(float(batch["valid_labels"][0].item()), 0.0)
 
+    def test_vectorized_decode_exact_algebraic_parity_and_width_bucketing(self) -> None:
+        from model.charset import CHARSET_V2, BLANK_INDEX
+        from model.decode_v2 import _build_mask, decode_batch_v2, field_kind_for_name
+        from model.infer_onnx import select_width_bucket
+
+        # 验证代数消元后的批量解码与逐帧完整对数归一化在随机高维张量上完全等价
+        rng = np.random.default_rng(2026)
+        logits = rng.normal(0.0, 2.5, size=(17, 16, 1, 32)).astype(np.float32)
+        v_logits = rng.normal(1.5, 2.0, size=(17, 1, 1, 1)).astype(np.float32)
+        fields = [
+            "damage", "kills", "players", "rp_delta", "summary_kda", "summary_survival_time",
+            "ring_clock", "compass_heading", "summary_placement", "assists", "participation",
+            "xp_entry_fee", "xp_progress", "summary_damage", "summary_revives", "summary_respawns", None,
+        ]
+        fast_out = decode_batch_v2(logits, fields=fields, valid_logits=v_logits, charset=CHARSET_V2, temp_ctc=1.25)
+        tbc = np.transpose(logits[:, :, 0, :], (2, 0, 1))
+        for b, dec in enumerate(fast_out):
+            raw = tbc[:, b, :] / 1.25
+            rs = raw - raw.max(axis=1, keepdims=True)
+            free_lp = rs - np.log(np.maximum(np.exp(rs).sum(axis=1, keepdims=True), 1e-12))
+            free_best = float(free_lp.max(axis=1).sum())
+            mask = _build_mask(field_kind_for_name(fields[b]), CHARSET_V2)
+            ml = raw + mask[None, :]
+            chosen = ml.argmax(axis=1)
+            ref_delta = float(free_lp[np.arange(len(chosen)), chosen].sum()) - free_best
+            self.assertAlmostEqual(dec.grammar_delta, round(ref_delta, 4), places=3)
+
+        # 验证不同宽高比裁片正确映射到四十八 六十四 九十六与一二八宽度桶
+        self.assertEqual(select_width_bucket([np.zeros((32, 34, 3), dtype=np.uint8)]), 48)
+        self.assertEqual(select_width_bucket([np.zeros((32, 50, 3), dtype=np.uint8)]), 64)
+        self.assertEqual(select_width_bucket([np.zeros((32, 74, 3), dtype=np.uint8)]), 96)
+        self.assertEqual(select_width_bucket([np.zeros((32, 118, 3), dtype=np.uint8)]), 128)
+
+    def test_stage2_horizontal_clipped_negative_and_shift_alignment(self) -> None:
+        import random
+        import cv2
+        from model.augment import make_synthetic_negative_bgr
+        from model.preprocess_crop import crop_bgr_to_tensor
+
+        # 构造带清晰居中数字的深底裁片 验证横劈半截字负样本与固定偏移量对齐接口
+        img = np.full((32, 96, 3), 36, dtype=np.uint8)
+        cv2.putText(img, "289", (18, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (238, 238, 238), 2)
+        rng_state = random.getstate()
+        random.seed(123)
+        outs = [make_synthetic_negative_bgr(img, "clipped") for _ in range(24)]
+        random.setstate(rng_state)
+        self.assertTrue(all(o.shape == img.shape and o.dtype == np.uint8 for o in outs))
+        # 验证至少有样本将字墨推至最左或最右边缘实现真实横向截断
+        edge_hits = sum(
+            1
+            for o in outs
+            if float(np.abs(o[:, :3, :].astype(np.float32) - 36.0).max()) > 60.0
+            or float(np.abs(o[:, -3:, :].astype(np.float32) - 36.0).max()) > 60.0
+        )
+        self.assertGreater(edge_hits, 0)
+
+        t_a = crop_bgr_to_tensor(img, 32, 128, "1ch_bg_dist_zpad", shift_xy=(1.5, -0.75))
+        t_b = crop_bgr_to_tensor(img, 32, 128, "1ch_bg_dist_zpad", shift_xy=(1.5, -0.75))
+        self.assertEqual(float(np.max(np.abs(t_a - t_b))), 0.0)
+
+    @unittest.skipIf(torch is None, "PyTorch is not installed in this interpreter")
+    def test_stage2_slim_conv_ctc_v2_deploy_and_clean_view_dataset(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        import cv2
+        from model.conv_ctc_v2 import ConvCTCv2
+        from model.dataset import OCRCTCDataset, ctc_collate_fn
+
+        # 验证瘦身通道配置折叠前后输出严格一致且参数量低于五万
+        m = ConvCTCv2(num_classes=16, in_channels=1, channels=(16, 32, 64, 80), deploy=False).eval()
+        x = torch.randn(2, 1, 32, 96)
+        with torch.no_grad():
+            l0, v0 = m.forward_4d(x)
+            m.switch_to_deploy()
+            l1, v1 = m.forward_4d(x)
+        self.assertLess(max(float((l0 - l1).abs().max()), float((v0 - v1).abs().max())), 1e-4)
+        self.assertLess(sum(p.numel() for p in m.parameters()), 50000)
+
+        # 验证纯净视图与退化视图双返回打包流程正常
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img_p = root / "pos.png"
+            im = np.full((32, 96, 3), 36, dtype=np.uint8)
+            cv2.putText(im, "12", (20, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (238, 238, 238), 2)
+            cv2.imencode(".png", im)[1].tofile(img_p)
+            man_p = root / "pos.jsonl"
+            row = {"id": "p1", "field": "kills", "text": "12", "crop": str(img_p), "domain": "hud_top"}
+            man_p.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            ds = OCRCTCDataset(
+                man_p,
+                root,
+                input_height=32,
+                input_width=128,
+                input_mode="1ch_bg_dist_zpad",
+                charset="v2",
+                augment=True,
+                color_augment=True,
+                return_clean_view=True,
+            )
+            batch = ctc_collate_fn([ds[0]])
+            self.assertIn("clean_images", batch)
+            self.assertEqual(tuple(batch["clean_images"].shape), (1, 1, 32, 128))
+
 
 if __name__ == "__main__":
     unittest.main()

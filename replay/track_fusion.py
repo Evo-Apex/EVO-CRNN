@@ -103,8 +103,8 @@ def fuse_vo_and_anchors(
         step_unc = np.ones(m, dtype=np.float64)
         for k in range(1, m):
             st = vo_steps[idxs[k]]
-            # 同时识别固定北 lk_ransac 与旋转刚体光流 lk_rigid 保证旋转帧享有高权重
-            if st.state == "locked" and st.method in ("lk_ransac", "lk_rigid"):
+            # 同时识别固定北 静止短路与旋转刚体光流 保证高质量步进享有高权重
+            if st.state == "locked" and st.method in ("lk_ransac", "lk_rigid", "stationary"):
                 step_unc[k] = 1.0
             elif st.state == "locked":
                 step_unc[k] = 2.8
@@ -134,9 +134,16 @@ def fuse_vo_and_anchors(
                 if 0.35 * prior_norm_per_px96 <= sc_c <= 1.85 * prior_norm_per_px96:
                     loc_scale = sc_c
 
+            dt_span = float(a1.t - a0.t)
+            has_lost_inside = any(vo_steps[idxs[k0 + dk]].state == "lost" for dk in range(1, k1 - k0 + 1))
+            # 识别跳伞塔或重力炮高速空中跨度 把误差集中摊给失锁空中帧 避免拉偏地面步行帧
+            is_airborne_span = has_lost_inside and dt_span >= 4.0 and (d_map / max(dt_span, 1.0)) > 0.0062
             cum_u = np.zeros(k1 - k0 + 1, dtype=np.float64)
             for dk in range(1, k1 - k0 + 1):
-                cum_u[dk] = cum_u[dk - 1] + step_unc[k0 + dk]
+                u_step = step_unc[k0 + dk]
+                if is_airborne_span and vo_steps[idxs[k0 + dk]].state == "lost":
+                    u_step = 25.0
+                cum_u[dk] = cum_u[dk - 1] + u_step
             tot_u = max(float(cum_u[-1]), 1.0)
 
             fwd_x1 = a0.xy[0] + (vo_steps[i1].cum_x_px - vo_steps[i0].cum_x_px) * loc_scale
@@ -147,8 +154,6 @@ def fuse_vo_and_anchors(
 
             # 对无失锁连续跨度施加有界二维相似微调 削平旋转模式两锚点间的系统性角偏弧形漂移
             ca_s, sa_s, sc_s = 1.0, 0.0, loc_scale
-            dt_span = float(a1.t - a0.t)
-            has_lost_inside = any(vo_steps[idxs[k0 + dk]].state == "lost" for dk in range(1, k1 - k0 + 1))
             if (not has_lost_inside) and dt_span >= 8.0 and d_vo >= 12.0 and d_map >= 0.012:
                 dvx_s = vo_steps[i1].cum_x_px - vo_steps[i0].cum_x_px
                 dvy_s = vo_steps[i1].cum_y_px - vo_steps[i0].cum_y_px
@@ -206,7 +211,8 @@ def fuse_vo_and_anchors(
                 break
             dt_edge = abs(first_a.t - vo_steps[gi].t)
             lost_run = 0 if vo_steps[gi].state in ("locked", "init") else (lost_run + 1)
-            if dt_edge > 120.0 or lost_run > 25:
+            # 收紧段首无锚开环外推至三十五秒内 削减落地初段尺度过渡误差
+            if dt_edge > 35.0 or lost_run > 15:
                 break
             px = first_a.xy[0] + (vo_steps[gi].cum_x_px - vo_steps[first_i].cum_x_px) * first_scale
             py = first_a.xy[1] + (vo_steps[gi].cum_y_px - vo_steps[first_i].cum_y_px) * first_scale
@@ -229,7 +235,8 @@ def fuse_vo_and_anchors(
                 break
             dt_edge = abs(vo_steps[gi].t - last_a.t)
             lost_run = 0 if vo_steps[gi].state in ("locked", "init") else (lost_run + 1)
-            if dt_edge > 120.0 or lost_run > 25:
+            # 收紧段尾无锚开环外推至三十五秒内 避免无锚尾段持续发散
+            if dt_edge > 35.0 or lost_run > 15:
                 break
             px = last_a.xy[0] + (vo_steps[gi].cum_x_px - vo_steps[last_i].cum_x_px) * last_scale
             py = last_a.xy[1] + (vo_steps[gi].cum_y_px - vo_steps[last_i].cum_y_px) * last_scale

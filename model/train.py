@@ -44,28 +44,38 @@ def build_model_arch(
     num_classes: int = NUM_CLASSES,
     use_border_stem: bool = False,
     stem_channels: int = 4,
+    cnn_channels: tuple[int, ...] | None = None,
 ) -> nn.Module:
     if arch == "crnn":
-        return CRNN(
+        kwargs = dict(
             num_classes=num_classes,
             in_channels=in_channels,
             rnn_hidden=hidden_size,
             dropout=dropout,
         )
+        if cnn_channels is not None:
+            kwargs["channels"] = cnn_channels
+        return CRNN(**kwargs)
     if arch == "conv_ctc":
-        return ConvCTC(
+        kwargs = dict(
             num_classes=num_classes,
             in_channels=in_channels,
             dropout=dropout,
         )
+        if cnn_channels is not None:
+            kwargs["channels"] = cnn_channels
+        return ConvCTC(**kwargs)
     if arch == "conv_ctc_v2":
-        return ConvCTCv2(
+        kwargs = dict(
             num_classes=num_classes,
             in_channels=in_channels,
             dropout=dropout,
             use_border_stem=use_border_stem,
             stem_channels=stem_channels,
         )
+        if cnn_channels is not None:
+            kwargs["channels"] = cnn_channels
+        return ConvCTCv2(**kwargs)
     raise ValueError(f"Unsupported arch={arch!r}")
 
 
@@ -88,6 +98,7 @@ def build_loader(
     charset: str = CHARSET,
     balance_domains: bool = False,
     neg_ratio: float = 0.0,
+    return_clean_view: bool = False,
 ) -> DataLoader:
     dataset = OCRCTCDataset(
         manifest_path=manifest,
@@ -103,6 +114,7 @@ def build_loader(
         extra_manifests=extra_manifests,
         charset=charset,
         neg_ratio=neg_ratio,
+        return_clean_view=return_clean_view,
     )
     kwargs: dict = {}
     if num_workers > 0:
@@ -157,16 +169,26 @@ def train_epoch(
     valid_loss_weight: float = 0.0,
     focal_gamma: float = 0.0,
     loss_clamp: float = 0.0,
+    teacher_model: nn.Module | None = None,
+    kd_weight: float = 0.0,
+    kd_temp: float = 2.0,
+    entropy_weight: float = 0.0,
 ) -> float:
     model.train()
     total_loss = 0.0
     total_items = 0
     amp_enabled = use_amp and device.type == "cuda"
     has_valid_head = hasattr(model, "valid_head") and valid_loss_weight > 0.0
+    use_kd = teacher_model is not None and kd_weight > 0.0
     ctc_per_sample = nn.CTCLoss(blank=0, zero_infinity=True, reduction="none")
 
     for batch in loader:
         images = batch["images"].to(device, non_blocking=True)
+        clean_images = (
+            batch["clean_images"].to(device, non_blocking=True)
+            if use_kd and "clean_images" in batch
+            else None
+        )
         targets = batch["targets"].to(device, non_blocking=True)
         target_lengths = batch["target_lengths"].to(device, non_blocking=True)
         valid_labels = batch["valid_labels"].to(device, non_blocking=True)
@@ -184,6 +206,15 @@ def train_epoch(
             else:
                 logits = model(images)
                 valid_logits = None
+            t_logits = None
+            t_valid = None
+            if use_kd and teacher_model is not None:
+                with torch.no_grad():
+                    t_in = clean_images if clean_images is not None else images
+                    if hasattr(teacher_model, "valid_head"):
+                        t_logits, t_valid = teacher_model(t_in, return_valid=True)
+                    else:
+                        t_logits = teacher_model(t_in)
         logits = logits.float()
         log_probs = F.log_softmax(logits, dim=2)
         input_lengths = torch.full(
@@ -248,6 +279,22 @@ def train_epoch(
         if valid_logits is not None:
             loss_valid = F.binary_cross_entropy_with_logits(valid_logits.float(), valid_labels)
             loss = loss + valid_loss_weight * loss_valid
+        if use_kd and t_logits is not None and pos_sel.any():
+            # 冻结教师在纯净视图输出软目标 引导学生退化视图对齐帧级分布同时抑制过拟合
+            temp = max(float(kd_temp), 1e-3)
+            s_lp_t = F.log_softmax(logits[:, pos_sel, :] / temp, dim=2)
+            t_p_t = F.softmax(t_logits.float()[:, pos_sel, :] / temp, dim=2)
+            kd_kl = F.kl_div(s_lp_t, t_p_t, reduction="none").sum(dim=2).mean() * (temp * temp)
+            loss = loss + float(kd_weight) * kd_kl
+            if valid_logits is not None and t_valid is not None:
+                t_vp = torch.sigmoid(t_valid.float()[pos_sel])
+                v_kd = F.binary_cross_entropy_with_logits(valid_logits.float()[pos_sel], t_vp)
+                loss = loss + (0.15 * float(kd_weight)) * v_kd
+        if entropy_weight > 0.0 and pos_sel.any():
+            # 温和最大熵正则防止字符尖峰过自信 改善置信门控校准平滑度
+            p_pos = torch.exp(log_probs[:, pos_sel, :])
+            ent = -(p_pos * log_probs[:, pos_sel, :]).sum(dim=2).mean()
+            loss = loss - float(entropy_weight) * ent
 
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite loss: {loss.item()}")
@@ -375,8 +422,14 @@ def main() -> int:
     parser.add_argument("--neg-ratio", type=float, default=0.0, help="Option B synthetic empty/clipped negative crop ratio")
     parser.add_argument("--valid-loss-weight", type=float, default=0.25, help="BCE weight for auxiliary valid_crop head")
     parser.add_argument("--hidden-size", type=int, default=64)
+    parser.add_argument("--cnn-channels", default=None, help="Optional comma-separated CNN channel widths e.g. 16,32,64,80")
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--ema-decay", type=float, default=0.0)
+    parser.add_argument("--teacher-checkpoint", type=Path, default=None, help="Frozen teacher checkpoint for clean-to-degraded frame KD")
+    parser.add_argument("--kd-weight", type=float, default=0.0, help="Frame-level KL distillation weight")
+    parser.add_argument("--kd-temp", type=float, default=2.0, help="Distillation temperature")
+    parser.add_argument("--entropy-weight", type=float, default=0.0, help="Gentle EnCTC entropy regularization weight")
+    parser.add_argument("--swa-epochs", type=int, default=0, help="Average tail K epochs weights and recalibrate BN")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -454,6 +507,7 @@ def main() -> int:
             for _ in range(max(1, int(args.hard_repeat))):
                 extra_train.append((hard_manifest, hard_manifest.parent))
 
+    use_kd_train = args.teacher_checkpoint is not None and float(args.kd_weight) > 0.0
     pin_memory = device.type == "cuda"
     eval_workers = max(1, args.num_workers // 2) if args.num_workers > 0 else 0
     train_loader = build_loader(
@@ -475,6 +529,7 @@ def main() -> int:
         charset=charset,
         balance_domains=args.balance_domains,
         neg_ratio=args.neg_ratio,
+        return_clean_view=use_kd_train,
     )
     val_loader = build_loader(
         splits_dir / "val.jsonl",
@@ -513,6 +568,11 @@ def main() -> int:
 
     if args.arch == "conv_ctc_v2" and int(args.input_height) != 32:
         raise ValueError(f"conv_ctc_v2 requires input_height==32, got {args.input_height}")
+    parsed_cnn_channels = (
+        tuple(int(x.strip()) for x in str(args.cnn_channels).split(",") if x.strip())
+        if args.cnn_channels
+        else None
+    )
     model = build_model_arch(
         args.arch,
         channels,
@@ -521,7 +581,17 @@ def main() -> int:
         num_classes=num_classes,
         use_border_stem=args.use_border_stem,
         stem_channels=args.stem_channels,
+        cnn_channels=parsed_cnn_channels,
     ).to(device)
+    teacher_model: nn.Module | None = None
+    if use_kd_train and args.teacher_checkpoint is not None:
+        from .export_onnx import load_model_from_checkpoint
+
+        t_ckpt = torch.load(args.teacher_checkpoint.expanduser().resolve(), map_location=device, weights_only=False)
+        teacher_model, _ = load_model_from_checkpoint(t_ckpt)
+        teacher_model = teacher_model.to(device).eval()
+        for p in teacher_model.parameters():
+            p.requires_grad_(False)
     param_count = count_parameters(model)
     ctc_loss = nn.CTCLoss(blank=0, zero_infinity=True, reduction="mean")
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -642,6 +712,10 @@ def main() -> int:
         }
 
     min_epochs = int(args.min_epochs) if args.min_epochs > 0 else (int(0.65 * args.epochs) if args.epochs >= 25 else 0)
+    swa_epochs = max(0, int(args.swa_epochs))
+    swa_start = (args.epochs - swa_epochs + 1) if swa_epochs > 0 else (args.epochs + 1)
+    swa_model: nn.Module | None = None
+    swa_count = 0
     best_val_score = -1e9
     for epoch in range(start_epoch, args.epochs + 1):
         epoch_started = time.perf_counter()
@@ -657,10 +731,30 @@ def main() -> int:
             valid_loss_weight=args.valid_loss_weight if args.arch == "conv_ctc_v2" else 0.0,
             focal_gamma=float(args.focal_gamma),
             loss_clamp=float(args.loss_clamp),
+            teacher_model=teacher_model,
+            kd_weight=float(args.kd_weight),
+            kd_temp=float(args.kd_temp),
+            entropy_weight=float(args.entropy_weight),
         )
         current_lr = float(optimizer.param_groups[0]["lr"])
         scheduler.step()
         eval_target = ema_model if ema_model is not None else model
+        if epoch >= swa_start:
+            # 尾部随机权重平均汇总平坦极小值权重
+            if swa_model is None:
+                swa_model = copy.deepcopy(eval_target).to(device)
+                swa_count = 1
+            else:
+                swa_count += 1
+                inv_n = 1.0 / float(swa_count)
+                with torch.no_grad():
+                    for sp, ep in zip(swa_model.parameters(), eval_target.parameters()):
+                        sp.mul_(1.0 - inv_n).add_(ep, alpha=inv_n)
+                    for sb, eb in zip(swa_model.buffers(), eval_target.buffers()):
+                        if sb.is_floating_point():
+                            sb.mul_(1.0 - inv_n).add_(eb, alpha=inv_n)
+                        else:
+                            sb.copy_(eb)
         val_metrics, _ = evaluate(eval_target, val_loader, ctc_loss, device, use_amp, charset=charset)
         epoch_metrics = {
             "epoch": epoch,
@@ -699,6 +793,31 @@ def main() -> int:
         if epoch >= min_epochs and stale_epochs >= args.patience:
             print(f"early stopping after {stale_epochs} stale epochs (min_epochs={min_epochs})", flush=True)
             break
+
+    if swa_model is not None and swa_count >= 2:
+        # 使用训练加载器重估批归一化统计量并仅在验证集严格更优时替换最佳检查点
+        swa_model.train()
+        with torch.no_grad():
+            for bn_mod in swa_model.modules():
+                if isinstance(bn_mod, nn.BatchNorm2d):
+                    bn_mod.reset_running_stats()
+                    bn_mod.momentum = None
+            for bi, batch in enumerate(train_loader):
+                if bi >= 200:
+                    break
+                _ = swa_model(batch["images"].to(device, non_blocking=True))
+        swa_val, _ = evaluate(swa_model, val_loader, ctc_loss, device, use_amp, charset=charset)
+        swa_score = float(swa_val["exact_rate"]) - 0.15 * float(swa_val["loss"])
+        print(
+            f"swa({swa_count}) val_loss={swa_val['loss']:.4f} val_exact={swa_val['exact_rate']:.4f} "
+            f"vs best_score={best_val_score:.6f} (swa_score={swa_score:.6f})",
+            flush=True,
+        )
+        if swa_score > best_val_score + 1e-7:
+            best_val_score = swa_score
+            best_val_exact = float(swa_val["exact_rate"])
+            best_val_loss = float(swa_val["loss"])
+            torch.save(build_ckpt_payload(args.epochs, swa_model), output_dir / "best.pt")
 
     best_checkpoint = torch.load(output_dir / "best.pt", map_location=device, weights_only=False)
     eval_target = ema_model if ema_model is not None else model

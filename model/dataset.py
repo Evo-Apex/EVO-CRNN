@@ -41,6 +41,7 @@ class OCRCTCDataset(Dataset):
         extra_manifests: list[tuple[str | Path, str | Path]] | None = None,
         charset: str = CHARSET,
         neg_ratio: float = 0.0,
+        return_clean_view: bool = False,
     ) -> None:
         resolved_mode = input_mode or default_mode_for_channels(channels)
         resolved_channels = input_channels_for_mode(resolved_mode)
@@ -57,6 +58,7 @@ class OCRCTCDataset(Dataset):
         self.augment = bool(augment)
         self.color_augment = bool(color_augment)
         self.glare_augment = bool(glare_augment)
+        self.return_clean_view = bool(return_clean_view)
 
         entries: list[tuple[dict, Path]] = []
         primary_rows = [
@@ -94,7 +96,12 @@ class OCRCTCDataset(Dataset):
     def __len__(self) -> int:
         return len(self.entries)
 
-    def _prepare_bgr(self, bgr: np.ndarray) -> np.ndarray:
+    def _prepare_bgr(
+        self,
+        bgr: np.ndarray,
+        *,
+        shift_xy: tuple[float, float] | None = None,
+    ) -> np.ndarray:
         if self.augment:
             if self.color_augment and random.random() < 0.80:
                 bgr = augment_color_bgr(bgr)
@@ -115,7 +122,8 @@ class OCRCTCDataset(Dataset):
             height=self.input_height,
             width=self.input_width,
             input_mode=self.input_mode,
-            augment_shift=self.augment,
+            augment_shift=(self.augment and shift_xy is None),
+            shift_xy=shift_xy,
         )
 
     def __getitem__(self, index: int) -> dict:
@@ -153,10 +161,28 @@ class OCRCTCDataset(Dataset):
             # 淡字与左边框可读难例保持正样本监督
             bgr = augment_readable_hard_bgr(bgr)
 
-        image = self._prepare_bgr(bgr)
+        if self.return_clean_view:
+            # 共享同一亚像素平移矩阵 确保纯净教师视图与色盲退化学生视图逐时间步严格对齐
+            shared_shift = (
+                (random.uniform(-2.0, 2.0), random.uniform(-1.5, 1.5))
+                if self.augment
+                else (0.0, 0.0)
+            )
+            clean_image = crop_bgr_to_tensor(
+                bgr,
+                height=self.input_height,
+                width=self.input_width,
+                input_mode=self.input_mode,
+                augment_shift=False,
+                shift_xy=shared_shift,
+            )
+            image = self._prepare_bgr(bgr, shift_xy=shared_shift)
+        else:
+            clean_image = None
+            image = self._prepare_bgr(bgr)
         target = torch.tensor(encode_text(text, self.charset) if text else [], dtype=torch.long)
-        return {
-            "image": torch.from_numpy(image),  # [C, H, W]
+        sample = {
+            "image": torch.from_numpy(image),
             "target": target,
             "target_length": int(target.numel()),
             "valid_label": valid_label,
@@ -166,6 +192,9 @@ class OCRCTCDataset(Dataset):
             "field": row["field"],
             "crop": row["crop"],
         }
+        if clean_image is not None:
+            sample["clean_image"] = torch.from_numpy(clean_image)
+        return sample
 
 
 def ctc_collate_fn(batch: list[dict]) -> dict:
@@ -181,7 +210,7 @@ def ctc_collate_fn(batch: list[dict]) -> dict:
     ctc_masks = torch.tensor(
         [item.get("ctc_mask", 1.0) for item in batch], dtype=torch.float32
     )
-    return {
+    out = {
         "images": images,
         "targets": targets,
         "target_lengths": target_lengths,
@@ -192,3 +221,6 @@ def ctc_collate_fn(batch: list[dict]) -> dict:
         "fields": [item["field"] for item in batch],
         "crops": [item["crop"] for item in batch],
     }
+    if "clean_image" in batch[0]:
+        out["clean_images"] = torch.stack([item["clean_image"] for item in batch], dim=0)
+    return out

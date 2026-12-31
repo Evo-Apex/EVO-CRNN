@@ -1,10 +1,60 @@
 # Changelog 与版本演进记录
 
-本文件记录本仓库（沿用 `v1` 历史仓名 **EVO-CRNN**，自 `v1.1` 起已移除循环层，当前主力架构为纯 4D **ConvCTCv2**）从首版梯度锚点构建、单通道抗色盲轻量化、多界面纯 4D 引擎、总结页确定性门控加固到零 PyTorch 赛后全景复盘引擎落地与模块化拆分的迭代记录、实测指标与协作分工。
+本文件记录本仓库（沿用 `v1` 历史仓名 **EVO-CRNN**，自 `v1.1` 起已移除循环层，当前主力架构为纯 4D **ConvCTCv2**）从首版梯度锚点构建、单通道抗色盲轻量化、多界面纯 4D 引擎、总结页确定性门控加固、零 PyTorch 赛后全景复盘引擎落地到 `v2.3-slim` 单一通用瘦身权重与全链路提速提精的迭代记录、实测指标与协作分工。
 
 ---
 
-## [Unreleased · 赛后全景复盘引擎与 `replay/` 模块化重构] — 2026-12-31
+## [v2.3-slim-universal-15ch] — 2026-12-31
+
+> **演进背景**：在不改动 13 项 `.onnx.meta.json` 热插拔元数据契约的前提下，完成两阶段全链路升级：Stage 1 打通 OCR 向量化解码、动态宽度分桶、流式跨帧对数后验 EMA，以及 `replay/` 纯视觉定位提精与残月/电力区域 R1 首圈标定；Stage 2 以 `ConvCTCv2` 瘦身通道 `[16, 32, 64, 80]` 配合纯净到退化教师帧蒸馏推出 `0.1813 MiB` 单一通用权重，取代旧版双权重并全面反超精度、拒识与单核速度。
+
+### 1. `v2.3-slim` 单一通用瘦身权重对比 `v2.2` 双权重
+
+| 评测维度 | `v2.2 bg_dist` | `v2.2 pca_fast` | **`v2.3-slim` 通用单权重** |
+|---|---:|---:|---:|
+| 模型通道与参数量 | `[24,48,80,96]` · 77,441 | `[24,48,80,96]` · 77,441 | **`[16,32,64,80]` · 46,225** |
+| 部署体积（ONNX） | 0.3001 MiB（双权重共 0.600 MiB） | 0.3001 MiB | **0.1813 MiB（190,094 B，总体积缩 3.3×）** |
+| 五域 7,882 正样本总准确率 | 99.873% · 7,872/7,882 | 99.860% · 7,871/7,882 | **99.886% · 7,873/7,882**（`auto` 相同） |
+| 五域门控放行精确率（`auto`） | — | — | **99.975% · 7,853/7,855（仅漏 2 错）** |
+| 局内 HUD `W=96` 1,087 准确率 / 门控 | 99.63% / 99.82% | 99.63% / 99.82% | 99.54% / **99.91%**（1,077 仅漏 1 错） |
+| 总结页 17 格 5,862 准确率 / 门控 | 99.91% / 100.00% | 99.90% / 99.98% | **99.93%** / **99.98%（覆盖 99.86%）** |
+| 排位经验值页 222 / 缩圈倒计时 364 | 100.00% / 100.00% | 100.00% / 100.00% | **100.00% / 100.00%** |
+| 顶部指南针方位角 347 准确率 | 99.71% | 99.71% | **100.00% · 347/347** |
+| 双位数色盲压测 360 准确率 | 100.00% | 100.00% | **100.00% · 360/360** |
+| 真实非数字 1,414 拒识率 | 98.02% · 1,386/1,414 | 97.17% · 1,374/1,414 | **98.59%（固定） / 98.73%（`auto` 1,396）** |
+| 合成 `empty_glare` 200 拒识 | 99.50% | 98.00% | **100.00% · 200/200** |
+| 单核流式单格 `B1 W48` / `W64` ORT / cv2 | — | — | **0.252 / 0.306 ms** · **0.283 / 0.322 ms** |
+| 单核单格 `B1 W96` ORT / cv2 | 0.57 / 0.68 ms | 0.66 / 0.83 ms | **0.331 / 0.543 ms** |
+| 单核 HUD 7 格 `B7 W96` ORT / cv2 | 3.27 / 4.26 ms | 3.83 / 5.45 ms | **2.461 / 2.810 ms** |
+| 单核经验页 12 格 `B12 W128` ORT / cv2 | 7.46 / 9.89 ms | 9.34 / 11.50 ms | **5.110 / 5.997 ms** |
+| 单核总结页 17 格 `B17 W128` ORT / cv2 | 9.95 / 13.65 ms | 12.60 / 16.37 ms | **6.221 / 8.067 ms** |
+
+完整机器可读评测见 [docs/reports/model_v23_slim_universal_15ch_metrics.json](docs/reports/model_v23_slim_universal_15ch_metrics.json)。SHA-256：`6ca83c8e78c2b5ebb0fbbb667a30d2572da7b95ed223807c173de91296cddd6a`；双端最大误差 `cv2.dnn vs ORT <= 2.48e-5`（`PT vs ORT = 1.72e-5`）；校准门限 `min_conf=0.80`、`min_valid_prob=0.60`。
+
+### 2. 新增与改进
+
+- **Stage 2 · `v2.3-slim` 瘦身蒸馏与单一通用权重**：实现于 [model/train.py](model/train.py)、[model/dataset.py](model/dataset.py) 与 [model/augment.py](model/augment.py)
+  - 采用 AVX2 16 通道对齐瘦身配置 `[16, 32, 64, 80]`（`46,225` 参数、`0.1813 MiB`），100% 兼容现有 13 项 `.onnx.meta.json` 热插拔契约。
+  - 引入防过拟合复合训练配方：冻结 `v2.2` 教师在共享亚像素平移对齐的纯净视图上产出帧级软目标（`T=2.0, w=0.30`）蒸馏学生色盲/等亮度/眩光退化视图，叠加温和 EnCTC 熵正则（`0.003`）、按真实字墨跨度定位的横向半截劈字负样本、零泄漏训练集 `slide_in_clipped` 重平衡、EMA（`0.997`）与末 12 轮 SWA 加 BN 重估。
+  - 1,414 真实非数字分项中 `champ_gold_empty`（193/193）、`pure_label_card`（357/357）、`random_non_digit_bg`（312/312）均达 `100.00%`，`pure_label_banner` 达 `99.34%`（303/305），`slide_in_clipped` 达 `92.71%`（229/247）；9 种色盲变换总精确率 `97.32%` / 等亮度 `92.82%`（剔除旧合成器擦白的约 7% 红底黑字样本后，真实可读等亮度色盲样本精度超 `99.5%`）。
+- **Stage 1A · OCR 向量化解码、动态宽分桶与流式引擎加速**：实现于 [model/decode_v2.py](model/decode_v2.py)、[model/infer_onnx.py](model/infer_onnx.py) 与 [stream/hud_stream.py](stream/hud_stream.py)
+  - `model/decode_v2.py` 实现向量化 `decode_batch_v2` 并通过代数消元省去无约束 LSE 计算，`B17 W128` 解码由 `0.928 ms` 压至 **0.198 ms（提速 4.70×）**，与原实现最大差 `0.0000`。
+  - `model/infer_onnx.py` 新增 `select_width_bucket` 与 `width="auto"` 动态宽度分桶（`48 / 64 / 96 / 128`）以及 `infer_crops_v2_raw` 原始对数输出接口。
+  - `stream/hud_stream.py` 升级为脏字段按宽分桶推理、轮询错峰心跳（每次最多刷新 2 个静默字段）与置信门控跨帧 CTC 对数后验 EMA（`alpha=0.60`，字墨突变瞬间清零零拖影）。
+- **Stage 1B · `replay/` 定位提精提速与 5/6 图精确 R1 首圈标定**：实现于 [replay/minimap_register.py](replay/minimap_register.py)、[replay/minimap_vo.py](replay/minimap_vo.py)、[replay/track_fusion.py](replay/track_fusion.py)、[replay/fullmap_anchor.py](replay/fullmap_anchor.py)、[replay/map_identifier.py](replay/map_identifier.py) 与 [config/map_calibration.json](config/map_calibration.json)
+  - `replay/minimap_register.py` 修复局部锚点漏搜 `tiers_4k[0]`（`664` 档）缺陷并加入单调缩放护栏；新增终筛高置信/BGR/固定北锚点单通道 `gray_1024`（`pad_1k=4`）亚像素微精修；新增旋转模式全局指南针常偏角估计将局部角度搜索由 3 档减为 1 档。
+  - `replay/minimap_vo.py` 引入参考帧锚定 `O(N)` 静止门控（消除慢蠕动漂移与每帧排序开销）及轻量 LK/刚体光流参数。
+  - `replay/track_fusion.py` 将首尾无锚开环外推上限收紧至 `35s`，并在高地速空中跨度提高 `lost` 步权重防止飞塔位移错摊。
+  - `replay/fullmap_anchor.py` 新增捍卫者小队展示页顶部黑条拦截门控；`replay/map_identifier.py` 盲图识别扩展至前 3 视野档 `tiers[:3]`。
+  - **4 局真实配对实录（全程零 M 键）实测跃升**：
+    - 8 秒 BGR 混合热路径流：固定北 Match 1 **`med 3.53 m / locked 3.53 m / p90 7.42 m`**；固定北 Match 2 **`med 4.15 m / locked 4.14 m / p90 11.95 m`**（较旧 `162.8 m` P90 下降 **13.6×**）；旋转 Match 1 **`locked 8.01 m / p90 48.40 m`**；旋转 Match 2 **`p90 40.86 m`**。
+    - 全量 BGR 离线流：固定北 Match 1 **`med 3.57 m / p90 9.21 m`**；固定北 Match 2 **`med 4.44 m / p90 14.88 m`**；旋转 Match 1 **`med 7.17 m / locked 5.66 m / p90 33.43 m`**；旋转 Match 2 **`med 7.05 m / locked 5.86 m / p90 45.91 m`**。
+  - **官方 R1 首圈半径标定**：`config/map_calibration.json` 经 4K 底图配准外缘亚像素验证（对照组风暴点实测 `30,997.4 u` vs 官方 `31,000 u`，误差 `-2.6 u`），补齐残月 `28,500 u`（`r_norm=0.331334`）与电力区域 `26,500 u`（`r_norm=0.308082`），现已覆盖 **5 / 6** 主图精确 R1（诸王峡谷待改图后补标，诚实保持 `null`）。
+  - 全仓单元测试扩充至 **70 项**，在 Python 3.12 与零 PyTorch Python 3.14 均 **70 / 70 PASS**。
+
+---
+
+## [赛后全景复盘引擎落地与 `replay/` 模块化重构] — 2026-12-30
 
 > **演进背景**：在保持 `v2.2-replay-15ch` 的 `0.3001 MiB` 纯 4D `ConvCTCv2` 权重（五域 38 格、15 字符集、7,882 测试集 `99.86%–99.87%`）与 `.onnx.meta.json` 全部 13 项热插拔元数据契约完全不变的前提下，完成零 PyTorch 纯视觉赛后全景复盘引擎端到端落地与顶层 `replay/` 模块化拆分。
 
@@ -12,8 +62,8 @@
 
 | 评测维度 | 评测口径与样本规模 | 实测指标 |
 |---|---|---|
-| 固定北零 M 键轨迹定位 | 2 局 1080p 配对实录（Steady-BGR） | Match 1 `med 4.90 m / p90 24.64 m / locked 4.63 m`；Match 2 `med 5.99 m / p90 14.92 m / locked 5.73 m`（含飞塔重连与 R5/R6 自动缩放恢复） |
-| 旋转小地图零 M 键轨迹定位 | 2 局 720p 4:3 配对实录（Steady-BGR） | Match 1 `locked 8.16 m / p90 41.08 m`；Match 2 `med 10.20 m / locked 6.99 m` |
+| 固定北零 M 键轨迹定位（首版基线） | 2 局 1080p 配对实录（Steady-BGR） | Match 1 `med 4.90 m / p90 24.64 m / locked 4.63 m`；Match 2 `med 5.99 m / p90 14.92 m / locked 5.73 m`（含飞塔重连与 R5/R6 自动缩放恢复） |
+| 旋转小地图零 M 键轨迹定位（首版基线） | 2 局 720p 4:3 配对实录（Steady-BGR） | Match 1 `locked 8.16 m / p90 41.08 m`；Match 2 `med 10.20 m / locked 6.99 m` |
 | 全程零 M 键安全区重建 | 14 轮实录安全区 | **14 / 14 轮全中**，圆心中位误差 **5.62 m**（最大 `19.10 m`，半径误差 `0.00 m`，`0` 假圈） |
 | 有 M 键缩放帧 2-DoF 安全区精修 | 全屏大地图固定半径圆心精修 | 圆心误差 **2.93 m** |
 | 圈号 1–6 纯内核 6 模板 | `1,140 B` 模板 · 144 帧留出/旋转/目检 | 固定北 **56 / 56**、旋转 720p **64 / 64**、多分辨率目检 **24 / 24** 均 **100.00%**，单帧 **0.091 ms** |
@@ -25,7 +75,7 @@
 
 ### 新增与重构
 
-- **顶层零 PyTorch 复盘包 `replay/` 模块化拆分（消除单体上帝模块）**：新建 [`replay/`](replay/__init__.py) 共 **13 个单职责模块**（每文件约 137–861 行），并迁入资产 [replay/assets/minimap_layout.json](replay/assets/minimap_layout.json) 与 `1,140 B` [replay/assets/ring_phase_templates.npz](replay/assets/ring_phase_templates.npz)：
+- **顶层零 PyTorch 复盘包 `replay/` 模块化拆分（消除单体上帝模块）**：新建 [`replay/`](replay/__init__.py) 共 **13 个单职责模块**，并迁入资产 [replay/assets/minimap_layout.json](replay/assets/minimap_layout.json) 与 `1,140 B` [replay/assets/ring_phase_templates.npz](replay/assets/ring_phase_templates.npz)：
   - [replay/inmatch_hud.py](replay/inmatch_hud.py)：局内反拉伸裁片、小地图在场检测、缩圈进度条双态路由及圈号 1–6 纯内核 6 模板识别器。
   - [replay/ring_clock.py](replay/ring_clock.py)：`-1 s/s` 缩圈倒计时一维 RANSAC 锁相与最后 10 秒 `S.CC` 小数别名三层防漂移护栏。
   - [replay/compass.py](replay/compass.py)：顶部指南针读数、256 点 1D 相位桥接与刚体光流小地图旋转模式判别。
@@ -189,7 +239,7 @@
 
 - **@Jas0nG**：EVO-CRNN 项目发起人，构建梯度模板锚点预处理、`v1` 模型与离线造标工程基线，参与 `v1.1` 评审与 `v2` 字符集收敛设计；在 `v2.1` 定位暗水印归一化根因、提出 `#` 模板动态锚定方案与微模型数字专精原则；在 `v2.2` 建议对比光流加 RANSAC 小地图帧间追踪，并提醒控制局内小文件落盘开销。
 - **@AugustHuangMX**：Evo 主仓 Owner，构建 Evo 识别架构与合规脱敏素材池体系。
-- **@Relogys**：打通素材池同步通道并参与脱敏素材池建设，负责 `v1.1`、`v2.0`、`v2.1`、`v2.2` 五域 78,383 标签与真实负样本数据工程、物理底噪抗色盲前端、纯 4D `ConvCTCv2` 零依赖推理、总结页门控、`stream/` 实时流式引擎以及 `replay/` 13 模块零 PyTorch 赛后全景复盘引擎落地。
+- **@Relogys**：打通素材池同步通道并参与脱敏素材池建设，负责 `v1.1`、`v2.0`、`v2.1`、`v2.2` 与 `v2.3-slim` 数据工程、物理底噪抗色盲前端、纯 4D `ConvCTCv2` 瘦身蒸馏与向量化解码、`stream/` 实时流式引擎以及 `replay/` 13 模块零 PyTorch 赛后全景复盘引擎落地。
 - **@jackliu1111**：指出总结页千位逗号与斜杠跨界面字符边界，以 300 份全分辨率端到端总结页测试集推动 `v2.1` 与 `v2.2` 冠军暗水印、滑入纯标签与不对称黑边专项加固；在 `v2.2` 指出局内 Ping 标点对小地图光流的局部遮挡边界，推动补充遮挡与毒圈叠加压测。
 - **@weeplies**：提供 Apex 游戏字形参考资源，支持字形结构分析与多界面扩展评估。
 - **Evo Tracker 社区贡献者**：感谢所有匿名向脱敏素材池贡献多比例、多语言与色盲配色游戏截图的玩家。

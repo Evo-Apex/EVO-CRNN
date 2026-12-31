@@ -435,7 +435,7 @@ class FightSegmenter:
 
 
 class StreamingHudPipeline:
-    """Co-ordinates InkMaskDiff + per-field dirty ConvCTCv2 batching + DPS tracking."""
+    """协同字墨差分门控 窄框分桶批推理 跨帧对数后验融合与交火追踪"""
 
     def __init__(
         self,
@@ -446,6 +446,10 @@ class StreamingHudPipeline:
         min_valid_prob: float | None = None,
         heartbeat_sec: float = 3.0,
         combat_hold_sec: float = 6.0,
+        auto_width_buckets: bool = True,
+        enable_logit_ema: bool = True,
+        ema_alpha: float = 0.60,
+        heartbeat_max_fields: int = 2,
     ) -> None:
         self.inferencer = inferencer
         self.hud_width = int(hud_width)
@@ -458,16 +462,129 @@ class StreamingHudPipeline:
         )
         self.heartbeat_sec = float(heartbeat_sec)
         self.combat_hold_sec = float(combat_hold_sec)
+        self.auto_width_buckets = bool(auto_width_buckets)
+        self.enable_logit_ema = bool(enable_logit_ema)
+        self.ema_alpha = float(np.clip(ema_alpha, 0.1, 1.0))
+        self.heartbeat_max_fields = int(heartbeat_max_fields)
         self.gate = InkMaskDiff()
         self.tracker = DamageStreamTracker()
         self.segmenter = FightSegmenter()
         self._last_heartbeat_t: float = -1e9
         self._last_change_t: float = -1e9
+        self._hb_cursor: int = 0
         self._cached_fields: dict[str, int | str | None] = {}
+        self._ema_state: dict[str, tuple[int, np.ndarray, float]] = {}
 
     def recommended_interval_sec(self, t_sec: float) -> float:
-        """Two-gear cadence hint: 5.0 Hz (0.20s) during active combat, 3.33 Hz (0.30s) cruise."""
+        """双档采样节律 交火期五赫兹 巡航期三点三赫兹"""
         return 0.20 if (t_sec - self._last_change_t) <= self.combat_hold_sec else 0.30
+
+    def _pick_heartbeat_fields(self, field_names: list[str]) -> set[str]:
+        if not field_names:
+            return set()
+        if self.heartbeat_max_fields <= 0 or self.heartbeat_max_fields >= len(field_names):
+            return set(field_names)
+        picked: set[str] = set()
+        n_f = len(field_names)
+        for offset in range(self.heartbeat_max_fields):
+            picked.add(field_names[(self._hb_cursor + offset) % n_f])
+        self._hb_cursor = (self._hb_cursor + self.heartbeat_max_fields) % n_f
+        return picked
+
+    def _infer_dirty_fields(
+        self,
+        dirty: list[str],
+        crops_by_field: dict[str, np.ndarray],
+        scores: dict[str, float],
+        prev_known: set[str],
+    ) -> dict[str, Any]:
+        """按宽度分桶批量推理脏字段 并在字墨未突变且边缘置信度时执行跨帧后验融合"""
+        has_raw = callable(getattr(self.inferencer, "infer_crops_v2_raw", None))
+        if not has_raw:
+            decs = self.inferencer.infer_crops_v2(
+                [crops_by_field[f] for f in dirty],
+                fields=dirty,
+                width=self.hud_width,
+                min_conf=self.min_conf,
+                min_valid_prob=self.min_valid_prob,
+            )
+            return dict(zip(dirty, decs))
+
+        from model.decode_v2 import decode_batch_v2, normalize_logits_to_tbc
+        from model.infer_onnx import select_width_bucket
+
+        use_buckets = self.auto_width_buckets and bool(getattr(self.inferencer, "dynamic_width", False))
+        in_h = int(getattr(self.inferencer, "input_height", 32))
+        charset = str(getattr(self.inferencer, "charset", "0123456789+-?:/"))
+
+        # 按裁片等比缩放宽度分桶 避免一至两位数窄框陪绑九十六宽输入
+        groups: dict[int, list[str]] = {}
+        for fname in dirty:
+            if use_buckets:
+                bw = select_width_bucket([crops_by_field[fname]], height=in_h, max_width=self.hud_width)
+            else:
+                bw = self.hud_width
+            groups.setdefault(bw, []).append(fname)
+
+        out_decs: dict[str, Any] = {}
+        stable_thresh = self.gate.trigger_thresh * 0.85
+        alpha = self.ema_alpha
+        beta = 1.0 - alpha
+
+        for bw, fnames in groups.items():
+            logits_raw, v_raw, used_w = self.inferencer.infer_crops_v2_raw(
+                [crops_by_field[f] for f in fnames],
+                width=bw,
+            )
+            tbc = normalize_logits_to_tbc(logits_raw).astype(np.float32, copy=False)
+            v_arr = (
+                np.asarray(v_raw, dtype=np.float32).reshape(-1)
+                if v_raw is not None
+                else np.full((len(fnames),), 8.0, dtype=np.float32)
+            )
+            cur_decs = decode_batch_v2(
+                tbc,
+                fields=fnames,
+                valid_logits=v_arr,
+                charset=charset,
+                min_conf=self.min_conf,
+                min_valid_prob=self.min_valid_prob,
+            )
+            for bi, (fname, cur_d) in enumerate(zip(fnames, cur_decs)):
+                cur_lg = tbc[:, bi, :]
+                cur_vl = float(v_arr[bi])
+                is_ink_stable = (fname in prev_known) and (scores.get(fname, 255.0) <= stable_thresh)
+                prev_ema = self._ema_state.get(fname)
+
+                if (not self.enable_logit_ema) or (not is_ink_stable):
+                    # 字墨突变或首次出现时立刻重置后验缓存 严防旧数字拖影
+                    self._ema_state[fname] = (used_w, cur_lg.copy(), cur_vl)
+                    out_decs[fname] = cur_d
+                    continue
+
+                if prev_ema is not None and prev_ema[0] == used_w and prev_ema[1].shape == cur_lg.shape:
+                    fused_lg = alpha * cur_lg + beta * prev_ema[1]
+                    fused_vl = alpha * cur_vl + beta * prev_ema[2]
+                    # 仅对边缘置信度或轻微噪点帧启用融合结果 极高置信清晰帧直接保持原判
+                    is_borderline = cur_d.rejected or (cur_d.confidence < 0.92)
+                    if is_borderline:
+                        fused_d = decode_batch_v2(
+                            fused_lg[:, None, :],
+                            fields=[fname],
+                            valid_logits=np.array([fused_vl], dtype=np.float32),
+                            charset=charset,
+                            min_conf=self.min_conf,
+                            min_valid_prob=self.min_valid_prob,
+                        )[0]
+                        if (not fused_d.rejected and cur_d.rejected) or (
+                            not fused_d.rejected and fused_d.confidence > cur_d.confidence
+                        ):
+                            cur_d = fused_d
+                    self._ema_state[fname] = (used_w, fused_lg, fused_vl)
+                else:
+                    self._ema_state[fname] = (used_w, cur_lg.copy(), cur_vl)
+                out_decs[fname] = cur_d
+        return out_decs
 
     def process_crops(
         self,
@@ -478,15 +595,16 @@ class StreamingHudPipeline:
         spectating: bool = False,
     ) -> tuple[dict[str, Any], list[StreamEvent]]:
         prev_known = set(self.gate._prev_masks.keys())
-        force_all = (t_sec - self._last_heartbeat_t) >= self.heartbeat_sec
-        pending = self.tracker.pending_fields() & set(crops_by_field.keys())
+        hb_due = (t_sec - self._last_heartbeat_t) >= self.heartbeat_sec
+        forced = self.tracker.pending_fields() & set(crops_by_field.keys())
+        if hb_due:
+            self._last_heartbeat_t = t_sec
+            forced = forced | self._pick_heartbeat_fields(list(crops_by_field.keys()))
         dirty, scores = self.gate.dirty_fields(
             crops_by_field,
-            force_all=force_all,
-            force_fields=pending,
+            force_all=False,
+            force_fields=forced,
         )
-        if force_all:
-            self._last_heartbeat_t = t_sec
 
         visual_change = any(
             scores.get(f, 0.0) > self.gate.trigger_thresh
@@ -494,20 +612,14 @@ class StreamingHudPipeline:
             if f in prev_known
         )
 
-        # Track fresh readings on this tick; rejected crops NEVER replay stale unconfirmed values.
+        # 本帧拒识字段严禁回放缓存中的未确认旧值
         tick_readings: dict[str, int | str | None] = {}
         if dirty:
-            decs = self.inferencer.infer_crops_v2(
-                [crops_by_field[f] for f in dirty],
-                fields=dirty,
-                width=self.hud_width,
-                min_conf=self.min_conf,
-                min_valid_prob=self.min_valid_prob,
-            )
-            for fname, d in zip(dirty, decs):
+            dec_map = self._infer_dirty_fields(dirty, crops_by_field, scores, prev_known)
+            for fname in dirty:
+                d = dec_map[fname]
                 if d.rejected:
                     tick_readings[fname] = None
-                    # Clear unconfirmed cached value so future ticks cannot replay a rejected spike
                     self._cached_fields.pop(fname, None)
                     continue
                 try:
@@ -517,11 +629,12 @@ class StreamingHudPipeline:
                 tick_readings[fname] = val
                 self._cached_fields[fname] = val
 
+        pending = self.tracker.pending_fields() & set(crops_by_field.keys())
+
         def _val_for(field_name: str) -> int | None:
             if field_name in tick_readings:
                 v = tick_readings[field_name]
                 return v if isinstance(v, int) else None
-            # Only reuse cached reading when field is NOT awaiting 2nd-tick confirmation
             if field_name in pending:
                 return None
             v = self._cached_fields.get(field_name)

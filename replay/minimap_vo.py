@@ -18,6 +18,7 @@ _YY, _XX = np.mgrid[0:VO_SIZE, 0:VO_SIZE]
 _RR = np.hypot(_XX - VO_CENTER, _YY - VO_CENTER)
 _ANG_DEG = np.degrees(np.arctan2(_YY - VO_CENTER, _XX - VO_CENTER))
 _RING_MASK = ((_RR >= 13.0) & (_RR <= 42.0)).astype(np.uint8) * 255
+_RING_MASK_BOOL = _RING_MASK > 0
 # 旋转模式屏蔽 12 点钟方向固定视锥两侧静态边缘射线 防止光流角点被视锥拖向零位移
 _CONE_EDGE_MASK = ((_ANG_DEG >= -136.0) & (_ANG_DEG <= -124.0)) | ((_ANG_DEG >= -56.0) & (_ANG_DEG <= -44.0))
 _RING_MASK_ROT = ((_RR >= 13.0) & (_RR <= 42.0) & (~_CONE_EDGE_MASK)).astype(np.uint8) * 255
@@ -107,7 +108,7 @@ def estimate_vo_step_lk_ransac(
     g2: np.ndarray,
     mask1: np.ndarray,
     *,
-    max_corners: int = 60,
+    max_corners: int = 45,
     fb_tol_px: float = 1.0,
     ransac_tol_px: float = 0.8,
     min_inliers: int = 6,
@@ -125,7 +126,7 @@ def estimate_vo_step_lk_ransac(
     if pts0 is None or len(pts0) < min_inliers:
         return False, 0.0, 0.0, 0, 0.0
 
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03)
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03)
     pts1, st, _ = cv2.calcOpticalFlowPyrLK(
         g1, g2, pts0, None, winSize=(13, 13), maxLevel=2, criteria=criteria
     )
@@ -175,14 +176,15 @@ def estimate_vo_step_rigid_lk(
     mask1: np.ndarray,
     *,
     pre_rot_cw_deg: float = 0.0,
-    max_corners: int = 80,
+    max_corners: int = 60,
     fb_tol_px: float = 1.0,
     ransac_tol_px: float = 0.8,
     min_inliers: int = 8,
     max_step_px: float = 14.0,
 ) -> tuple[bool, float, float, float, int, float]:
     """通过刚体二维光流与 RANSAC 联合估计旋转小地图机体步进与转角"""
-    pre_cw = float(pre_rot_cw_deg) if abs(pre_rot_cw_deg) > 6.0 else 0.0
+    # 转角超过四度才做双线性预旋正 避免小角度高频旋正模糊七二零低对比度角点
+    pre_cw = float(pre_rot_cw_deg) if abs(pre_rot_cw_deg) > 4.0 else 0.0
     g2_work = derotate_minimap_96(g2, pre_cw) if pre_cw != 0.0 else g2
 
     pts0 = cv2.goodFeaturesToTrack(
@@ -196,9 +198,9 @@ def estimate_vo_step_rigid_lk(
     if pts0 is None or len(pts0) < min_inliers:
         return False, 0.0, 0.0, 0.0, 0, 0.0
 
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03)
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03)
     pts1, st, _ = cv2.calcOpticalFlowPyrLK(
-        g1, g2_work, pts0, None, winSize=(15, 15), maxLevel=3, criteria=criteria
+        g1, g2_work, pts0, None, winSize=(15, 15), maxLevel=2, criteria=criteria
     )
     if pts1 is None or st is None:
         return False, 0.0, 0.0, 0.0, 0, 0.0
@@ -209,7 +211,7 @@ def estimate_vo_step_rigid_lk(
         return False, 0.0, 0.0, 0.0, len(good0), 0.0
 
     pts0_back, st_b, _ = cv2.calcOpticalFlowPyrLK(
-        g2_work, g1, good1.reshape(-1, 1, 2), None, winSize=(15, 15), maxLevel=3, criteria=criteria
+        g2_work, g1, good1.reshape(-1, 1, 2), None, winSize=(15, 15), maxLevel=2, criteria=criteria
     )
     if pts0_back is None or st_b is None:
         return False, 0.0, 0.0, 0.0, 0, 0.0
@@ -226,7 +228,7 @@ def estimate_vo_step_rigid_lk(
         good1 - VO_CENTER,
         method=cv2.RANSAC,
         ransacReprojThreshold=ransac_tol_px,
-        maxIters=500,
+        maxIters=60,
         confidence=0.99,
     )
     if mat is None or inl is None:
@@ -364,6 +366,8 @@ def estimate_trajectory_odometry(
     cum_y = 0.0
     prev_seg: int | None = None
     fused_heading: float | None = None
+    # 固定北静止门控锚定上次真实光流参考帧 杜绝慢走蠕动被连续清零产生累计漂移
+    ref_idx: int | None = None
 
     for i in range(n):
         t_cur = float(t_secs[i])
@@ -376,6 +380,7 @@ def estimate_trajectory_odometry(
             cum_y = 0.0
             prev_seg = seg_cur
             fused_heading = h_obs
+            ref_idx = i if (decoded[i] is not None and prepped_mask[i] is not None) else None
             if decoded[i] is None or (use_rotate and fused_heading is None):
                 steps.append(
                     VoStep(
@@ -423,6 +428,7 @@ def estimate_trajectory_odometry(
         if g1 is None or g2 is None or mask1 is None or dt <= 0.0 or dt > max_dt_sec:
             if h_obs is not None:
                 fused_heading = h_obs
+            ref_idx = i if (g2 is not None and prepped_mask[i] is not None) else None
             steps.append(
                 VoStep(
                     t=t_cur,
@@ -470,6 +476,7 @@ def estimate_trajectory_odometry(
                     max_step_px=rot_step_cap,
                 )
                 if ok_r:
+                    # 刚体光流平移量已旋回起点机体坐标系 故按起点朝向 h_prev 投回世界坐标
                     cur_h = h_obs if h_obs is not None else ((h_prev + dth_est) % 360.0)
                     rad = math.radians(h_prev)
                     dx_out = dx_b * math.cos(rad) - dy_b * math.sin(rad)
@@ -482,7 +489,7 @@ def estimate_trajectory_odometry(
                     if h_obs is not None:
                         fused_heading = h_obs
                     # 旋转模式 FFT 兜底要求更高峰旁瓣比并按时间间隔放宽滑索单步限幅
-                    g2_fft = derotate_minimap_96(g2, dth_prior) if (h_obs is not None and abs(dth_prior) > 6.0) else g2
+                    g2_fft = derotate_minimap_96(g2, dth_prior) if (h_obs is not None and abs(dth_prior) >= 0.5) else g2
                     _, mag2_fft = _build_mask_and_grad(g2_fft)
                     fx, fy, psr = estimate_vo_step_fft(get_grad(i - 1), mag2_fft)
                     fft_cap = min(max_step, max(8.0, 14.0 * max(dt, 0.5)))
@@ -498,36 +505,57 @@ def estimate_trajectory_odometry(
         else:
             if h_obs is not None:
                 fused_heading = h_obs
-            lk_ok, lx, ly, n_in, in_ratio = estimate_vo_step_lk_ransac(
-                g1, g2, mask1, min_inliers=min_lk_inliers
-            )
-            lk_step_ok = lk_ok and (float(np.hypot(lx, ly)) <= max_step)
+            # 固定北模式对照锚定参考帧做静止快速短路 未越阈保留参考帧 越阈直接计算累计步进消除慢走漏计
+            use_ref = ref_idx if (ref_idx is not None and (t_cur - float(t_secs[ref_idx])) <= min(max_dt_sec, 3.0)) else (i - 1)
+            g_ref = decoded[use_ref]
+            mask_ref = prepped_mask[use_ref]
+            if g_ref is None or mask_ref is None:
+                use_ref = i - 1
+                g_ref = g1
+                mask_ref = mask1
 
-            # 内点充足直接采纳高精度 LK 主路 边界内点数追加 2D FFT 交叉仲裁
-            if lk_step_ok and n_in >= 12:
-                dx_out, dy_out = lx, ly
-                method = "lk_ransac"
+            diff_ring = np.abs(g2[_RING_MASK_BOOL].astype(np.int16) - g_ref[_RING_MASK_BOOL].astype(np.int16))
+            # 用线性扫描占比等价替代七十五分位排序 消除每帧排序开销
+            if float((diff_ring <= 2).mean()) >= 0.75 and float(diff_ring.mean()) <= 1.8:
+                dx_out, dy_out = 0.0, 0.0
+                method = "stationary"
                 state = "locked"
-                conf = min(1.0, 0.65 + 0.35 * min(1.0, n_in / 35.0) * in_ratio)
+                conf = 0.96
+                n_in = 30
             else:
-                fx, fy, psr = estimate_vo_step_fft(get_grad(i - 1), get_grad(i))
-                fft_step_ok = (psr >= min_fft_psr) and (float(np.hypot(fx, fy)) <= max_step)
-                if lk_step_ok:
-                    if fft_step_ok and psr >= 18.0 and float(np.hypot(lx - fx, ly - fy)) > 3.5:
+                dt_ref = max(t_cur - float(t_secs[use_ref]), dt)
+                max_step_ref = max(6.0, float(max_speed_px_per_sec) * max(dt_ref, 0.25))
+                lk_ok, lx, ly, n_in, in_ratio = estimate_vo_step_lk_ransac(
+                    g_ref, g2, mask_ref, min_inliers=min_lk_inliers
+                )
+                lk_step_ok = lk_ok and (float(np.hypot(lx, ly)) <= max_step_ref)
+
+                # 内点充足直接采纳高精度 LK 主路 边界内点数追加 2D FFT 交叉仲裁
+                if lk_step_ok and n_in >= 12:
+                    dx_out, dy_out = lx, ly
+                    method = "lk_ransac"
+                    state = "locked"
+                    conf = min(1.0, 0.65 + 0.35 * min(1.0, n_in / 35.0) * in_ratio)
+                else:
+                    fx, fy, psr = estimate_vo_step_fft(get_grad(use_ref), get_grad(i))
+                    fft_step_ok = (psr >= min_fft_psr) and (float(np.hypot(fx, fy)) <= max_step_ref)
+                    if lk_step_ok:
+                        if fft_step_ok and psr >= 18.0 and float(np.hypot(lx - fx, ly - fy)) > 3.5:
+                            dx_out, dy_out = fx, fy
+                            method = "fft_fallback"
+                            state = "locked"
+                            conf = min(1.0, psr / 45.0)
+                        else:
+                            dx_out, dy_out = lx, ly
+                            method = "lk_ransac"
+                            state = "locked" if (n_in >= 8 or (fft_step_ok and float(np.hypot(lx - fx, ly - fy)) <= 2.0)) else "estimated"
+                            conf = min(1.0, 0.55 + 0.35 * min(1.0, n_in / 20.0))
+                    elif fft_step_ok:
                         dx_out, dy_out = fx, fy
                         method = "fft_fallback"
-                        state = "locked"
+                        state = "locked" if psr >= 14.0 else "estimated"
                         conf = min(1.0, psr / 45.0)
-                    else:
-                        dx_out, dy_out = lx, ly
-                        method = "lk_ransac"
-                        state = "locked" if (n_in >= 8 or (fft_step_ok and float(np.hypot(lx - fx, ly - fy)) <= 2.0)) else "estimated"
-                        conf = min(1.0, 0.55 + 0.35 * min(1.0, n_in / 20.0))
-                elif fft_step_ok:
-                    dx_out, dy_out = fx, fy
-                    method = "fft_fallback"
-                    state = "locked" if psr >= 14.0 else "estimated"
-                    conf = min(1.0, psr / 45.0)
+                ref_idx = i
 
         if dx_out is not None and dy_out is not None:
             cum_x += dx_out

@@ -189,6 +189,73 @@ class StreamingHudTests(unittest.TestCase):
         self.assertFalse(dec.grammar_ok)
         self.assertTrue(dec.rejected)
 
+    def test_streaming_width_bucket_and_logit_ema_rescue_with_instant_reset(self) -> None:
+        from model.charset import CHARSET_V2
+
+        cs = CHARSET_V2
+        c1 = cs.index("1") + 1
+        c6 = cs.index("6") + 1
+        c5 = cs.index("5") + 1
+        c9 = cs.index("9") + 1
+
+        def _make_logits(digits: list[int], peak: float, noise: float = 0.0, t_len: int = 16) -> np.ndarray:
+            arr = np.full((1, len(cs) + 1, 1, t_len), -3.0, dtype=np.float32)
+            arr[0, 0, 0, :] = 2.0
+            for k, d in enumerate(digits):
+                pos = 2 + k * 3
+                arr[0, 0, 0, pos] = -1.0
+                arr[0, d, 0, pos] = peak
+                if noise != 0.0:
+                    arr[0, c9, 0, pos] = peak - noise
+            return arr
+
+        class _FakeRawInf:
+            meta = {"calibrated_thresholds": {"min_conf": 0.85, "min_valid_prob": 0.60}}
+            dynamic_width = True
+            input_height = 32
+            charset = cs
+
+            def __init__(self) -> None:
+                self.seen_widths: list[int] = []
+                self.step = 0
+                # 帧 0 清晰 165 帧 1 噪声边缘 165 单帧低于门限但跨帧融合救回 帧 2 真实字墨突变 195 立即重置无拖影
+                self.raw_seq = [
+                    (_make_logits([c1, c6, c5], peak=6.0), np.array([5.0], dtype=np.float32)),
+                    (_make_logits([c1, c6, c5], peak=2.0, noise=0.9), np.array([1.2], dtype=np.float32)),
+                    (_make_logits([c1, c9, c5], peak=5.5), np.array([4.5], dtype=np.float32)),
+                ]
+
+            def infer_crops_v2_raw(self, crops, *, width=None):
+                self.seen_widths.append(int(width or 96))
+                lg, vl = self.raw_seq[min(self.step, len(self.raw_seq) - 1)]
+                self.step += 1
+                return lg, vl, int(width or 96)
+
+        inf = _FakeRawInf()
+        pipe = StreamingHudPipeline(
+            inf,
+            hud_width=96,
+            heartbeat_sec=2.0,
+            auto_width_buckets=True,
+            enable_logit_ema=True,
+            ema_alpha=0.60,
+        )
+        crop_a = np.full((32, 48, 3), 45, dtype=np.uint8)
+        cv2.putText(crop_a, "165", (4, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (240, 240, 240), 2)
+        crop_b = np.full((32, 48, 3), 45, dtype=np.uint8)
+        cv2.putText(crop_b, "195", (4, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (240, 240, 240), 2)
+
+        # 帧 0 首次推理 48 像素裁片应落入六十四宽桶并产生临时读数 165
+        pipe.process_crops(1.0, {"damage": crop_a})
+        self.assertEqual(inf.seen_widths[-1], 64)
+        # 帧 1 同图二次确认虽然单帧置信低于门限但跨帧对数融合后稳定确认 165
+        pipe.process_crops(1.3, {"damage": crop_a})
+        self.assertEqual(pipe.tracker.damage_committed, 165)
+        # 帧 2 字墨真实突变为 195 必须立即清空旧缓存并发出临时读数 195
+        _, evs = pipe.process_crops(1.6, {"damage": crop_b})
+        self.assertIn("damage.provisional", [e.kind for e in evs])
+        self.assertEqual(evs[0].payload["damage"], 195)
+
 
 if __name__ == "__main__":
     unittest.main()

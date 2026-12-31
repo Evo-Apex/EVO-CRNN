@@ -194,6 +194,42 @@ def _refine_minimap_1024(
     return best
 
 
+def _refine_minimap_1024_gray(
+    mm_96: np.ndarray,
+    pyr: MapAtlasPyramid,
+    nx: float,
+    ny: float,
+    sz4k: float,
+    *,
+    pad_1k: int = 4,
+    circular_outer: bool = False,
+) -> tuple[float, float, float]:
+    """在单通道一零二四亮度图上执行极小窗口亚像素精修 耗时约零点五毫秒"""
+    sz1k = max(56, min(320, int(round(sz4k / 4.0))))
+    cx1k_est = nx * 1024.0
+    cy1k_est = ny * 1024.0
+    x0 = max(0, int(round(cx1k_est - sz1k / 2.0 - pad_1k)))
+    y0 = max(0, int(round(cy1k_est - sz1k / 2.0 - pad_1k)))
+    x1 = min(1024, int(round(cx1k_est + sz1k / 2.0 + pad_1k)))
+    y1 = min(1024, int(round(cy1k_est + sz1k / 2.0 + pad_1k)))
+    roi = pyr.gray_1024[y0:y1, x0:x1]
+    if roi.shape[0] <= sz1k + 1 or roi.shape[1] <= sz1k + 1:
+        return 0.0, nx, ny
+    # 先在彩色小地图构建地形掩码以剔除高饱和图标与毒雾 再转单通道亮度微调避免九次彩色傅里叶开销
+    m_nat = _build_terrain_mask(mm_96, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
+    mm_g = cv2.cvtColor(mm_96, cv2.COLOR_BGR2GRAY).astype(np.float32) if mm_96.ndim == 3 else mm_96.astype(np.float32)
+    mm_r, mask = _resize_with_native_mask(mm_g, m_nat, sz1k, sz1k)
+    geom_area = float(_static_geom_mask(sz1k, circular_outer=circular_outer).sum())
+    if float(mask.sum()) < max(160.0, 0.22 * geom_area):
+        return 0.0, nx, ny
+    ncc_map = _masked_ncc_map(roi, mm_r, mask)
+    if ncc_map is None:
+        return 0.0, nx, ny
+    _, mv, _, ml = cv2.minMaxLoc(ncc_map)
+    lcx, lcy = _subpixel_peak(ncc_map, int(ml[0]), int(ml[1]), sz1k, sz1k)
+    return float(mv), (x0 + lcx) / 1024.0, (y0 + lcy) / 1024.0
+
+
 def _prune_outlier_anchors(
     anchors: Sequence[MapAnchor],
     vo_steps: Sequence[VoStep],
@@ -495,6 +531,7 @@ def register_vo_mosaic_to_map(
                 kf_cands.append((idx, mm, is_bgr, cands))
 
         accepted_global: dict[int, MapAnchor] = {}
+        rot_bias_deg = 0.0
         # 先注入本段外部 M 键硬锚点作为初始种子
         for sa in seeds_by_seg.get(seg_id, []):
             if sa.frame_idx is not None:
@@ -564,6 +601,15 @@ def register_vo_mosaic_to_map(
                 best_chain.reverse()
 
             if len(best_chain) >= 2:
+                # 统计旋转链胜出锚点相对外部朝向的中位常偏角 供后续局部加密跳过冗余角度遍历
+                if use_rot and len(best_chain) >= 5:
+                    chain_diffs = [
+                        circular_diff_deg(cand[4], eff_headings[idx])
+                        for idx, cand, _, _ in best_chain
+                        if eff_headings[idx] is not None
+                    ]
+                    if len(chain_diffs) >= 5:
+                        rot_bias_deg = float(np.clip(np.median(chain_diffs), -6.0, 6.0))
                 for idx, cand, mm, is_bgr in sorted(best_chain, key=lambda r: r[0]):
                     if idx in accepted_global and accepted_global[idx].source == "fullmap_m":
                         continue
@@ -738,6 +784,7 @@ def register_vo_mosaic_to_map(
             sz_list = [a.sz4k for a in accepted_global.values() if a.sz4k is not None and a.sz4k > 200.0]
             med_sz4k = float(np.median(sz_list)) if sz_list else default_sz4k
             base_s5 = max(32, int(round(med_sz4k / 8.0)))
+            primary_s5_list = sorted({max(32, int(round(s / 8.0))) for s in tiers_4k[:3]})
             late_s5_list = sorted({max(32, int(round(s / 8.0))) for s in late_tiers_4k})
 
             def _try_local_anchor(idx_c: int, ref_a: MapAnchor) -> MapAnchor | None:
@@ -758,10 +805,11 @@ def register_vo_mosaic_to_map(
                     return None
 
                 ref_s5 = max(32, int(round(ref_sz / 8.0)))
-                ang_offsets = (0.0, -5.0, 5.0) if use_rot else (0.0,)
                 best_loc = (0.0, pred_nx, pred_ny, ref_sz)
                 pad_loc = 20 if use_rot else 16
-                for d_ang in ang_offsets:
+                # 旋转模式优先单测全局中位偏角 仅当得分偏低时才补测正负五度减少三分之二冗余匹配
+                ang_primary = (rot_bias_deg,) if use_rot else (0.0,)
+                for d_ang in ang_primary:
                     mm_use = _derotate_any_96(mm, float((hdg_c + d_ang) % 360.0)) if (use_rot and hdg_c is not None) else mm
                     cand = _refine_minimap_512(
                         mm_use,
@@ -776,13 +824,30 @@ def register_vo_mosaic_to_map(
                     )
                     if cand[0] > best_loc[0]:
                         best_loc = cand
-                    if best_loc[0] >= 0.58:
-                        break
+                if use_rot and hdg_c is not None and best_loc[0] < 0.50:
+                    for d_ang in (rot_bias_deg - 5.0, rot_bias_deg + 5.0):
+                        mm_use = _derotate_any_96(mm, float((hdg_c + d_ang) % 360.0))
+                        cand = _refine_minimap_512(
+                            mm_use,
+                            is_bgr,
+                            pyr,
+                            pred_nx * 512.0,
+                            pred_ny * 512.0,
+                            ref_s5,
+                            pad_512=pad_loc,
+                            sweep_scale=False,
+                            circular_outer=use_rot,
+                        )
+                        if cand[0] > best_loc[0]:
+                            best_loc = cand
+                        if best_loc[0] >= 0.58:
+                            break
 
                 t_rel_c = (t_c - seg_t0) / seg_span_t
-                if best_loc[0] < (0.66 if t_rel_c >= 0.50 else 0.52):
-                    mm_0 = _derotate_any_96(mm, float(hdg_c)) if (use_rot and hdg_c is not None) else mm
-                    cand_s5_list = [base_s5]
+                if best_loc[0] < (0.60 if t_rel_c >= 0.50 else 0.48):
+                    mm_0 = _derotate_any_96(mm, float((hdg_c + rot_bias_deg) % 360.0)) if (use_rot and hdg_c is not None) else mm
+                    # 补齐小于等于当前视野的常规过渡档 避免后期缩圈漏档且不向大视野逆向浪费算力
+                    cand_s5_list = [base_s5] + [s5 for s5 in primary_s5_list if s5 <= ref_s5 + 4]
                     if t_rel_c >= 0.48 or ref_sz < 560.0 or seg_span_t < 180.0:
                         cand_s5_list.extend(late_s5_list)
                     for s5 in sorted(set(cand_s5_list)):
@@ -855,7 +920,44 @@ def register_vo_mosaic_to_map(
         if len(clean_seg) == 1 and clean_seg[0].source != "fullmap_m" and clean_seg[0].conf < 0.62:
             clean_seg = []
         clean_seg = _smooth_anchor_scales(clean_seg)
-        final_anchors.extend(clean_seg)
+        # 仅对终筛高质与彩色留存锚点执行单通道一零二四极小窗微精修 跳过旋转低分灰度模糊帧
+        refined_seg: list[MapAnchor] = []
+        for a in clean_seg:
+            if (
+                a.source not in ("fullmap_m", "minimap_grad")
+                and a.conf >= 0.58
+                and a.frame_idx is not None
+                and a.sz4k is not None
+                and a.sz4k > 240.0
+                and ((not use_rot) or _is_color_frame_fast(frames_96[a.frame_idx]))
+            ):
+                mm_f, _ = _decode_minimap_keep_mode(frames_96[a.frame_idx])
+                if mm_f is not None:
+                    hdg_f = eff_headings[a.frame_idx] if use_rot else None
+                    if (not use_rot) or hdg_f is not None:
+                        mm_1k = _derotate_any_96(mm_f, float((hdg_f + rot_bias_deg) % 360.0)) if (use_rot and hdg_f is not None) else mm_f
+                        c1k, nx1k, ny1k = _refine_minimap_1024_gray(
+                            mm_1k,
+                            pyr,
+                            a.xy[0],
+                            a.xy[1],
+                            float(a.sz4k),
+                            pad_1k=4,
+                            circular_outer=use_rot,
+                        )
+                        if c1k >= 0.50 and math.hypot(nx1k - a.xy[0], ny1k - a.xy[1]) <= (4.0 / 1024.0):
+                            a = MapAnchor(
+                                t=a.t,
+                                segment_id=a.segment_id,
+                                xy=(round(nx1k, 5), round(ny1k, 5)),
+                                conf=a.conf,
+                                source=a.source,
+                                frame_idx=a.frame_idx,
+                                sz4k=a.sz4k,
+                                safe_zone=a.safe_zone,
+                            )
+            refined_seg.append(a)
+        final_anchors.extend(refined_seg)
 
     final_anchors.sort(key=lambda a: (a.segment_id, a.t))
     return final_anchors

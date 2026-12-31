@@ -137,6 +137,7 @@ def crop_bgr_to_tensor(
     width: int = 96,
     input_mode: str = "2ch_aligned",
     augment_shift: bool = False,
+    shift_xy: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Convert a BGR HUD field crop into a normalized float32 tensor [C, H, W].
 
@@ -162,7 +163,18 @@ def crop_bgr_to_tensor(
             canvas[:, :new_w, :] = small
         else:
             canvas = small
-        if augment_shift:
+        if shift_xy is not None:
+            dx, dy = float(shift_xy[0]), float(shift_xy[1])
+            matrix = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+            canvas = cv2.warpAffine(
+                canvas,
+                matrix,
+                (width, height),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0),
+            )
+        elif augment_shift:
             dx = random.uniform(-2.0, 2.0)
             dy = random.uniform(-1.5, 1.5)
             matrix = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
@@ -179,7 +191,9 @@ def crop_bgr_to_tensor(
     planes = extract_planes(bgr, input_mode)
 
     shared_matrix = None
-    if augment_shift and input_mode != "2ch_orig":
+    if shift_xy is not None:
+        shared_matrix = np.float32([[1.0, 0.0, float(shift_xy[0])], [0.0, 1.0, float(shift_xy[1])]])
+    elif augment_shift and input_mode != "2ch_orig":
         dx = random.uniform(-2.0, 2.0)
         dy = random.uniform(-1.5, 1.5)
         shared_matrix = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
@@ -212,7 +226,7 @@ def crop_bgr_to_tensor(
             lo, hi = np.percentile(x, 2), np.percentile(x, 98)
             normalized = np.clip((x - lo) / max(float(hi - lo), 0.1), 0.0, 1.0).astype(np.float32)
 
-        if augment_shift:
+        if augment_shift or shared_matrix is not None:
             if shared_matrix is not None:
                 matrix = shared_matrix
             else:

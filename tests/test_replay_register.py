@@ -408,6 +408,46 @@ class TestReplayRegister(unittest.TestCase):
         anc_blank = register_vo_mosaic_to_map(blank_fog, vo_blank, pyr, ed_cal, minimap_rotate=False, max_anchors=6)
         self.assertEqual(len(anc_blank), 0)
 
+    def test_stationary_ref_anchored_zero_creep_and_35s_edge_extrapolation_cap(self) -> None:
+        atlas = _make_synthetic_atlas(1024, seed=707)
+        we_cal = resolve_map_calib(load_map_calibration(), "worlds_edge")
+        span_norm = 830.0 / 4096.0
+        # 前四帧完全静止触发参考帧短路 后二十帧每步亚像素慢移累计位移不得漏计
+        pts = [(0.45, 0.45)] * 4 + [(0.45 + 0.00055 * k, 0.45) for k in range(1, 21)]
+        frs = [cv2.cvtColor(_render_synthetic_minimap(atlas, x, y, span_norm, rotate=False), cv2.COLOR_BGR2GRAY) for x, y in pts]
+        ts = [float(i * 0.5) for i in range(len(pts))]
+        vo = estimate_trajectory_odometry(frs, ts, [0] * len(pts), minimap_rotate=False)
+        self.assertTrue(any(s.method == "stationary" for s in vo[1:4]))
+        expected_px = (pts[-1][0] - pts[0][0]) * 4096.0 * 96.0 / 830.0
+        self.assertAlmostEqual(vo[-1].cum_x_px, expected_px, delta=1.5)
+
+        # 验证首尾开环无锚外推超过三十五秒即诚实截断置 lost 绝不长距发散
+        vo_long = [
+            VoStep(
+                t=float(i * 10.0),
+                segment_id=0,
+                dx_px=0.0 if i == 0 else 2.0,
+                dy_px=0.0,
+                cum_x_px=float(i * 2.0),
+                cum_y_px=0.0,
+                method="init" if i == 0 else "lk_ransac",
+                state="init" if i == 0 else "locked",
+                confidence=0.95,
+                inliers=24,
+                psr=12.0,
+                dt=0.0 if i == 0 else 10.0,
+            )
+            for i in range(12)
+        ]
+        mid_anc = [MapAnchor(t=60.0, segment_id=0, xy=(0.50, 0.50), conf=0.90, source="minimap_global", frame_idx=6, sz4k=830.0)]
+        trk = fuse_vo_and_anchors(vo_long, mid_anc, we_cal)
+        self.assertEqual(trk[0].minimap_state, "lost")
+        self.assertIsNone(trk[0].minimap_xy)
+        self.assertIsNotNone(trk[4].minimap_xy)
+        self.assertIsNotNone(trk[8].minimap_xy)
+        self.assertEqual(trk[11].minimap_state, "lost")
+        self.assertIsNone(trk[11].minimap_xy)
+
 
 if __name__ == "__main__":
     unittest.main()

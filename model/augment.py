@@ -173,8 +173,43 @@ def make_synthetic_negative_bgr(image_bgr: np.ndarray, kind: str) -> np.ndarray:
         out += np.random.normal(0.0, 4.0, size=(h, w, 3))
         return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
-    # kind == "clipped": catastrophic (>62% vertical cut) OR truly invisible alpha fade
-    if random.random() < 0.70:
+    # 截断与极低透明度过渡负样本 覆盖横劈半截字 竖向滑入裁切与不可读极淡残影
+    mode_c = random.random()
+    if mode_c < 0.35 and w >= 16:
+        # 横向边缘劈字 基于边框色差定位真实字墨跨度 确保至少裁掉近半字形绝不误伤完整字
+        bh = min(2, max(1, h // 6))
+        border_px = np.concatenate(
+            [image_bgr[:bh, :, :].reshape(-1, 3), image_bgr[h - bh :, :, :].reshape(-1, 3)],
+            axis=0,
+        )
+        bg_f = np.median(border_px, axis=0).astype(np.float32)
+        bg_u8 = np.clip(bg_f, 0.0, 255.0).astype(np.uint8)
+        dist = np.sqrt(np.mean((image_bgr.astype(np.float32) - bg_f) ** 2, axis=2))
+        col_max = dist.max(axis=0)
+        peak_d = float(col_max.max()) if col_max.size else 0.0
+        ink_cols = np.where(col_max >= max(24.0, peak_d * 0.38))[0]
+        if ink_cols.size >= 8:
+            x0, x1 = int(ink_cols[0]), int(ink_cols[-1])
+            ink_w = x1 - x0 + 1
+            keep_w = max(3, int(round(ink_w * random.uniform(0.30, 0.54))))
+            canvas = np.broadcast_to(bg_u8, (h, w, 3)).copy()
+            if random.random() < 0.55:
+                # 右边缘半截劈字 模拟结算面板横滑时字符贴右框被截断
+                src_x0 = x0
+                src_x1 = min(w, x0 + keep_w)
+                seg_w = src_x1 - src_x0
+                if seg_w >= 3:
+                    canvas[:, w - seg_w :, :] = image_bgr[:, src_x0:src_x1, :]
+                    return canvas
+            else:
+                # 左边缘半截劈字 模拟字符贴左框仅留后半笔画
+                src_x1 = x1 + 1
+                src_x0 = max(0, src_x1 - keep_w)
+                seg_w = src_x1 - src_x0
+                if seg_w >= 3:
+                    canvas[:, :seg_w, :] = image_bgr[:, src_x0:src_x1, :]
+                    return canvas
+    if mode_c < 0.80:
         frac = random.uniform(0.62, 0.78)
         shift_y = int(round(h * frac)) * random.choice((-1, 1))
         bg = np.median(image_bgr[:2, :, :].reshape(-1, 3), axis=0).astype(np.uint8)
@@ -184,7 +219,7 @@ def make_synthetic_negative_bgr(image_bgr: np.ndarray, kind: str) -> np.ndarray:
         elif shift_y < 0 and -shift_y < h:
             canvas[: h + shift_y, :, :] = image_bgr[-shift_y:, :, :]
         return canvas
-    # Ultra-low alpha fade-in (truly human-unreadable)
+    # 极低透明度淡入残影 仅保留微弱不可读字迹
     bg = np.median(image_bgr[:2, :, :].reshape(-1, 3), axis=0).astype(np.float32)
     alpha = random.uniform(0.02, 0.06)
     out = bg[None, None, :] * (1.0 - alpha) + image_bgr.astype(np.float32) * alpha

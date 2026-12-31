@@ -74,7 +74,7 @@ class TestReplayFullmap(unittest.TestCase):
         self.assertEqual(resolve_map_calib(doc, "olympus__uh_winter")["map_slug"], "olympus")
         self.assertEqual(resolve_map_calib(doc, "诸王峡谷")["map_slug"], "kings_canyon")
 
-        for slug in ("worlds_edge", "olympus", "storm_point"):
+        for slug in ("worlds_edge", "olympus", "storm_point", "broken_moon", "e_district"):
             entry = resolve_map_calib(doc, slug)
             known = get_known_ring_radii_norm(entry)
             self.assertEqual(sorted(known.keys()), [1, 2, 3, 4, 5])
@@ -82,12 +82,11 @@ class TestReplayFullmap(unittest.TestCase):
             self.assertGreater(known[2], known[3])
             self.assertGreater(known[3], known[4])
             self.assertGreater(known[4], known[5])
-        # 验证残月电力区域与诸王峡谷未实测首圈半径保持诚实空值且二至五圈半径完整
-        for slug in ("broken_moon", "e_district", "kings_canyon"):
-            entry = resolve_map_calib(doc, slug)
-            self.assertIsNone(get_ring_radius_norm(entry, 1))
-            self.assertIsNotNone(get_ring_radius_norm(entry, 2))
-            self.assertEqual(sorted(get_known_ring_radii_norm(entry).keys()), [2, 3, 4, 5])
+        # 验证诸王峡谷未实测首圈半径保持诚实空值且二至五圈半径完整
+        entry_kc = resolve_map_calib(doc, "kings_canyon")
+        self.assertIsNone(get_ring_radius_norm(entry_kc, 1))
+        self.assertIsNotNone(get_ring_radius_norm(entry_kc, 2))
+        self.assertEqual(sorted(get_known_ring_radii_norm(entry_kc).keys()), [2, 3, 4, 5])
 
     def test_is_fullmap_open_and_crop_512(self) -> None:
         h, w = 720, 1280

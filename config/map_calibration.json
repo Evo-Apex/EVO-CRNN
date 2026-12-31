@@ -117,9 +117,9 @@
       "minimap_sz4k_tiers": [696, 872, 968],
       "minimap_late_ring_sz4k_tiers": [400, 536],
       "minimap_m_per_px96": 4.845,
-      "ring_radii_units": {"1": null, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
-      "ring_radii_norm": {"1": null, "2": 0.151135, "3": 0.093006, "4": 0.046503, "5": 0.023251, "6": 0.0},
-      "ring_radii_source": "standard_r2_r6_r1_unverified",
+      "ring_radii_units": {"1": 28500.0, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": 0.331334, "2": 0.151135, "3": 0.093006, "4": 0.046503, "5": 0.023251, "6": 0.0},
+      "ring_radii_source": "mmap_4k_verified_r1_standard_r2_r6",
       "variants": [
         {"slug": "broken_moon__uh", "map_code": "mp_rr_divided_moon_mu1_uh", "label": "event"}
       ],
@@ -146,9 +146,9 @@
       "minimap_sz4k_tiers": [696, 872, 968],
       "minimap_late_ring_sz4k_tiers": [400, 536],
       "minimap_m_per_px96": 4.845,
-      "ring_radii_units": {"1": null, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
-      "ring_radii_norm": {"1": null, "2": 0.151135, "3": 0.093006, "4": 0.046503, "5": 0.023251, "6": 0.0},
-      "ring_radii_source": "standard_r2_r6_r1_unverified",
+      "ring_radii_units": {"1": 26500.0, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": 0.308082, "2": 0.151135, "3": 0.093006, "4": 0.046503, "5": 0.023251, "6": 0.0},
+      "ring_radii_source": "mmap_4k_verified_r1_standard_r2_r6",
       "variants": [
         {"slug": "e_district__night", "map_code": "mp_rr_district_mu1_night", "label": "night"},
         {"slug": "e_district__uh", "map_code": "mp_rr_district_mu1_uh", "label": "event"}
