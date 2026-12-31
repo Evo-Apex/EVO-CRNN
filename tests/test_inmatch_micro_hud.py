@@ -213,6 +213,12 @@ class TestInMatchMicroHud(unittest.TestCase):
         self.assertIn("squad_spread", kinds)
         self.assertIn("outside_safe_zone", kinds)
 
+        # 验证旋转圆形小地图外圈贴边队友点在半径 36 像素处被诚实标为越界贴边
+        mm_rot = np.full((96, 96, 3), (32, 36, 34), dtype=np.uint8)
+        cv2.circle(mm_rot, (int(round(47.5 + 36.5)), 48), 2, (165, 195, 45), -1)
+        rot_blobs = extract_minimap_teammate_blobs_96(mm_rot, is_rot=True)
+        self.assertTrue(any(bl.clamped for bl in rot_blobs))
+
 
 if __name__ == "__main__":
     unittest.main()

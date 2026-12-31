@@ -705,6 +705,62 @@ class TestMapRegister(unittest.TestCase):
         self.assertEqual([w.round_idx for w in wins], [1, 2])
         self.assertGreaterEqual(wins[1].t_start, 89.0)
 
+    def test_redeploy_break_recovery_and_sibling_variant_auto_map_id(self) -> None:
+        calib_doc = load_map_calibration()
+        we_cal = resolve_map_calib(calib_doc, "worlds_edge")
+        n = 14
+        ts = [float(i * 10.0) for i in range(n)]
+        s_px = 4096.0 * 96.0 / 830.0
+        # 模拟第 7 步后乘坐跳伞塔瞬移 160 米而里程计丢位移 后续三锚点应重连且单点假峰仍被拒
+        gt_xy = [(0.30 + 0.01 * i, 0.45) if i < 7 else (0.37 + 0.08 + 0.01 * (i - 7), 0.45) for i in range(n)]
+        vo = [
+            VoStep(
+                t=ts[i],
+                segment_id=0,
+                dx_px=0.0,
+                dy_px=0.0,
+                cum_x_px=(0.01 * i) * s_px,
+                cum_y_px=0.0,
+                confidence=0.95,
+                inliers=26,
+                psr=14.0,
+                dt=10.0,
+                method="lk_ransac",
+                state="locked",
+            )
+            for i in range(n)
+        ]
+        ancs = [
+            MapAnchor(t=ts[0], segment_id=0, xy=gt_xy[0], conf=0.84, source="minimap_global", frame_idx=0, sz4k=830.0),
+            MapAnchor(t=ts[3], segment_id=0, xy=gt_xy[3], conf=0.84, source="minimap_local", frame_idx=3, sz4k=830.0),
+            MapAnchor(t=ts[6], segment_id=0, xy=gt_xy[6], conf=0.84, source="minimap_local", frame_idx=6, sz4k=830.0),
+            MapAnchor(t=ts[8], segment_id=0, xy=gt_xy[8], conf=0.86, source="minimap_global", frame_idx=8, sz4k=512.0),
+            MapAnchor(t=ts[10], segment_id=0, xy=gt_xy[10], conf=0.88, source="minimap_global", frame_idx=10, sz4k=512.0),
+            MapAnchor(t=ts[13], segment_id=0, xy=gt_xy[13], conf=0.88, source="minimap_global", frame_idx=13, sz4k=512.0),
+        ]
+        trk = fuse_vo_and_anchors(vo, ancs, we_cal)
+        tail_errs = [math.hypot(trk[i].minimap_xy[0] - gt_xy[i][0], trk[i].minimap_xy[1] - gt_xy[i][1]) for i in (8, 10, 13)]
+        self.assertLess(max(tail_errs), 0.008)
+
+        # 验证跨图盲认同时包含同图变体时不互相抵消领先裕度
+        atlas_bm = _make_synthetic_atlas(1024, seed=404)
+        atlas_we = _make_synthetic_atlas(1024, seed=505)
+        atlas_bm_uh = np.clip(atlas_bm.astype(np.int16) + 3, 0, 255).astype(np.uint8)
+        cands = {
+            "broken_moon": MapAtlasPyramid.from_image(atlas_bm),
+            "broken_moon__uh": MapAtlasPyramid.from_image(atlas_bm_uh),
+            "worlds_edge": MapAtlasPyramid.from_image(atlas_we),
+        }
+        span_norm_t0 = 696.0 / 4096.0
+        pts_bm = [(0.32 + 0.02 * i, 0.42 + 0.01 * i) for i in range(8)]
+        frs_bm = [_render_synthetic_minimap(atlas_bm, nx, ny, span_norm_t0, rotate=False) for nx, ny in pts_bm]
+        vo_bm = estimate_trajectory_odometry(frs_bm, [float(i * 4.0) for i in range(8)], [0] * 8, minimap_rotate=False)
+        pred_slug, pred_sc = identify_map_from_minimap(frs_bm, vo_bm, cands, calib_doc, max_keyframes=6)
+        self.assertIsNotNone(pred_slug)
+        assert pred_slug is not None
+        self.assertEqual(pred_slug.split("__", 1)[0], "broken_moon")
+        self.assertGreater(pred_sc, 0.45)
+
 
 if __name__ == "__main__":
     unittest.main()

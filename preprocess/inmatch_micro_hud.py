@@ -472,7 +472,7 @@ def extract_minimap_teammate_blobs_96(
             cx48, cy48 = float(x), float(y)
         dx = (cx48 + 0.5) * 2.0 - 47.5
         dy = (cy48 + 0.5) * 2.0 - 47.5
-        clamped = (abs(dx) >= 40.5 or abs(dy) >= 40.5) if (not is_rot) else (math.hypot(dx, dy) >= 39.5)
+        clamped = (abs(dx) >= 40.5 or abs(dy) >= 40.5) if (not is_rot) else (math.hypot(dx, dy) >= 35.0)
         out.append(
             MinimapBlob(
                 dx_px=round(dx, 1),

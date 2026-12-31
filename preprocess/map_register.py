@@ -1609,13 +1609,19 @@ def _prune_outlier_anchors(
                 scale_unc = math.hypot(dvx, dvy) * s_half_span
                 dt_lost = max(0.0, float(pref[aj.frame_idx] - pref[ai.frame_idx]))
                 err = math.hypot((aj.xy[0] - ai.xy[0]) - dvo_x, (aj.xy[1] - ai.xy[1]) - dvo_y)
-                # 失锁时间放宽不确定度并封顶防止跨区弱峰混入 长失锁桥接要求更高置信度
+                # 失锁时间放宽不确定度并封顶防止跨区弱峰混入 跳伞塔或重力炮位移允许高惩罚重连
                 tol = min(0.14, max(0.028, 0.36 * dvo_mag + scale_unc + 0.0038 * dt_lost + 0.00014 * dt))
+                break_pen = 0.0
                 if err > tol:
+                    if aj.conf >= 0.68 and dt >= 6.0 and d_map <= 0.25:
+                        break_pen = 1.18
+                    else:
+                        continue
+                elif err > 0.055 and min(ai.conf, aj.conf) < 0.50:
                     continue
-                if err > 0.055 and min(ai.conf, aj.conf) < 0.50:
-                    continue
-            cand = dp[i] + w_j
+            else:
+                break_pen = 0.0
+            cand = dp[i] + w_j - break_pen
             if cand > dp[j]:
                 dp[j] = cand
                 parent[j] = i
@@ -1786,7 +1792,7 @@ def register_vo_mosaic_to_map(
             )
             t_rel = (float(vo_steps[idx].t) - seg_t0) / seg_span_t
             allow_late = t_rel >= 0.48 or seg_span_t < 180.0
-            if allow_late and (not cands or cands[0][0] < 0.46):
+            if allow_late and (not cands or cands[0][0] < 0.72):
                 late_cands = _match_minimap_global_256(
                     mm,
                     is_bgr,
@@ -1848,11 +1854,17 @@ def register_vo_mosaic_to_map(
                         dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
                         err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
                         tol = min(72.0, max(16.0, 0.34 * dvo_mag + scale_unc + 1.8 * dt_lost + 0.04 * dt_ij))
+                        c_eff = min(float(cb[0]), 1.0)
                         if err > tol:
+                            # 允许高惩罚飞塔或重力炮重连边 单点假峰收益为负无法接入 双点以上真链自动续接
+                            if cb[0] >= 0.68 and dt_ij >= 6.0 and d_map512 <= 125.0:
+                                edge_gain = c_eff - 1.15
+                            else:
+                                continue
+                        elif err > 28.0 and min(ca[0], cb[0]) < 0.50:
                             continue
-                        if err > 28.0 and min(ca[0], cb[0]) < 0.50:
-                            continue
-                        edge_gain = cb[0] * (1.0 - 0.30 * (err / tol))
+                        else:
+                            edge_gain = c_eff * (1.0 - 0.30 * (err / tol))
                         cand_sc = dp_sc[i] + edge_gain
                         if cand_sc > dp_sc[j]:
                             dp_sc[j] = cand_sc
@@ -1919,6 +1931,13 @@ def register_vo_mosaic_to_map(
                             sz4k=round(sz4k, 1),
                         )
 
+        if accepted_global:
+            sz_list = [a.sz4k for a in accepted_global.values() if a.sz4k is not None and a.sz4k > 200.0]
+            med_sz4k = float(np.median(sz_list)) if sz_list else default_sz4k
+            norm_per_px96 = (med_sz4k / 96.0) / 4096.0
+            pruned_glob = _prune_outlier_anchors(list(accepted_global.values()), vo_steps, norm_per_px96, lost_time_pref=lost_pref)
+            accepted_global = {int(a.frame_idx): a for a in pruned_glob if a.frame_idx is not None}
+
         if not accepted_global or (
             len(accepted_global) < 3
             and float(np.mean([a.conf for a in accepted_global.values()])) < 0.44
@@ -2016,107 +2035,9 @@ def register_vo_mosaic_to_map(
         if not accepted_global:
             continue
 
-        sz_list = [a.sz4k for a in accepted_global.values() if a.sz4k is not None and a.sz4k > 200.0]
-        med_sz4k = float(np.median(sz_list)) if sz_list else default_sz4k
+        sz_list_g = [a.sz4k for a in accepted_global.values() if a.sz4k is not None and a.sz4k > 200.0]
+        med_sz4k = float(np.median(sz_list_g)) if sz_list_g else default_sz4k
         norm_per_px96 = (med_sz4k / 96.0) / 4096.0
-        pruned_glob = _prune_outlier_anchors(list(accepted_global.values()), vo_steps, norm_per_px96, lost_time_pref=lost_pref)
-        accepted_global = {int(a.frame_idx): a for a in pruned_glob if a.frame_idx is not None}
-        if not accepted_global or (
-            len(accepted_global) < 3
-            and float(np.mean([a.conf for a in accepted_global.values()])) < 0.44
-        ):
-            # 遇冬季雪地或夜间变体底图缺失导致原始亮度链失锁时 自动回退至梯度幅值几何匹配
-            grad_cands: list[tuple[int, np.ndarray, bool, list[tuple[float, float, float, int, float]]]] = []
-            for idx in kf_idxs:
-                mm, is_bgr = _decode_minimap_keep_mode(frames_96[idx])
-                if mm is None:
-                    continue
-                hdg_i = eff_headings[idx] if use_rot else None
-                if use_rot and hdg_i is None:
-                    continue
-                gc = _match_minimap_global_256(
-                    mm,
-                    False,
-                    pyr,
-                    primary_sz256,
-                    circular_outer=use_rot,
-                    top_k=3,
-                    heading_deg=hdg_i,
-                    angle_offsets=rot_angles_global,
-                    use_grad=True,
-                )
-                if gc and gc[0][0] >= 0.30:
-                    grad_cands.append((idx, mm, False, gc))
-            if grad_cands:
-                g_nodes: list[tuple[int, tuple[float, float, float, int, float], np.ndarray]] = []
-                for idx, mm, _, clist in grad_cands:
-                    for cand in clist:
-                        if cand[0] >= 0.30:
-                            g_nodes.append((idx, cand, mm))
-                if g_nodes:
-                    gm = len(g_nodes)
-                    g_dp = [nd[1][0] for nd in g_nodes]
-                    g_par = [-1] * gm
-                    for j in range(gm):
-                        ij, cb, _ = g_nodes[j]
-                        vb = vo_steps[ij]
-                        for i in range(j):
-                            ii, ca, _ = g_nodes[i]
-                            if ii >= ij:
-                                continue
-                            va = vo_steps[ii]
-                            dt_ij = vb.t - va.t
-                            if dt_ij <= 0.5 or dt_ij > 260.0 or cb[3] > ca[3] + 12:
-                                continue
-                            s_mid = 0.5 * (ca[3] + cb[3]) / 96.0
-                            dvx = vb.cum_x_px - va.cum_x_px
-                            dvy = vb.cum_y_px - va.cum_y_px
-                            dvo_mag = math.hypot(dvx, dvy) * s_mid
-                            dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
-                            err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
-                            tol = min(72.0, max(16.0, 0.34 * dvo_mag + 1.8 * dt_lost + 0.04 * dt_ij))
-                            if err > tol:
-                                continue
-                            cand_sc = g_dp[i] + cb[0] * (1.0 - 0.30 * (err / tol))
-                            if cand_sc > g_dp[j]:
-                                g_dp[j] = cand_sc
-                                g_par[j] = i
-                    g_chain: list[tuple[int, tuple[float, float, float, int, float], np.ndarray]] = []
-                    cur_g = int(np.argmax(g_dp))
-                    while cur_g >= 0:
-                        g_chain.append(g_nodes[cur_g])
-                        cur_g = g_par[cur_g]
-                    g_chain.reverse()
-                    if len(g_chain) >= max(2, len(accepted_global) + 1):
-                        for idx, cand, mm in sorted(g_chain, key=lambda r: r[0]):
-                            if idx in accepted_global and accepted_global[idx].source == "fullmap_m":
-                                continue
-                            mm_ref = _derotate_any_96(mm, cand[4]) if use_rot else mm
-                            conf, nx, ny, sz4k = _refine_minimap_512(
-                                mm_ref,
-                                False,
-                                pyr,
-                                cand[1],
-                                cand[2],
-                                cand[3],
-                                pad_512=18,
-                                sweep_scale=True,
-                                circular_outer=use_rot,
-                                use_grad=True,
-                            )
-                            if conf >= 0.34:
-                                accepted_global[idx] = MapAnchor(
-                                    t=float(vo_steps[idx].t),
-                                    segment_id=seg_id,
-                                    xy=(round(nx, 5), round(ny, 5)),
-                                    conf=round(conf, 4),
-                                    source="minimap_grad",
-                                    frame_idx=idx,
-                                    sz4k=round(sz4k, 1),
-                                )
-
-        if not accepted_global:
-            continue
 
         # 第二阶段 512 亚像素双向递推局部加密 含失败冷却节流 旋转模式加密步长抑制漂移
         seg_anchors = dict(accepted_global)
@@ -2166,9 +2087,9 @@ def register_vo_mosaic_to_map(
                     if best_loc[0] >= 0.58:
                         break
 
-                if best_loc[0] < 0.52:
+                t_rel_c = (t_c - seg_t0) / seg_span_t
+                if best_loc[0] < (0.66 if t_rel_c >= 0.50 else 0.52):
                     mm_0 = _derotate_any_96(mm, float(hdg_c)) if (use_rot and hdg_c is not None) else mm
-                    t_rel_c = (t_c - seg_t0) / seg_span_t
                     cand_s5_list = [base_s5]
                     if t_rel_c >= 0.48 or ref_sz < 560.0 or seg_span_t < 180.0:
                         cand_s5_list.extend(late_s5_list)
@@ -2623,73 +2544,125 @@ def identify_map_from_minimap(
 
     lost_pref = _build_lost_time_prefix(vo_steps[:n])
     ang_offs = (-5.0, 0.0, 5.0) if use_rot else (0.0,)
-    scores: list[tuple[float, int, str]] = []
+    scores: list[tuple[float, int, float, str]] = []
 
     for slug, atlas_in in atlas_candidates.items():
         pyr = MapAtlasPyramid.from_image(atlas_in)
         entry = resolve_map_calib(map_calib, slug)
         tiers = list(entry.get("minimap_sz4k_tiers") or [664, 830])
-        sz256 = [max(20, int(round((tiers[1] if len(tiers) >= 2 else tiers[0]) / 16.0)))]
+        # 分档独立跑里程计一致链 兼顾各图双视野档且避免小模板假峰挤占主档候选
+        sz_tiers = sorted({max(20, int(round(s / 16.0))) for s in tiers[:2]}, reverse=True)
+        best_tier_sc = 0.0
+        best_tier_len = 0
+        best_tier_med = 0.0
 
-        nodes: list[tuple[int, tuple[float, float, float, int, float]]] = []
-        for idx, mm, is_bgr, hdg in decoded_picks:
-            cands = _match_minimap_global_256(
-                mm,
-                is_bgr,
-                pyr,
-                sz256,
-                circular_outer=use_rot,
-                top_k=3,
-                heading_deg=hdg,
-                angle_offsets=ang_offs,
-            )
-            for c in cands:
-                if c[0] >= 0.34:
-                    nodes.append((idx, c))
+        for sz_one in sz_tiers:
+            nodes: list[tuple[int, tuple[float, float, float, int, float]]] = []
+            top1_peaks: list[float] = []
+            for idx, mm, is_bgr, hdg in decoded_picks:
+                cands = _match_minimap_global_256(
+                    mm,
+                    is_bgr,
+                    pyr,
+                    [sz_one],
+                    circular_outer=use_rot,
+                    top_k=3,
+                    heading_deg=hdg,
+                    angle_offsets=ang_offs,
+                )
+                top1_peaks.append(min(float(cands[0][0]), 1.0) if cands else 0.0)
+                node_floor = 0.38 if use_rot else 0.42
+                for c in cands:
+                    if c[0] >= node_floor:
+                        nodes.append((idx, c))
 
-        if not nodes:
-            scores.append((0.0, 0, slug))
-            continue
+            med_peak = float(np.median(top1_peaks)) if top1_peaks else 0.0
+            if med_peak > best_tier_med:
+                best_tier_med = med_peak
+            if not nodes:
+                continue
 
-        m_n = len(nodes)
-        dp = [nd[1][0] for nd in nodes]
-        ln = [1] * m_n
-        for j in range(m_n):
-            ij, cb = nodes[j]
-            vb = vo_steps[ij]
-            for i in range(j):
-                ii, ca = nodes[i]
-                if ii >= ij:
-                    continue
-                va = vo_steps[ii]
-                dt_ij = vb.t - va.t
-                if dt_ij <= 0.5 or dt_ij > 300.0:
-                    continue
-                s_mid = 0.5 * (ca[3] + cb[3]) / 96.0
-                dvx = vb.cum_x_px - va.cum_x_px
-                dvy = vb.cum_y_px - va.cum_y_px
-                dvo_mag = math.hypot(dvx, dvy) * s_mid
-                dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
-                err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
-                tol = min(80.0, max(18.0, 0.36 * dvo_mag + 1.8 * dt_lost + 0.05 * dt_ij))
-                if err > tol:
-                    continue
-                cand_sc = dp[i] + cb[0] * (1.0 - 0.28 * (err / tol))
-                if cand_sc > dp[j]:
-                    dp[j] = cand_sc
-                    ln[j] = ln[i] + 1
+            # 扣除随机相关底噪后再累计链路得分 拉开真图高相关链与错图弱噪链差距
+            noise_floor = 0.24
+            m_n = len(nodes)
+            dp = [max(0.0, min(float(nd[1][0]), 1.0) - noise_floor) for nd in nodes]
+            ln = [1] * m_n
+            for j in range(m_n):
+                ij, cb = nodes[j]
+                vb = vo_steps[ij]
+                for i in range(j):
+                    ii, ca = nodes[i]
+                    if ii >= ij:
+                        continue
+                    va = vo_steps[ii]
+                    dt_ij = vb.t - va.t
+                    if dt_ij <= 0.5 or dt_ij > 300.0:
+                        continue
+                    s_mid = 0.5 * (ca[3] + cb[3]) / 96.0
+                    dvx = vb.cum_x_px - va.cum_x_px
+                    dvy = vb.cum_y_px - va.cum_y_px
+                    dvo_mag = math.hypot(dvx, dvy) * s_mid
+                    dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
+                    err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
+                    tol = min(80.0, max(18.0, 0.36 * dvo_mag + 1.8 * dt_lost + 0.05 * dt_ij))
+                    if err > tol:
+                        continue
+                    gain_j = max(0.0, min(float(cb[0]), 1.0) - noise_floor)
+                    cand_sc = dp[i] + gain_j * (1.0 - 0.32 * (err / tol))
+                    if cand_sc > dp[j]:
+                        dp[j] = cand_sc
+                        ln[j] = ln[i] + 1
 
-        bj = int(np.argmax(dp))
-        norm_sc = float(dp[bj]) / float(len(decoded_picks))
-        scores.append((norm_sc, int(ln[bj]), slug))
+            bj = int(np.argmax(dp))
+            # 保留纯超底噪累计均值 严防错图长弱噪链靠节点数反超真图高相关链
+            norm_sc = float(dp[bj]) / float(len(decoded_picks))
+            # 旋转小地图下极小模板自由度低施加轻微偏置惩罚 避免误胜真图大档链
+            if use_rot and sz_one < 44:
+                norm_sc = max(0.0, norm_sc - 0.025)
+            if norm_sc > best_tier_sc or (norm_sc == best_tier_sc and int(ln[bj]) > best_tier_len):
+                best_tier_sc = norm_sc
+                best_tier_len = int(ln[bj])
 
-    scores.sort(key=lambda r: (-r[0], -r[1]))
-    best_sc, best_len, best_slug = scores[0]
-    second_sc = scores[1][0] if len(scores) > 1 else 0.0
-    eff_margin = min(min_margin, 0.035) if is_variant_check else min_margin
-    if best_len >= 2 and best_sc >= min_chain_score and (len(scores) == 1 or (best_sc - second_sc) >= eff_margin):
-        return best_slug, round(float(best_sc), 4)
-    return None, round(float(best_sc), 4)
+        scores.append((best_tier_sc, best_tier_len, best_tier_med, slug))
+
+    scores.sort(key=lambda r: (-r[0], -r[2], -r[1]))
+    best_sc, best_len, best_med, best_slug = scores[0]
+    best_base = best_slug.split("__", 1)[0]
+
+    def _runner_up(rows: list[tuple[float, int, float, str]], field_idx: int) -> float:
+        if len(rows) <= 1:
+            return 0.0
+        if is_variant_check:
+            return float(rows[1][field_idx])
+        # 跨图盲认时仅与不同主图竞争 避免同图不同季节变体互相抵消领先裕度
+        other = [float(r[field_idx]) for r in rows[1:] if r[3].split("__", 1)[0] != best_base]
+        return max(other) if other else float(rows[1][field_idx])
+
+    second_sc = _runner_up(scores, 0)
+    n_locked_vo = sum(1 for s in vo_steps[:n] if s.state == "locked")
+    min_req_len = 2 if n_locked_vo >= 2 else 3
+    # 超底噪链门槛与外部默认 min_chain_score 对齐换算
+    eff_chain_min = max(0.11, float(min_chain_score) - 0.14)
+    eff_margin = min(min_margin, 0.025) if is_variant_check else max(0.045, float(min_margin) * 0.85)
+    if best_len >= min_req_len and best_sc >= eff_chain_min and (len(scores) == 1 or (best_sc - second_sc) >= eff_margin):
+        return best_slug, round(float(min(1.0, best_sc + 0.24 * (float(best_len) / float(len(decoded_picks))))), 4)
+
+    # 仅在非旋转稀疏抽帧导致里程计无法连续建链时 启用严门槛多帧中位指纹保底判图
+    if (not use_rot) and n_locked_vo < max(2, len(decoded_picks) // 2) and len(decoded_picks) >= 3:
+        by_med = sorted(scores, key=lambda r: (-r[2], -r[0]))
+        m_sc, _, m_med, m_slug = by_med[0]
+        m_base = m_slug.split("__", 1)[0]
+        if len(by_med) <= 1:
+            m_other = 0.0
+        elif is_variant_check:
+            m_other = float(by_med[1][2])
+        else:
+            o_list = [float(r[2]) for r in by_med[1:] if r[3].split("__", 1)[0] != m_base]
+            m_other = max(o_list) if o_list else float(by_med[1][2])
+        need_m = 0.045 if is_variant_check else 0.095
+        if m_med >= 0.62 and (len(by_med) == 1 or (m_med - m_other) >= need_m):
+            return m_slug, round(float(m_med), 4)
+    return None, round(float(max(best_sc, best_med)), 4)
 
 
 def infer_ring_windows_from_clock(
