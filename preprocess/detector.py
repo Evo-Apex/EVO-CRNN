@@ -40,6 +40,49 @@ class DetectionFrame:
     skip_reason: str | None = None
 
 
+# 零方差纯色窗口防线 拦截模板匹配在纯黑或实心区域返回虚假高分
+_MIN_PATCH_STD = 0.5
+# 击杀行相邻图标中心最小水平间距 避免重影或跨图标误吸附
+_KP_MIN_SPACING = 24
+_KP_ORDER = ("skull", "handshake", "participation")
+
+
+def _match_template_guarded(
+    search: np.ndarray,
+    template: np.ndarray,
+    min_std: float = _MIN_PATCH_STD,
+) -> tuple[float, tuple[int, int]]:
+    """带局部方差门控的归一化互相关匹配 防止零方差纯色块产出虚假高分"""
+    th, tw = template.shape[:2]
+    if th > search.shape[0] or tw > search.shape[1]:
+        return -1.0, (0, 0)
+    result = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
+    s64 = search.astype(np.float64)
+    ii = cv2.integral(s64)
+    ii2 = cv2.integral(s64 * s64)
+    h_out, w_out = result.shape
+    area = float(th * tw)
+    win_sum = (
+        ii[th : th + h_out, tw : tw + w_out]
+        - ii[:h_out, tw : tw + w_out]
+        - ii[th : th + h_out, :w_out]
+        + ii[:h_out, :w_out]
+    )
+    win_sq = (
+        ii2[th : th + h_out, tw : tw + w_out]
+        - ii2[:h_out, tw : tw + w_out]
+        - ii2[th : th + h_out, :w_out]
+        + ii2[:h_out, :w_out]
+    )
+    var = np.maximum(0.0, win_sq / area - (win_sum / area) ** 2)
+    valid = var >= (min_std * min_std)
+    if not np.any(valid):
+        return -1.0, (0, 0)
+    masked = np.where(valid, result, -1.0)
+    _, max_score, _, max_loc = cv2.minMaxLoc(masked)
+    return float(max_score), (int(max_loc[0]), int(max_loc[1]))
+
+
 class HudDetector:
     """Fast fixed-icon detector using gradient-magnitude template matching."""
 
@@ -147,15 +190,44 @@ class HudDetector:
     def _detect_anchors(self, feature: np.ndarray) -> dict[str, AnchorDetection]:
         canvas_h, canvas_w = feature.shape[:2]
         detections: dict[str, AnchorDetection] = {}
+        anchor_map = self.config.anchor_map()
+        standard_hud = canvas_w >= 400 and "player" in anchor_map
+
+        # 先定位基准行与伤害锚点 再用它们的水平坐标约束击杀行右界 兼容排位 匹配与自定义模式
+        priority_names = ("player", "rp", "damage")
+        ordered: list[AnchorSpec] = [
+            anchor_map[name] for name in priority_names if name in anchor_map
+        ]
+        ordered.extend(
+            anchor for anchor in self.config.anchors if anchor.name not in priority_names
+        )
 
         preferred_variant: str | None = None
-        for anchor in self.config.anchors:
+        for anchor in ordered:
+            box_override: tuple[int, int, int, int] | None = None
+            if standard_hud:
+                sx1, sy1, sx2, sy2 = anchor.search_box
+                player_det = detections.get("player")
+                px = player_det.bbox[0] if (player_det is not None and player_det.accepted) else None
+                damage_det = detections.get("damage")
+                dx = damage_det.bbox[0] if (damage_det is not None and damage_det.accepted) else None
+                if anchor.name == "damage" and px is not None:
+                    box_override = (max(sx1, px - 135), sy1, min(sx2, px + 45), sy2)
+                elif anchor.name in _KP_ORDER:
+                    right_cap = sx2
+                    if dx is not None:
+                        right_cap = min(right_cap, dx - 6)
+                    elif px is not None:
+                        right_cap = min(right_cap, px - 45)
+                    box_override = (sx1, sy1, right_cap, sy2)
+
             detection = self._match_anchor(
                 anchor,
                 feature,
                 canvas_w,
                 canvas_h,
                 preferred_variant=preferred_variant,
+                search_box_override=box_override,
             )
             detections[anchor.name] = detection
             if (
@@ -169,9 +241,7 @@ class HudDetector:
                 elif "_light." in detection.template:
                     preferred_variant = "_light."
 
-        # A lower-confidence anchor can be accepted when trusted helper anchors
-        # are present. This recovers translucent HUD states without weakening
-        # the standalone threshold.
+        # 仅当辅助锚点全部命中且满足自左向右排布时才放宽参与图标阈值
         for anchor in self.config.anchors:
             detection = detections[anchor.name]
             if detection.accepted or anchor.assisted_min_score is None:
@@ -181,10 +251,35 @@ class HudDetector:
             if not anchor.assisted_by:
                 continue
             if all(detections[name].accepted for name in anchor.assisted_by):
+                if anchor.name == "participation" and standard_hud:
+                    if any(
+                        detections[name].bbox[0] + _KP_MIN_SPACING > detection.bbox[0]
+                        for name in anchor.assisted_by
+                    ):
+                        continue
                 detection.accepted = True
                 detection.threshold = anchor.assisted_min_score
 
-        return detections
+        # 击杀行图标严格按从左到右排列 冲突或重叠时保留置信度更高者
+        if standard_hud:
+            for i in range(len(_KP_ORDER)):
+                na = _KP_ORDER[i]
+                da = detections.get(na)
+                if da is None or not da.accepted:
+                    continue
+                for j in range(i + 1, len(_KP_ORDER)):
+                    nb = _KP_ORDER[j]
+                    db = detections.get(nb)
+                    if db is None or not db.accepted:
+                        continue
+                    if da.bbox[0] + _KP_MIN_SPACING > db.bbox[0]:
+                        if da.score >= db.score:
+                            db.accepted = False
+                        else:
+                            da.accepted = False
+                            break
+
+        return {anchor.name: detections[anchor.name] for anchor in self.config.anchors}
 
     def _match_anchor(
         self,
@@ -193,8 +288,11 @@ class HudDetector:
         canvas_w: int,
         canvas_h: int,
         preferred_variant: str | None = None,
+        search_box_override: tuple[int, int, int, int] | None = None,
     ) -> AnchorDetection:
-        sx1, sy1, sx2, sy2 = anchor.search_box
+        sx1, sy1, sx2, sy2 = (
+            search_box_override if search_box_override is not None else anchor.search_box
+        )
         sx1 = max(0, min(sx1, canvas_w - 1))
         sy1 = max(0, min(sy1, canvas_h - 1))
         sx2 = max(sx1 + 1, min(sx2, canvas_w))
@@ -216,8 +314,7 @@ class HudDetector:
                 continue
             if float(template.std()) < 1e-6:
                 continue
-            result = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
-            _, max_score, _, max_loc = cv2.minMaxLoc(result)
+            max_score, max_loc = _match_template_guarded(search, template)
             if max_score > best_score:
                 best_score = float(max_score)
                 best_xy = (sx1 + int(max_loc[0]), sy1 + int(max_loc[1]))

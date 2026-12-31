@@ -83,6 +83,55 @@ class PreprocessUnitTests(unittest.TestCase):
         rp_spec = next(f for f in self.config.fields if f.name == "rp_delta")
         self.assertEqual(rp_spec.bbox, (-52, 0, -3, 26))
 
+    def test_pubs_and_custom_shifted_anchors_with_flat_guard(self) -> None:
+        # 校验普通匹配与自定义局右移图标均可命中 且纯色零方差区域不会产出虚假高分
+        def _paste_template(feat: np.ndarray, name: str, x: int, y: int) -> None:
+            tpl = self.detector._templates[name][0]
+            th, tw = tpl.shape[:2]
+            feat[y : y + th, x : x + tw] = tpl
+
+        # 构造普通匹配右移布局 无参与图标且无排位分图标
+        feat_pubs = np.zeros((120, 585), dtype=np.float32)
+        _paste_template(feat_pubs, "player", 365, 14)
+        _paste_template(feat_pubs, "skull", 122, 67)
+        _paste_template(feat_pubs, "handshake", 194, 68)
+        _paste_template(feat_pubs, "damage", 300, 69)
+        dets_pubs = self.detector._detect_anchors(feat_pubs)
+        self.assertTrue(dets_pubs["player"].accepted)
+        self.assertTrue(dets_pubs["skull"].accepted)
+        self.assertEqual(dets_pubs["skull"].bbox[0], 122)
+        self.assertTrue(dets_pubs["handshake"].accepted)
+        self.assertEqual(dets_pubs["handshake"].bbox[0], 194)
+        self.assertTrue(dets_pubs["damage"].accepted)
+        self.assertEqual(dets_pubs["damage"].bbox[0], 300)
+        self.assertFalse(dets_pubs["participation"].accepted)
+        self.assertFalse(dets_pubs["rp"].accepted)
+
+        # 构造自定义局无右侧模式徽章整行右移约一百像素布局
+        feat_custom = np.zeros((120, 585), dtype=np.float32)
+        _paste_template(feat_custom, "player", 465, 14)
+        _paste_template(feat_custom, "skull", 233, 67)
+        _paste_template(feat_custom, "handshake", 298, 68)
+        _paste_template(feat_custom, "damage", 404, 69)
+        dets_custom = self.detector._detect_anchors(feat_custom)
+        self.assertTrue(dets_custom["player"].accepted)
+        self.assertEqual(dets_custom["player"].bbox[0], 465)
+        self.assertTrue(dets_custom["skull"].accepted)
+        self.assertEqual(dets_custom["skull"].bbox[0], 233)
+        self.assertTrue(dets_custom["handshake"].accepted)
+        self.assertEqual(dets_custom["handshake"].bbox[0], 298)
+        self.assertTrue(dets_custom["damage"].accepted)
+        self.assertEqual(dets_custom["damage"].bbox[0], 404)
+
+        # 验证仅存在伤害图标时 握手图标不会跨界误吸附到伤害位置
+        feat_dmg_only = np.zeros((120, 585), dtype=np.float32)
+        _paste_template(feat_dmg_only, "player", 365, 14)
+        _paste_template(feat_dmg_only, "damage", 300, 69)
+        dets_dmg = self.detector._detect_anchors(feat_dmg_only)
+        self.assertTrue(dets_dmg["damage"].accepted)
+        self.assertFalse(dets_dmg["handshake"].accepted)
+        self.assertFalse(dets_dmg["skull"].accepted)
+
     def test_canonicalization_from_small_hud(self) -> None:
         small = np.zeros((90, 439, 3), dtype=np.uint8)
         frame = self.detector.detect(small)
