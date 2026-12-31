@@ -82,6 +82,31 @@ class PreprocessUnitTests(unittest.TestCase):
         # 校验局内 RP 框底边收紧至 26 像素 避开段位徽章底边红线与色盲品红条
         rp_spec = next(f for f in self.config.fields if f.name == "rp_delta")
         self.assertEqual(rp_spec.bbox, (-52, 0, -3, 26))
+        dmg_spec = next(f for f in self.config.fields if f.name == "damage")
+        self.assertEqual(dmg_spec.bbox, (39, -6, 120, 31))
+        player_spec = self.config.anchor_map()["player"]
+        self.assertAlmostEqual(player_spec.min_score, 0.74, places=3)
+
+    def test_rp_color_sobel_fallback_recovers_isoluminant_red_on_cyan(self) -> None:
+        # 构造灰度等亮度但红蓝色彩对比强烈的排位分画布 验证色差梯度兜底生效
+        bg_bgr = np.array([230.0, 120.0, 45.0], dtype=np.float32)
+        fg_bgr = np.array([45.0, 59.0, 235.0], dtype=np.float32)
+        canvas = np.broadcast_to(bg_bgr.astype(np.uint8), (120, 585, 3)).copy()
+        # 用等灰度亮度的红字绘制排位分标签 灰度图几乎无边界而红蓝通道梯度清晰
+        mask = np.zeros((120, 585), dtype=np.uint8)
+        cv2.putText(mask, "RP", (529, 106), cv2.FONT_HERSHEY_SIMPLEX, 0.8, 255, 3, cv2.LINE_AA)
+        alpha = (mask.astype(np.float32) / 255.0)[:, :, None]
+        blended = canvas.astype(np.float32) * (1.0 - alpha) + fg_bgr[None, None, :] * alpha
+        canvas = np.clip(blended, 0, 255).astype(np.uint8)
+
+        gray_roi = self.detector.feature_map(canvas)[65:120, 450:585]
+        color_roi = self.detector._color_feature_roi(canvas[65:120, 450:585])
+        self.assertLess(float(gray_roi.max()), 10.0)
+        self.assertGreater(float(color_roi.max()), 200.0)
+        gray_only = self.detector._detect_anchors(self.detector.feature_map(canvas), canonical_bgr=None)["rp"]
+        with_color = self.detector.detect(canvas).anchors["rp"]
+        self.assertGreater(with_color.score, gray_only.score + 0.3)
+        self.assertTrue(with_color.accepted)
 
     def test_pubs_and_custom_shifted_anchors_with_flat_guard(self) -> None:
         # 校验普通匹配与自定义局右移图标均可命中 且纯色零方差区域不会产出虚假高分

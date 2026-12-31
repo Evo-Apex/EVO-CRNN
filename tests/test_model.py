@@ -451,6 +451,44 @@ class V2UnifiedTests(unittest.TestCase):
             self.assertIn("clean_images", batch)
             self.assertEqual(tuple(batch["clean_images"].shape), (1, 1, 32, 128))
 
+    def test_rp_delta_requires_explicit_sign_while_xp_signed_allows_bare(self) -> None:
+        from model.charset import CHARSET_V2, charset_maps
+        from model.decode_v2 import decode_batch_v2
+
+        c2i, _ = charset_maps(CHARSET_V2)
+
+        def make_logits(text: str) -> np.ndarray:
+            t_steps = max(8, len(text) * 2 + 2)
+            arr = np.full((1, len(CHARSET_V2) + 1, 1, t_steps), -10.0, dtype=np.float32)
+            arr[:, 0, :, :] = 6.0
+            for idx, ch in enumerate(text):
+                pos = 1 + idx * 2
+                arr[:, 0, :, pos] = -10.0
+                arr[:, c2i[ch], :, pos] = 8.0
+            return arr
+
+        v_ok = np.array([[6.0]], dtype=np.float32)
+        # 局内排位分与结算主排位分非零值必须显式带正负号 无符号纯数字视为漏负号风险而拒识
+        bare_rp = decode_batch_v2(make_logits("53"), fields=["rp_delta"], valid_logits=v_ok)[0]
+        self.assertFalse(bare_rp.grammar_ok)
+        self.assertTrue(bare_rp.rejected)
+        bare_xp_shown = decode_batch_v2(make_logits("53"), fields=["xp_rp_shown"], valid_logits=v_ok)[0]
+        self.assertFalse(bare_xp_shown.grammar_ok)
+        self.assertTrue(bare_xp_shown.rejected)
+
+        for good_txt in ("-53", "+53", "0"):
+            ok_rp = decode_batch_v2(make_logits(good_txt), fields=["rp_delta"], valid_logits=v_ok)[0]
+            self.assertTrue(ok_rp.grammar_ok, good_txt)
+            self.assertFalse(ok_rp.rejected, good_txt)
+            self.assertEqual(ok_rp.text, good_txt)
+
+        # 结算分项字段如战斗分和奖励分在正值时本来不带加号 必须保持正常放行
+        for xp_f in ("xp_combat_total", "xp_bonus_total", "xp_placement_total", "xp_entry_fee"):
+            xp_pos = decode_batch_v2(make_logits("160"), fields=[xp_f], valid_logits=v_ok)[0]
+            self.assertTrue(xp_pos.grammar_ok, xp_f)
+            self.assertFalse(xp_pos.rejected, xp_f)
+            self.assertEqual(xp_pos.text, "160")
+
 
 if __name__ == "__main__":
     unittest.main()

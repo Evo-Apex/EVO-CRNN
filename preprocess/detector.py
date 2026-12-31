@@ -45,6 +45,8 @@ _MIN_PATCH_STD = 0.5
 # 击杀行相邻图标中心最小水平间距 避免重影或跨图标误吸附
 _KP_MIN_SPACING = 24
 _KP_ORDER = ("skull", "handshake", "participation")
+# 排位分灰度锚点低于该分值时启用小区域三通道色差梯度兜底 防止红粉字压蓝底在灰度下消隐
+_RP_COLOR_FALLBACK_THRESHOLD = 0.70
 
 
 def _match_template_guarded(
@@ -167,6 +169,18 @@ class HudDetector:
         dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=self.config.matcher.sobel_ksize)
         return cv2.magnitude(dx, dy)
 
+    def _color_feature_roi(self, bgr_roi: np.ndarray) -> np.ndarray:
+        """计算小区域三通道最大梯度幅值 捕获等亮度红蓝色彩边界"""
+        k = self.config.matcher.blur_ksize
+        sk = self.config.matcher.sobel_ksize
+        mags = []
+        for ch in range(3):
+            plane = cv2.GaussianBlur(bgr_roi[:, :, ch], (k, k), 0)
+            dx = cv2.Sobel(plane, cv2.CV_32F, 1, 0, ksize=sk)
+            dy = cv2.Sobel(plane, cv2.CV_32F, 0, 1, ksize=sk)
+            mags.append(cv2.magnitude(dx, dy))
+        return np.maximum(np.maximum(mags[0], mags[1]), mags[2])
+
     def detect(self, image: np.ndarray) -> DetectionFrame:
         status, canonical, reason = self.canonicalize(image)
         if status != "ok" or canonical is None:
@@ -179,7 +193,7 @@ class HudDetector:
             )
 
         feature = self.feature_map(canonical)
-        anchors = self._detect_anchors(feature)
+        anchors = self._detect_anchors(feature, canonical_bgr=canonical)
         return DetectionFrame(
             status="ok",
             canonical=canonical,
@@ -187,7 +201,11 @@ class HudDetector:
             anchors=anchors,
         )
 
-    def _detect_anchors(self, feature: np.ndarray) -> dict[str, AnchorDetection]:
+    def _detect_anchors(
+        self,
+        feature: np.ndarray,
+        canonical_bgr: np.ndarray | None = None,
+    ) -> dict[str, AnchorDetection]:
         canvas_h, canvas_w = feature.shape[:2]
         detections: dict[str, AnchorDetection] = {}
         anchor_map = self.config.anchor_map()
@@ -229,6 +247,31 @@ class HudDetector:
                 preferred_variant=preferred_variant,
                 search_box_override=box_override,
             )
+            # 仅对排位分小区域在灰度匹配偏弱时启用三通道色差梯度兜底 零额外全图开销
+            if (
+                anchor.name == "rp"
+                and canonical_bgr is not None
+                and canonical_bgr.ndim == 3
+                and canonical_bgr.shape[2] >= 3
+                and detection.score < _RP_COLOR_FALLBACK_THRESHOLD
+            ):
+                rx1, ry1, rx2, ry2 = (
+                    box_override if box_override is not None else anchor.search_box
+                )
+                rx1 = max(0, min(rx1, canvas_w - 1))
+                ry1 = max(0, min(ry1, canvas_h - 1))
+                rx2 = max(rx1 + 1, min(rx2, canvas_w))
+                ry2 = max(ry1 + 1, min(ry2, canvas_h))
+                color_roi = self._color_feature_roi(canonical_bgr[ry1:ry2, rx1:rx2])
+                color_det = self._match_search_roi(
+                    anchor,
+                    color_roi,
+                    rx1,
+                    ry1,
+                    preferred_variant=preferred_variant,
+                )
+                if color_det.score > detection.score:
+                    detection = color_det
             detections[anchor.name] = detection
             if (
                 self.fast_early_exit
@@ -298,7 +341,22 @@ class HudDetector:
         sx2 = max(sx1 + 1, min(sx2, canvas_w))
         sy2 = max(sy1 + 1, min(sy2, canvas_h))
         search = feature[sy1:sy2, sx1:sx2]
+        return self._match_search_roi(
+            anchor,
+            search,
+            sx1,
+            sy1,
+            preferred_variant=preferred_variant,
+        )
 
+    def _match_search_roi(
+        self,
+        anchor: AnchorSpec,
+        search: np.ndarray,
+        sx1: int,
+        sy1: int,
+        preferred_variant: str | None = None,
+    ) -> AnchorDetection:
         best_score = -1.0
         best_xy = (sx1, sy1)
         best_template = ""

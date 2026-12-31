@@ -17,6 +17,7 @@ FIELD_ALLOWED_CHARS: dict[str, str] = {
     "integer": "0123456789",
     "players": "0123456789?",
     "rp_delta": "0123456789+-",
+    "xp_signed": "0123456789+-",
     "kda": "0123456789/",
     "duration": "0123456789:",
     "ring_clock": "0123456789:",
@@ -27,7 +28,8 @@ FIELD_ALLOWED_CHARS: dict[str, str] = {
 FIELD_GRAMMAR_RE: dict[str, re.Pattern[str]] = {
     "integer": re.compile(r"^(?:0|[1-9]\d{0,4})$"),
     "players": re.compile(r"^(?:0|[1-9]\d?|\?)$"),
-    "rp_delta": re.compile(r"^(?:0|[+-]?[1-9]\d{0,3})$"),
+    "rp_delta": re.compile(r"^(?:0|[+-][1-9]\d{0,3})$"),
+    "xp_signed": re.compile(r"^(?:0|[+-]?[1-9]\d{0,3})$"),
     "kda": re.compile(r"^(?:0|[1-9]\d?)/(?:0|[1-9]\d?)/(?:0|[1-9]\d?)$"),
     "duration": re.compile(r"^(?:0|[1-9]\d?):[0-5]\d$"),
     "ring_clock": re.compile(r"^(?:[0-5]?\d):[0-5]\d$"),
@@ -41,15 +43,15 @@ def field_kind_for_name(field: str | None) -> str:
     f = str(field)
     if f == "players":
         return "players"
+    if f in ("rp_delta", "xp_rp_shown"):
+        return "rp_delta"
     if f in (
-        "rp_delta",
-        "xp_rp_shown",
         "xp_combat_total",
         "xp_bonus_total",
         "xp_placement_total",
         "xp_entry_fee",
     ):
-        return "rp_delta"
+        return "xp_signed"
     if f.endswith("_kda") or f == "kda":
         return "kda"
     if f.endswith("_survival_time") or f == "survival_time":
