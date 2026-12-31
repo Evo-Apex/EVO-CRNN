@@ -9,6 +9,7 @@ import numpy as np
 
 from .detector import AnchorDetection, HudDetector
 from .layout import LayoutConfig, load_layout_config
+from .squads_locator import locate_remaining_squads_bbox
 
 
 @dataclass
@@ -93,11 +94,13 @@ class HudPreprocessor:
         self,
         config: LayoutConfig | str | Path | None = None,
         fast_early_exit: bool = False,
+        dynamic_remaining_squads: bool = True,
     ) -> None:
         self.config = (
             config if isinstance(config, LayoutConfig) else load_layout_config(config)
         )
         self.detector = HudDetector(self.config, fast_early_exit=fast_early_exit)
+        self.dynamic_remaining_squads = bool(dynamic_remaining_squads)
 
     def process(self, image: np.ndarray) -> PreprocessResult:
         started = time.perf_counter()
@@ -127,11 +130,19 @@ class HudPreprocessor:
                 continue
 
             ax, ay = anchor.bbox[:2]
-            dx1, dy1, dx2, dy2 = spec.bbox
-            x1 = max(0, min(width, ax + dx1))
-            y1 = max(0, min(height, ay + dy1))
-            x2 = max(0, min(width, ax + dx2))
-            y2 = max(0, min(height, ay + dy2))
+            if spec.name == "remaining_squads" and self.dynamic_remaining_squads:
+                x1, y1, x2, y2 = locate_remaining_squads_bbox(
+                    canvas,
+                    ax,
+                    ay,
+                    default_bbox=spec.bbox,
+                )
+            else:
+                dx1, dy1, dx2, dy2 = spec.bbox
+                x1 = max(0, min(width, ax + dx1))
+                y1 = max(0, min(height, ay + dy1))
+                x2 = max(0, min(width, ax + dx2))
+                y2 = max(0, min(height, ay + dy2))
             if x2 - x1 < 4 or y2 - y1 < 4:
                 fields[spec.name] = FieldCrop(
                     name=spec.name,

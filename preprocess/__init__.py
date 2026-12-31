@@ -6,6 +6,7 @@ from .detector import AnchorDetection, HudDetector
 from .layout import LayoutConfig, load_layout_config
 from .pipeline import FieldCrop, HudPreprocessor, PreprocessResult
 from .screen_cropper import detect_bars_universal, detect_letterbox_bars
+from .squads_locator import locate_remaining_squads_bbox
 from .summary_gate import (
     PlacementAnchorResult,
     SummaryTopAnchor,
@@ -72,6 +73,7 @@ __all__ = [
     "has_foreground_signal",
     "has_minimap_frame",
     "load_layout_config",
+    "locate_remaining_squads_bbox",
     "read_compass_heading_frame",
     "solve_ring_clock_timeline",
     "teammate_slot_present",

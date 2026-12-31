@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from preprocess import HudDetector, HudPreprocessor, load_layout_config
+from preprocess import HudDetector, HudPreprocessor, load_layout_config, locate_remaining_squads_bbox
 from preprocess.cli import main as cli_main
 from preprocess.visualize import draw_overlay
 
@@ -84,6 +84,79 @@ class PreprocessUnitTests(unittest.TestCase):
         frame = self.detector.detect(canvas)
         self.assertEqual(frame.status, "ok")
         self.assertFalse(any(a.accepted for a in frame.anchors.values()))
+
+    @staticmethod
+    def _make_synthetic_squads_canvas(
+        bevel_x_mid: int,
+        digit_widths: tuple[int, ...],
+        *,
+        ax: int = 365,
+        ay: int = 14,
+        outer_red_bevel: bool = False,
+    ) -> np.ndarray:
+        # 构造模拟规范画布 包含斜平行四边形胶囊 亮白左斜边 数字块 暗沟与右侧语言标签
+        canvas = np.full((120, 585, 3), 38, dtype=np.uint8)
+        y_top, y_bot = ay - 4, ay + 29
+        mid_y = (y_top + y_bot) // 2
+        # 绘制半透明深灰胶囊底色与顶部底部边框
+        for y in range(y_top, y_bot):
+            lx = int(round(bevel_x_mid - (y - mid_y) * 0.58))
+            rx = int(round((ax - 12) - (y - mid_y) * 0.58))
+            if lx < rx:
+                canvas[y, max(0, lx) : min(585, rx)] = (66, 66, 70)
+            if 0 <= lx < 584:
+                canvas[y, lx : lx + 2] = (230, 230, 235)
+        if outer_red_bevel:
+            # 模拟毒圈警告外侧平行红框装饰斜边 验证不会错误吸附到外红框
+            outer_xm = bevel_x_mid - 22
+            for y in range(y_top, y_bot):
+                ox = int(round(outer_xm - (y - mid_y) * 0.58))
+                lx = int(round(bevel_x_mid - (y - mid_y) * 0.58))
+                if ox < lx:
+                    canvas[y, max(0, ox) : min(585, lx)] = (25, 25, 130)
+                if 0 <= ox < 584:
+                    canvas[y, ox : ox + 2] = (240, 240, 245)
+
+        # 绘制紧贴左斜边内侧的数字笔画 两位数字间保留三像素窄缝
+        cur_x = bevel_x_mid + 13
+        for idx, dw in enumerate(digit_widths):
+            if idx > 0:
+                cur_x += 3
+            canvas[ay + 4 : ay + 22, cur_x : cur_x + dw] = (248, 248, 248)
+            cur_x += dw
+
+        # 保留十二像素字间距暗沟后绘制右侧语言标签文字块
+        lbl_x = cur_x + 12
+        while lbl_x + 14 < ax - 24:
+            canvas[ay + 4 : ay + 22, lbl_x : lbl_x + 12] = (240, 240, 240)
+            lbl_x += 16
+        return canvas
+
+    def test_locate_remaining_squads_language_agnostic_shifts(self) -> None:
+        # 验证繁中短标签右移 简中长标签 宽两位数以及吃毒外红框干扰下均能精准包住完整数字
+        ax, ay = 365, 14
+        # 模拟繁中短标签两位数 右移约二十五像素
+        can_tw = self._make_synthetic_squads_canvas(158, (10, 14), ax=ax, ay=ay)
+        x1, y1, x2, y2 = locate_remaining_squads_bbox(can_tw, ax, ay)
+        self.assertLessEqual(x1, 171)
+        self.assertGreaterEqual(x2, 198)
+        self.assertLessEqual(x2, 209)
+        self.assertEqual((y1, y2), (11, 42))
+
+        # 模拟简中宽两位数与吃毒外红框干扰斜线 校验不腰斩且不吸附外红框
+        can_cn_red = self._make_synthetic_squads_canvas(
+            130, (16, 16), ax=ax, ay=ay, outer_red_bevel=True
+        )
+        rx1, _, rx2, _ = locate_remaining_squads_bbox(can_cn_red, ax, ay)
+        self.assertGreaterEqual(rx1, 128)
+        self.assertLessEqual(rx1, 143)
+        self.assertGreaterEqual(rx2, 178)
+        self.assertLessEqual(rx2, 189)
+
+        # 空白纯色低对比画面必须安全回退默认相对框
+        blank = np.full((120, 585, 3), 80, dtype=np.uint8)
+        fb = locate_remaining_squads_bbox(blank, ax, ay, default_bbox=(-220, -3, -174, 28))
+        self.assertEqual(fb, (145, 11, 191, 42))
 
     @unittest.skipUnless(RED_REFERENCE.is_file(), "evo-pool reference image is not available")
     def test_red_reference_extracts_all_fields(self) -> None:
