@@ -20,8 +20,8 @@
       "source_overview_scale_1024": 88.0,
       "world_x_min": -45056.0,
       "world_x_max": 45056.0,
-      "world_y_min": -45056.0,
-      "world_y_max": 45056.0,
+      "world_y_min": -45057.0,
+      "world_y_max": 45055.0,
       "span_units": 90112.0,
       "span_meters": 2288.84,
       "px_per_meter": 0.894774,
@@ -30,7 +30,13 @@
       "minimap_sz4k_tiers": [664, 830, 920],
       "minimap_late_ring_sz4k_tiers": [384, 512],
       "minimap_m_per_px96": 4.8313,
-      "calibration_source": "liveapi_exact"
+      "ring_radii_units": {"1": 26500.0, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": 0.294078, "2": 0.144265, "3": 0.088778, "4": 0.044389, "5": 0.022195, "6": 0.0},
+      "ring_radii_source": "liveapi_exact",
+      "variants": [
+        {"slug": "worlds_edge__holiday", "map_code": "mp_rr_desertlands_holiday", "label": "holiday"}
+      ],
+      "calibration_source": "source_overview_official"
     },
     "olympus": {
       "map_slug": "olympus",
@@ -53,7 +59,13 @@
       "minimap_sz4k_tiers": [664, 830, 920],
       "minimap_late_ring_sz4k_tiers": [384, 512],
       "minimap_m_per_px96": 4.8313,
-      "calibration_source": "liveapi_exact"
+      "ring_radii_units": {"1": 22000.0, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": 0.244141, "2": 0.144265, "3": 0.088778, "4": 0.044389, "5": 0.022195, "6": 0.0},
+      "ring_radii_source": "liveapi_exact",
+      "variants": [
+        {"slug": "olympus__uh_winter", "map_code": "mp_rr_olympus_mu3_uh_winter", "label": "winter"}
+      ],
+      "calibration_source": "source_overview_official"
     },
     "storm_point": {
       "map_slug": "storm_point",
@@ -64,10 +76,10 @@
       "display_size": [2048, 2048],
       "units_per_px4k": 25.0,
       "source_overview_scale_1024": 100.0,
-      "world_x_min": -50575.0,
-      "world_x_max": 51825.0,
-      "world_y_min": -50275.0,
-      "world_y_max": 52125.0,
+      "world_x_min": -50606.0,
+      "world_x_max": 51794.0,
+      "world_y_min": -50261.0,
+      "world_y_max": 52139.0,
       "span_units": 102400.0,
       "span_meters": 2600.96,
       "px_per_meter": 0.787402,
@@ -76,7 +88,13 @@
       "minimap_sz4k_tiers": [584, 728, 808],
       "minimap_late_ring_sz4k_tiers": [336, 448],
       "minimap_m_per_px96": 4.8154,
-      "calibration_source": "liveapi_exact"
+      "ring_radii_units": {"1": 31000.0, "2": 15000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": 0.302734, "2": 0.146484, "3": 0.078125, "4": 0.039063, "5": 0.019531, "6": 0.0},
+      "ring_radii_source": "liveapi_exact",
+      "variants": [
+        {"slug": "storm_point__hopscotch", "map_code": "mp_rr_tropic_island_mu2_hopscotch", "label": "event"}
+      ],
+      "calibration_source": "source_overview_official"
     },
     "broken_moon": {
       "map_slug": "broken_moon",
@@ -87,10 +105,10 @@
       "display_size": [2048, 2048],
       "units_per_px4k": 21.0,
       "source_overview_scale_1024": 84.0,
-      "world_x_min": null,
-      "world_x_max": null,
-      "world_y_min": null,
-      "world_y_max": null,
+      "world_x_min": -45000.0,
+      "world_x_max": 41016.0,
+      "world_y_min": -42516.0,
+      "world_y_max": 43500.0,
       "span_units": 86016.0,
       "span_meters": 2184.81,
       "px_per_meter": 0.937383,
@@ -99,7 +117,13 @@
       "minimap_sz4k_tiers": [696, 872, 968],
       "minimap_late_ring_sz4k_tiers": [400, 536],
       "minimap_m_per_px96": 4.845,
-      "calibration_source": "minimap_atlas_scale_verified"
+      "ring_radii_units": {"1": null, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": null, "2": 0.151135, "3": 0.093006, "4": 0.046503, "5": 0.023251, "6": 0.0},
+      "ring_radii_source": "standard_r2_r6_r1_unverified",
+      "variants": [
+        {"slug": "broken_moon__uh", "map_code": "mp_rr_divided_moon_mu1_uh", "label": "event"}
+      ],
+      "calibration_source": "source_overview_official"
     },
     "e_district": {
       "map_slug": "e_district",
@@ -110,10 +134,10 @@
       "display_size": [2048, 2048],
       "units_per_px4k": 21.0,
       "source_overview_scale_1024": 84.0,
-      "world_x_min": null,
-      "world_x_max": null,
-      "world_y_min": null,
-      "world_y_max": null,
+      "world_x_min": -43008.0,
+      "world_x_max": 43008.0,
+      "world_y_min": -43008.0,
+      "world_y_max": 43008.0,
       "span_units": 86016.0,
       "span_meters": 2184.81,
       "px_per_meter": 0.937383,
@@ -122,7 +146,41 @@
       "minimap_sz4k_tiers": [696, 872, 968],
       "minimap_late_ring_sz4k_tiers": [400, 536],
       "minimap_m_per_px96": 4.845,
-      "calibration_source": "minimap_atlas_scale_verified"
+      "ring_radii_units": {"1": null, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": null, "2": 0.151135, "3": 0.093006, "4": 0.046503, "5": 0.023251, "6": 0.0},
+      "ring_radii_source": "standard_r2_r6_r1_unverified",
+      "variants": [
+        {"slug": "e_district__night", "map_code": "mp_rr_district_mu1_night", "label": "night"},
+        {"slug": "e_district__uh", "map_code": "mp_rr_district_mu1_uh", "label": "event"}
+      ],
+      "calibration_source": "source_overview_official"
+    },
+    "kings_canyon": {
+      "map_slug": "kings_canyon",
+      "map_code": "mp_rr_canyonlands_hu_avt",
+      "map_name": "Kings Canyon",
+      "map_name_zh": "诸王峡谷",
+      "image_size": [4096, 4096],
+      "display_size": [2048, 2048],
+      "units_per_px4k": 20.0,
+      "source_overview_scale_1024": 80.0,
+      "world_x_min": -37541.0,
+      "world_x_max": 44379.0,
+      "world_y_min": -38034.0,
+      "world_y_max": 43886.0,
+      "span_units": 81920.0,
+      "span_meters": 2080.77,
+      "px_per_meter": 0.984252,
+      "px4k_per_meter": 1.968504,
+      "atlas_px4k_per_minimap_px96": 9.5,
+      "minimap_sz4k_tiers": [730, 912, 1012],
+      "minimap_late_ring_sz4k_tiers": [422, 564],
+      "minimap_m_per_px96": 4.826,
+      "ring_radii_units": {"1": null, "2": 13000.0, "3": 8000.0, "4": 4000.0, "5": 2000.0, "6": 0.0},
+      "ring_radii_norm": {"1": null, "2": 0.158691, "3": 0.097656, "4": 0.048828, "5": 0.024414, "6": 0.0},
+      "ring_radii_source": "standard_r2_r6_r1_unverified",
+      "variants": [],
+      "calibration_source": "source_overview_official"
     }
   }
 }

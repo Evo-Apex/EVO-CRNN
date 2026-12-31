@@ -23,10 +23,14 @@ from preprocess.inmatch_cropper import (
     RING_CLOCK_CLOSE_ROI,
     RING_CLOCK_WAIT_ROI,
     RING_CLOSING_BAR_ROI,
+    RING_PHASE_BADGE_ROI,
     RingClockSample,
+    _load_ring_phase_templates,
     crop_inmatch_regions,
     detect_ring_closing_bar,
     has_minimap_frame,
+    read_ring_phase_badge,
+    read_ring_phase_badge_crop,
     solve_ring_clock_timeline,
 )
 
@@ -377,6 +381,37 @@ class InMatchReplayTests(unittest.TestCase):
         self.assertIsNone(steps_split[2].dx_px)
         self.assertEqual(steps_split[3].method, "anchor")
         self.assertEqual(steps_split[3].cum_x_px, 0.0)
+
+    def test_ring_phase_badge_6_templates_and_rejection(self) -> None:
+        loaded = _load_ring_phase_templates()
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        tpl_flat, rounds = loaded
+        self.assertEqual(rounds.tolist(), [1, 2, 3, 4, 5, 6])
+
+        # 用内置 6 模板构造带偏移与外圈白环的合成徽章 验证全 6 圈识别精确且拒绝空白或缩圈态
+        from preprocess.inmatch_cropper import RING_PHASE_TEMPLATES_PATH
+
+        tpl_u8 = np.load(RING_PHASE_TEMPLATES_PATH, allow_pickle=False)["templates_u8"]
+        for k in range(6):
+            badge = np.full((32, 32, 3), (38, 42, 46), dtype=np.uint8)
+            cv2.circle(badge, (16, 18), 11, (240, 240, 240), 2)
+            cv2.circle(badge, (16, 18), 9, (22, 24, 26), -1)
+            patch = np.clip(tpl_u8[k].astype(np.float32) * 0.9 + 24.0, 0, 255).astype(np.uint8)
+            badge[12:25, 11:22] = cv2.cvtColor(patch, cv2.COLOR_GRAY2BGR)
+            pred, sc = read_ring_phase_badge_crop(badge)
+            self.assertEqual(pred, k + 1, msg=f"round={k+1} score={sc}")
+            self.assertGreater(sc, 0.85)
+
+        # 纯黑空图与无白环亮色背景必须拒识
+        pred_blank, _ = read_ring_phase_badge_crop(np.zeros((32, 32, 3), dtype=np.uint8))
+        self.assertIsNone(pred_blank)
+        pred_noise, _ = read_ring_phase_badge_crop(np.full((32, 32, 3), 210, dtype=np.uint8))
+        self.assertIsNone(pred_noise)
+        # 缩圈态显式短路直接返回空
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        pred_close, _ = read_ring_phase_badge(frame, aspect="16:9", bars=None, ring_closing=True)
+        self.assertIsNone(pred_close)
 
 
 if __name__ == "__main__":

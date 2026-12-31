@@ -35,6 +35,12 @@
       "field_kind": "ring_clock",
       "format": "M:SS_or_S.CC_under_10s"
     },
+    "ring_phase_badge": {
+      "anchor": ["top", "left"],
+      "roi": [92, 302, 48, 48],
+      "unsqueeze_to_base_aspect": true,
+      "matcher": "inner_core_6_templates"
+    },
     "compass_strip": {
       "anchor": ["top", "center"],
       "roi": [660, 48, 600, 36],

@@ -8,12 +8,24 @@ all supported aspect ratios and letterbox configurations.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Sequence
 
 import cv2
 import numpy as np
 
 from .screen_cropper import ScreenMapping, detect_letterbox_bars, parse_aspect
+
+RING_PHASE_TEMPLATES_PATH = Path(__file__).resolve().parent / "assets" / "ring_phase_templates.npz"
+_RING_BADGE_YY, _RING_BADGE_XX = np.ogrid[:25, :25]
+_RING_BADGE_RR = np.hypot(_RING_BADGE_XX - 12.0, _RING_BADGE_YY - 12.0)
+_RING_BADGE_RING_MASK = (_RING_BADGE_RR >= 9.4) & (_RING_BADGE_RR <= 11.8)
+_RING_BADGE_MOAT_MASK = (_RING_BADGE_RR >= 5.2) & (_RING_BADGE_RR <= 8.8)
+_RING_BADGE_CORE_MASK = _RING_BADGE_RR <= 5.2
+_RING_BADGE_TPL = np.zeros((25, 25), dtype=np.float32)
+_RING_BADGE_TPL[_RING_BADGE_RING_MASK] = 1.0
+_RING_BADGE_TPL[_RING_BADGE_MOAT_MASK] = -float(_RING_BADGE_RING_MASK.sum()) / float(_RING_BADGE_MOAT_MASK.sum())
+_RING_PHASE_CACHE: tuple[np.ndarray, np.ndarray] | None = None
 
 # 1920x1080 基准参考坐标 均贴顶部对应边缘换算
 MINIMAP_ANCHOR: tuple[str, str] = ("top", "left")
@@ -137,6 +149,121 @@ def detect_ring_closing_bar(bar_bgr: np.ndarray) -> tuple[bool, float]:
     warm_ok = bool(run_ratio >= 0.18 and left_edge_hit >= 0.60)
     border_ok = bool(border_score >= 0.68)
     return bool(border_ok or warm_ok), round(max(border_score, run_ratio), 4)
+
+
+def _load_ring_phase_templates() -> tuple[np.ndarray, np.ndarray] | None:
+    """Load and unit-normalize the 6 pure inner-digit 13x11 ring phase templates."""
+    global _RING_PHASE_CACHE
+    if _RING_PHASE_CACHE is not None:
+        return _RING_PHASE_CACHE
+    if not RING_PHASE_TEMPLATES_PATH.is_file():
+        return None
+    z = np.load(RING_PHASE_TEMPLATES_PATH, allow_pickle=False)
+    tpl_u8 = z["templates_u8"].astype(np.float32) / 255.0
+    rounds = z["rounds"].astype(np.int32)
+    zm = tpl_u8 - tpl_u8.mean(axis=(1, 2), keepdims=True)
+    flat = zm.reshape(len(rounds), -1)
+    norms = np.maximum(np.linalg.norm(flat, axis=1, keepdims=True), 1e-6)
+    _RING_PHASE_CACHE = (flat / norms, rounds)
+    return _RING_PHASE_CACHE
+
+
+def read_ring_phase_badge_crop(
+    badge_img: np.ndarray,
+    *,
+    min_ring_ncc: float = 0.48,
+    min_digit_ncc: float = 0.72,
+    min_margin: float = 0.035,
+) -> tuple[int | None, float]:
+    """Read ring round 1..6 from a cropped RING_PHASE_BADGE_ROI via ring alignment and 6 inner templates.
+
+    Avoids outer white-ring confusion on small badges and rejects closing-bar,
+    Tab, and non-badge frames without invoking ConvCTCv2.
+    """
+    if badge_img is None or badge_img.size == 0 or badge_img.shape[0] < 12 or badge_img.shape[1] < 12:
+        return None, 0.0
+    loaded = _load_ring_phase_templates()
+    if loaded is None:
+        return None, 0.0
+    tpl_flat, rounds = loaded
+
+    if badge_img.ndim == 3:
+        g = cv2.cvtColor(badge_img, cv2.COLOR_BGR2GRAY)
+    else:
+        g = badge_img
+    if g.shape != (32, 32):
+        interp = cv2.INTER_AREA if g.shape[0] > 32 else cv2.INTER_LINEAR
+        g32 = cv2.resize(g, (32, 32), interpolation=interp)
+    else:
+        g32 = g
+
+    gf = g32.astype(np.float32)
+    if float(gf.std()) < 12.0:
+        return None, 0.0
+
+    # 先用白色外环与暗色护城河模板精确定位圆心 兼容多画幅纵向偏移并拦截非徽章画面
+    gpad = cv2.copyMakeBorder(gf, 2, 4, 2, 2, cv2.BORDER_REPLICATE)
+    res = cv2.matchTemplate(gpad, _RING_BADGE_TPL, cv2.TM_CCOEFF_NORMED)
+    _, mv, _, ml = cv2.minMaxLoc(res)
+    if not np.isfinite(mv) or float(mv) < min_ring_ncc or ml[0] < 0 or ml[1] < 0:
+        return None, 0.0
+
+    patch = gpad[ml[1] : ml[1] + 25, ml[0] : ml[0] + 25]
+    r_vals = patch[_RING_BADGE_RING_MASK]
+    m_vals = patch[_RING_BADGE_MOAT_MASK]
+    c_vals = patch[_RING_BADGE_CORE_MASK]
+    r_val = float(r_vals.mean())
+    m_val = float(m_vals.mean())
+    c_span = float(c_vals.max() - c_vals.min())
+    if r_val < 135.0 or (r_val - m_val) < 60.0 or c_span < 55.0:
+        return None, 0.0
+
+    cx = int(ml[0]) + 10
+    cy = int(ml[1]) + 10
+    if not (6 <= cx <= 25 and 6 <= cy <= 26):
+        return None, 0.0
+
+    # 仅截取圆内纯数字核心避开白色外环 做九邻域微移向量化点积匹配六套数字模板
+    dpad = cv2.copyMakeBorder(gf, 8, 8, 8, 8, cv2.BORDER_REPLICATE)
+    y0 = cy + 2
+    x0 = cx + 3
+    patches = np.stack(
+        [dpad[y0 + dy : y0 + 13 + dy, x0 + dx : x0 + 11 + dx].reshape(-1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)],
+        axis=0,
+    )
+    patches -= patches.mean(axis=1, keepdims=True)
+    p_norms = np.linalg.norm(patches, axis=1, keepdims=True)
+    if float(p_norms.max()) < 1e-3:
+        return None, 0.0
+    sim = (patches / np.maximum(p_norms, 1e-6)) @ tpl_flat.T
+    scores = sim.max(axis=0)
+    order = np.argsort(scores)[::-1]
+    best_i = int(order[0])
+    best_s = float(scores[best_i])
+    margin = best_s - float(scores[int(order[1])])
+    if best_s >= min_digit_ncc and margin >= min_margin:
+        return int(rounds[best_i]), round(best_s, 4)
+    return None, round(best_s, 4)
+
+
+def read_ring_phase_badge(
+    img_bgr: np.ndarray,
+    *,
+    aspect: str | float | None = None,
+    bars: tuple[float, float, float, float] | str | None = "auto",
+    ring_closing: bool | None = None,
+) -> tuple[int | None, float]:
+    """Crop RING_PHASE_BADGE_ROI from a full frame and decode round 1..6 during wait phase."""
+    if ring_closing is True or img_bgr is None or img_bgr.size == 0:
+        return None, 0.0
+    asp, resolved_bars = resolve_bars(img_bgr, aspect=aspect, bars=bars)
+    m_tl = ScreenMapping.create(img_bgr.shape, RING_ANCHOR, asp, resolved_bars)
+    if ring_closing is None:
+        is_close, _ = detect_ring_closing_bar(m_tl.cut(img_bgr, RING_CLOSING_BAR_ROI))
+        if is_close:
+            return None, 0.0
+    badge = unsqueeze_crop_to_base_aspect(m_tl.cut(img_bgr, RING_PHASE_BADGE_ROI), m_tl)
+    return read_ring_phase_badge_crop(badge)
 
 
 @dataclass(frozen=True)
