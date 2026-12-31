@@ -39,6 +39,28 @@
   function stabilizePtsTelemetry(pts) {
     var n = pts.length;
     if (n < 2) return;
+
+    // 清理每段末尾无后续落地帧的伪跳伞 如掉线或报错界面
+    var si0 = 0;
+    while (si0 < n) {
+      var segCur = pts[si0].segment_id;
+      var si1 = si0;
+      while (si1 < n && pts[si1].segment_id === segCur) si1++;
+      var lastGround = -1;
+      for (var lg = si1 - 1; lg >= si0; lg--) {
+        if (pts[lg].state !== "skydive" && pts[lg].state !== "lost") {
+          lastGround = lg;
+          break;
+        }
+      }
+      if (lastGround >= si0 && lastGround < si1 - 1) {
+        for (var tl = lastGround + 1; tl < si1; tl++) {
+          if (pts[tl].state === "skydive") pts[tl].state = "lost";
+        }
+      }
+      si0 = si1;
+    }
+
     var firstGround = -1;
     for (var g = 0; g < n; g++) {
       if (pts[g].segment_id === 0 && pts[g].state !== "skydive") {
@@ -79,44 +101,144 @@
       for (var k1 = lIdx + 1; k1 < n; k1++) pts[k1].ring_phase = pts[lIdx].ring_phase;
     }
 
-    var runI = 0;
-    while (runI < n) {
-      var rPh = pts[runI].ring_phase;
-      if (rPh == null) { runI++; continue; }
-      var rCls = Boolean(pts[runI].ring_closing);
-      var runJ = runI;
-      while (runJ + 1 < n && pts[runJ + 1].ring_phase === rPh && Boolean(pts[runJ + 1].ring_closing) === rCls) runJ++;
-      var maxSec = rCls ? 299 : 240;
-      var tzList = [];
-      for (var rk = runI; rk <= runJ; rk++) {
-        var sc = pts[rk].ring_clock_sec;
-        if (sc != null && Number.isFinite(Number(sc)) && Number(sc) >= 0 && Number(sc) <= maxSec) {
-          tzList.push(pts[rk].t + Number(sc));
+    function lockTZero(list) {
+      if (list.length < 2) return list.length === 1 ? list[0] : null;
+      var bestInl = [];
+      for (var ti = 0; ti < list.length; ti++) {
+        var inl = [];
+        for (var tj = 0; tj < list.length; tj++) {
+          if (Math.abs(list[tj] - list[ti]) <= 3.0) inl.push(list[tj]);
+        }
+        if (inl.length > bestInl.length) bestInl = inl;
+      }
+      if (bestInl.length < 2) return null;
+      bestInl.sort(function (x, y) { return x - y; });
+      return bestInl[Math.floor(bestInl.length / 2)];
+    }
+
+    // 识别跳轮后紧接下轮等待期的真实缩圈归属 例如成盒错过 R2 等待期但复活落在 R2 缩圈尾段
+    var rawRuns = [];
+    var rScan = 0;
+    while (rScan < n) {
+      var rp0 = pts[rScan].ring_phase;
+      var rc0 = Boolean(pts[rScan].ring_closing);
+      var rEnd = rScan;
+      while (
+        rEnd + 1 < n &&
+        pts[rEnd + 1].ring_phase === rp0 &&
+        Boolean(pts[rEnd + 1].ring_closing) === rc0 &&
+        pts[rEnd + 1].t - pts[rEnd].t <= 12.0
+      ) rEnd++;
+      var maxS0 = rc0 ? 299 : 240;
+      var tzs0 = [];
+      for (var rkk = rScan; rkk <= rEnd; rkk++) {
+        var sc0 = pts[rkk].ring_clock_sec;
+        if (sc0 != null && Number.isFinite(Number(sc0)) && Number(sc0) >= 0 && Number(sc0) <= maxS0) {
+          tzs0.push(pts[rkk].t + Number(sc0));
         }
       }
-      if (tzList.length >= 2) {
-        var bestInl = [];
-        for (var ti = 0; ti < tzList.length; ti++) {
-          var inl = [];
-          for (var tj = 0; tj < tzList.length; tj++) {
-            if (Math.abs(tzList[tj] - tzList[ti]) <= 2.5) inl.push(tzList[tj]);
-          }
-          if (inl.length > bestInl.length) bestInl = inl;
+      rawRuns.push({
+        i0: rScan,
+        i1: rEnd,
+        t0: pts[rScan].t,
+        t1: pts[rEnd].t,
+        phase: rp0,
+        closing: rc0,
+        tZero: lockTZero(tzs0)
+      });
+      rScan = rEnd + 1;
+    }
+    var firstCloseZeroByPh = {};
+    for (var ri0 = 0; ri0 < rawRuns.length; ri0++) {
+      var rr0 = rawRuns[ri0];
+      if (rr0.phase != null && rr0.closing && rr0.tZero != null && firstCloseZeroByPh[rr0.phase] == null) {
+        firstCloseZeroByPh[rr0.phase] = rr0.tZero;
+      }
+    }
+    for (var ri1 = 0; ri1 < rawRuns.length; ri1++) {
+      var rr1 = rawRuns[ri1];
+      if (rr1.phase == null || !rr1.closing || rr1.tZero == null) continue;
+      var baseZero = firstCloseZeroByPh[rr1.phase];
+      if (baseZero == null || rr1.tZero <= baseZero + 40.0) continue;
+      var nextWait = null;
+      for (var ri2 = ri1 + 1; ri2 < rawRuns.length; ri2++) {
+        if (rawRuns[ri2].phase != null && !rawRuns[ri2].closing && rawRuns[ri2].phase >= rr1.phase + 2) {
+          nextWait = rawRuns[ri2];
+          break;
         }
-        if (bestInl.length >= 2) {
-          bestInl.sort(function (x, y) { return x - y; });
-          var tzLock = bestInl[Math.floor(bestInl.length / 2)];
-          for (var rk2 = runI; rk2 <= runJ; rk2++) {
-            var rem = tzLock - pts[rk2].t;
-            if (rem >= -0.4 && rem <= maxSec + 1.0) {
-              var si = clamp(Math.round(rem), 0, maxSec);
-              pts[rk2].ring_clock_sec = si;
-              pts[rk2].ring_clock = fmtRingClock(si);
+      }
+      if (nextWait && nextWait.t0 - rr1.tZero <= 25.0 && nextWait.t0 >= rr1.tZero - 5.0) {
+        var deducedPh = nextWait.phase - 1;
+        for (var rfix = rr1.i0; rfix <= nextWait.i0 - 1; rfix++) {
+          if (pts[rfix].t >= rr1.t0 - 1.0 && pts[rfix].t <= nextWait.t0) {
+            pts[rfix].ring_phase = deducedPh;
+          }
+        }
+      }
+    }
+
+    // 汇总每轮全局等待零点与缩圈零点 全场圈时统一 复活跳伞或短遮挡期间自动连续推算
+    var waitZeros = {};
+    var closeZeros = {};
+    for (var phScan = 1; phScan <= 6; phScan++) {
+      var wList = [], cList = [];
+      for (var pIdx = 0; pIdx < n; pIdx++) {
+        if (pts[pIdx].ring_phase !== phScan) continue;
+        var scv = pts[pIdx].ring_clock_sec;
+        if (scv == null || !Number.isFinite(Number(scv))) continue;
+        var scNum = Number(scv);
+        if (pts[pIdx].ring_closing) {
+          if (scNum >= 0 && scNum <= 299) cList.push(pts[pIdx].t + scNum);
+        } else {
+          if (scNum >= 0 && scNum <= 240) wList.push(pts[pIdx].t + scNum);
+        }
+      }
+      var wz = lockTZero(wList);
+      var cz = lockTZero(cList);
+      if (wz != null) waitZeros[phScan] = wz;
+      if (cz != null) closeZeros[phScan] = cz;
+    }
+
+    for (var phFill = 1; phFill <= 6; phFill++) {
+      var wZero = waitZeros[phFill];
+      var cZero = closeZeros[phFill];
+      var prevCZero = closeZeros[phFill - 1];
+      if (wZero != null) {
+        var wStart = prevCZero != null ? prevCZero + 0.5 : (firstGround >= 0 ? pts[firstGround].t : 0);
+        for (var wf = 0; wf < n; wf++) {
+          if (pts[wf].ring_phase !== phFill) continue;
+          if (pts[wf].t >= wStart && pts[wf].t <= wZero + 0.4) {
+            var wRem = clamp(Math.round(wZero - pts[wf].t), 0, 240);
+            pts[wf].ring_closing = false;
+            pts[wf].ring_clock_sec = wRem;
+            pts[wf].ring_clock = fmtRingClock(wRem);
+          }
+        }
+      }
+      if (cZero != null) {
+        var cStart = wZero != null ? wZero + 0.5 : null;
+        if (cStart == null) {
+          for (var cf0 = 0; cf0 < n; cf0++) {
+            if (pts[cf0].ring_phase === phFill && pts[cf0].ring_closing) {
+              cStart = pts[cf0].t;
+              break;
+            }
+          }
+        }
+        if (cStart != null && cZero > cStart + 2.0) {
+          for (var cf = 0; cf < n; cf++) {
+            if (pts[cf].t >= cStart && pts[cf].t <= cZero + 0.4) {
+              if (pts[cf].ring_phase == null || pts[cf].ring_phase === phFill) {
+                var cRem = clamp(Math.round(cZero - pts[cf].t), 0, 299);
+                pts[cf].ring_phase = phFill;
+                pts[cf].ring_closing = true;
+                pts[cf].ring_clock_sec = cRem;
+                pts[cf].ring_clock = fmtRingClock(cRem);
+              }
             }
           }
         }
       }
-      runI = runJ + 1;
     }
 
     var lastSq = null, lastPl = null, lastDmg = null, lastK = null, lastA = null;
@@ -649,8 +771,22 @@
     var ringsByRound = sp.ringsByRound || {};
     var roundWindows = sp.roundWindows || {};
 
+    function hasRecentCloseMate(spreadPts, t, segId, maxWinSec, maxDistM) {
+      if (!spreadPts || !spreadPts.length) return false;
+      for (var k = 0; k < spreadPts.length; k++) {
+        var p = spreadPts[k];
+        if (segId != null && p.segment_id != null && Number(p.segment_id) !== Number(segId)) continue;
+        var dt = Math.abs((Number(p.t) || 0) - t);
+        if (dt <= maxWinSec && p.nearest_mate_m != null && Number(p.nearest_mate_m) <= maxDistM) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     // 优先使用实时小地图队友估算坐标（±3.5s），缺失时回退至最近 130s 内的大地图锚点队友位置
     var spreadInfo = findSpreadAt(sp.spreadPts, t, pose ? pose.segment_id : null);
+    var mateNearRecently = hasRecentCloseMate(sp.spreadPts, t, pose ? pose.segment_id : null, 6.0, 40.0);
     var tm = [];
     var tmSource = "fullmap";
     if (spreadInfo && Array.isArray(spreadInfo.mates_xy) && spreadInfo.mates_xy.length) {
@@ -720,7 +856,8 @@
             closeProgress: u,
             teammates: tm,
             teammateSource: tmSource,
-            spreadInfo: spreadInfo
+            spreadInfo: spreadInfo,
+            mateNearRecently: mateNearRecently
           };
         }
       }
@@ -735,7 +872,8 @@
           closeProgress: 0,
           teammates: tm,
           teammateSource: tmSource,
-          spreadInfo: spreadInfo
+          spreadInfo: spreadInfo,
+          mateNearRecently: mateNearRecently
         };
       }
       if (activeRound === 1 && (tClose == null || t < tClose)) {
@@ -748,7 +886,8 @@
           closeProgress: 0,
           teammates: tm,
           teammateSource: tmSource,
-          spreadInfo: spreadInfo
+          spreadInfo: spreadInfo,
+          mateNearRecently: mateNearRecently
         };
       }
       return {
@@ -760,7 +899,8 @@
         closeProgress: 0,
         teammates: tm,
         teammateSource: tmSource,
-        spreadInfo: spreadInfo
+        spreadInfo: spreadInfo,
+        mateNearRecently: mateNearRecently
       };
     }
 
@@ -822,7 +962,7 @@
             '<span role="separator" aria-orientation="vertical" class="rmap-sep"></span>' +
             '<div role="group" aria-label="视角控制" class="rmap-seg">' +
               '<button type="button" data-all-rings="1" aria-pressed="false" title="同屏叠加所有已观测安全区（R1–R6）">全圈</button>' +
-              '<button type="button" data-follow="1" aria-pressed="false" title="播放时镜头自动跟随玩家">跟随</button>' +
+              '<button type="button" data-follow="1" aria-pressed="true" title="播放时镜头自动跟随玩家">跟随</button>' +
               '<button type="button" data-zoom="in" aria-label="放大地图" title="放大">+</button>' +
               '<button type="button" data-zoom="out" aria-label="缩小地图" title="缩小">−</button>' +
               '<button type="button" data-zoom="reset" aria-label="重置视角" title="重置视角">重置</button>' +
@@ -872,7 +1012,7 @@
       mode: "trail",
       allRings: false,
       focusRound: null,
-      follow: false,
+      follow: true,
       t: 0,
       zoom: 1,
       panX: 0.5,
@@ -1073,6 +1213,27 @@
       ctx.fillStyle = bgColor;
       ctx.fillRect(0, 0, cssSize, cssSize);
 
+      var sp = state.spatial;
+      var curT = state.t;
+      var pose = sp ? interpolatePose(sp.pts, curT) : null;
+      // 在底图与前景渲染之前先完成跟随镜头插值 消除底图和轨迹之间的错帧抖动
+      if (sp && state.follow && pose && pose.xy && !state.drag) {
+        var fdx = pose.xy[0] - state.panX;
+        var fdy = pose.xy[1] - state.panY;
+        var fdist = Math.hypot(fdx, fdy);
+        if (fdist > 0.14) {
+          state.panX = pose.xy[0];
+          state.panY = pose.xy[1];
+        } else if (fdist > 0.00025) {
+          state.panX += fdx * 0.22;
+          state.panY += fdy * 0.22;
+          scheduleDraw();
+        } else {
+          state.panX = pose.xy[0];
+          state.panY = pose.xy[1];
+        }
+      }
+
       // 1. 可选本地底图 或 战术坐标系网格
       var tl = worldToScreen(0, 0, cssSize);
       var br = worldToScreen(1, 1, cssSize);
@@ -1124,16 +1285,9 @@
       ctx.lineWidth = 1.2;
       ctx.strokeRect(tl[0], tl[1], mapW, mapH);
 
-      var sp = state.spatial;
       if (!sp) return;
-      var curT = state.t;
 
       // 2. 缩圈动画（毒圈外部轻染色 + 当前安全区圈 + 下阶段目标白圈）
-      var pose = interpolatePose(sp.pts, curT);
-      if (state.follow && pose && pose.xy && !state.drag) {
-        state.panX += (pose.xy[0] - state.panX) * 0.28;
-        state.panY += (pose.xy[1] - state.panY) * 0.28;
-      }
       var rings = interpolateRings(sp, curT, pose);
       var showAllRings = state.allRings || state.mode === "full" || state.focusRound != null;
       if (rings.current) {
@@ -1659,13 +1813,12 @@
           } else if (pose.state === "gap") {
             blParts.push("<span>观战间隔</span>");
           }
-          // 实时圈内 / 圈外距边距离（仅在当前轮次安全区已实测确认时展示）
-          var evalZone = (state.focusRound != null && sp.ringsByRound && sp.ringsByRound[state.focusRound])
-            ? sp.ringsByRound[state.focusRound]
-            : rings.activeZone;
+          // 实时圈内 / 圈外距边距离 始终绑定当前时刻所在圈次 避免被历史点选圈次卡住
+          var evalZone = rings.activeZone || null;
+          var evalRound = rings.activeRound != null ? rings.activeRound : (evalZone && evalZone.round != null ? evalZone.round : null);
           if (pose.xy && evalZone && Number.isFinite(evalZone.r)) {
             var edgeNorm = evalZone.r - Math.hypot(pose.xy[0] - evalZone.cx, pose.xy[1] - evalZone.cy);
-            var rPrefix = state.focusRound != null ? ("R" + state.focusRound + " ") : "";
+            var rPrefix = evalRound != null ? ("R" + evalRound + " ") : "";
             if (sp.mapSpanMeters) {
               var edgeM = Math.round(Math.abs(edgeNorm) * sp.mapSpanMeters);
               if (edgeNorm >= 0) {
@@ -1677,11 +1830,15 @@
               blParts.push(edgeNorm >= 0 ? '<span class="rmap-bl-in">' + rPrefix + "安全区内</span>" : '<span class="rmap-bl-out">' + rPrefix + "圈外</span>");
             }
           }
-          // 实时最近队友距离
+          // 实时最近队友距离 队友与自己重合进中心掩码时结合邻近窗避免误报视野外
           if (rings.spreadInfo && rings.spreadInfo.nearest_mate_m != null) {
             blParts.push("<span>队友 " + Math.round(Number(rings.spreadInfo.nearest_mate_m)) + "m</span>");
           } else if (rings.spreadInfo && rings.spreadInfo.out_of_range_count > 0) {
-            blParts.push('<span class="rmap-bl-out">队友在视野外</span>');
+            if (rings.mateNearRecently) {
+              blParts.push("<span>队友在附近</span>");
+            } else {
+              blParts.push('<span class="rmap-bl-out">队友在视野外</span>');
+            }
           } else if (pose.xy && validTmPts.length && sp.mapSpanMeters) {
             var minTmM = Infinity;
             for (var dm = 0; dm < validTmPts.length; dm++) {
@@ -1919,8 +2076,25 @@
           if (anchorsLeg) anchorsLeg.hidden = ancCnt === 0;
           renderSquadBadges(replay);
           loadBackdrop(replay.map_slug || null);
-          if (state.mode === "full") resetFullView();
-          else fitToTrajectory();
+          if (state.mode === "full") {
+            resetFullView();
+          } else if (state.follow && state.spatial && state.spatial.pts && state.spatial.pts.length) {
+            var fp = interpolatePose(state.spatial.pts, state.t);
+            if (!fp || !fp.xy) {
+              for (var ip = 0; ip < state.spatial.pts.length; ip++) {
+                if (state.spatial.pts[ip].xy) { fp = state.spatial.pts[ip]; break; }
+              }
+            }
+            if (fp && fp.xy) {
+              state.panX = fp.xy[0];
+              state.panY = fp.xy[1];
+              state.zoom = 2.4;
+            } else {
+              fitToTrajectory();
+            }
+          } else {
+            fitToTrajectory();
+          }
         }
         scheduleDraw();
       },

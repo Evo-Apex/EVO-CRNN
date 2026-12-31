@@ -699,10 +699,6 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
 .rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar {
   display: none;
 }
-html:not(.in-app):has(.rec-watch),
-html:not(.in-app):has(.rpage) {
-  scrollbar-gutter: stable;
-}
 .rec-combat-press-empty { margin: 8px 0 0; font-size: 12.5px; }
 .rec-combat-press-empty[hidden] { display: none; }
 

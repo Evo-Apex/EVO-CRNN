@@ -448,9 +448,42 @@
       });
   }
 
+  var syncRaf = 0;
+  function syncMediaTime() {
+    var cur = video.currentTime || 0;
+    if (chartWidget) chartWidget.setTime(cur);
+    if (mapWidget) mapWidget.setTime(cur);
+  }
+  function stopSyncLoop() {
+    if (syncRaf) {
+      cancelAnimationFrame(syncRaf);
+      syncRaf = 0;
+    }
+  }
+  function tickSyncLoop() {
+    syncRaf = 0;
+    syncMediaTime();
+    if (!video.paused && !video.ended) {
+      syncRaf = requestAnimationFrame(tickSyncLoop);
+    }
+  }
+  function startSyncLoop() {
+    if (syncRaf || video.paused || video.ended) return;
+    syncRaf = requestAnimationFrame(tickSyncLoop);
+  }
+
+  video.addEventListener("play", startSyncLoop);
+  video.addEventListener("pause", function () {
+    stopSyncLoop();
+    syncMediaTime();
+  });
+  video.addEventListener("ended", function () {
+    stopSyncLoop();
+    syncMediaTime();
+  });
+  video.addEventListener("seeked", syncMediaTime);
   video.addEventListener("timeupdate", function () {
-    if (chartWidget) chartWidget.setTime(video.currentTime || 0);
-    if (mapWidget) mapWidget.setTime(video.currentTime || 0);
+    if (video.paused || video.ended) syncMediaTime();
   });
 
   runBtn.addEventListener("click", function () {
@@ -487,7 +520,10 @@
       });
   });
 
-  window.addEventListener("pagehide", stopPoll);
+  window.addEventListener("pagehide", function () {
+    stopPoll();
+    stopSyncLoop();
+  });
 
   fetch(root.dataset.replayUrl, { credentials: "same-origin" })
     .then(function (r) { return r.json(); })

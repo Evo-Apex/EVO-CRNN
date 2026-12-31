@@ -1685,7 +1685,7 @@ def _classify_true_skydive_mask(
         # 段首落地前：真正跳伞
         for k in range(seg_start, first_visible):
             out[k] = True
-        # 落地之后：仅长时连续无小地图才标为跳伞
+        # 落地之后 仅中途起飞且后续重新落地才标为跳伞 末尾掉线或报错过场留作 lost
         k = first_visible
         while k < seg_end:
             if not raw_mask[k]:
@@ -1695,8 +1695,10 @@ def _classify_true_skydive_mask(
             while k < seg_end and raw_mask[k]:
                 k += 1
             r_end = k
+            if r_end >= seg_end:
+                continue
             t0 = float(vo_steps[r_start - 1].t) if r_start > seg_start else float(vo_steps[r_start].t)
-            t1 = float(vo_steps[r_end].t) if r_end < seg_end else float(vo_steps[r_end - 1].t)
+            t1 = float(vo_steps[r_end].t)
             if (t1 - t0) >= min_mid_skydive_sec:
                 for m in range(r_start, r_end):
                     out[m] = True

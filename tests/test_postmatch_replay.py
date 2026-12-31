@@ -1556,6 +1556,17 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertEqual(pts[5]["minimap_state"], "skydive")
         self.assertIsNone(pts[5]["minimap_xy"])
 
+    def test_trailing_disconnect_no_minimap_never_marked_skydive(self):
+        # 落地后段末掉线或报错界面的无小地图尾段不得标为跳伞
+        steps = [
+            ra.minimap_vo.VoStep(t=0.0, segment_id=0, dx_px=None, dy_px=None, cum_x_px=0.0, cum_y_px=0.0, method="skydive", state="skydive", confidence=0.0, inliers=0, psr=0.0, dt=0.0),
+            ra.minimap_vo.VoStep(t=10.0, segment_id=0, dx_px=0.0, dy_px=0.0, cum_x_px=0.0, cum_y_px=0.0, method="lk", state="locked", confidence=0.9, inliers=12, psr=0.0, dt=10.0),
+            ra.minimap_vo.VoStep(t=20.0, segment_id=0, dx_px=None, dy_px=None, cum_x_px=0.0, cum_y_px=0.0, method="skydive", state="skydive", confidence=0.0, inliers=0, psr=0.0, dt=10.0),
+            ra.minimap_vo.VoStep(t=28.0, segment_id=0, dx_px=None, dy_px=None, cum_x_px=0.0, cum_y_px=0.0, method="skydive", state="skydive", confidence=0.0, inliers=0, psr=0.0, dt=8.0),
+        ]
+        eff = ra._classify_true_skydive_mask(steps, [True, False, True, True], min_mid_skydive_sec=6.0)
+        self.assertEqual(eff, [True, False, False, False])
+
 
 if __name__ == "__main__":
     unittest.main()
