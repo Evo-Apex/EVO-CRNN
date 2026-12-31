@@ -56,6 +56,23 @@ class PreprocessUnitTests(unittest.TestCase):
         self.assertEqual(frame.status, "skipped_aspect")
         self.assertIsNone(frame.canonical)
 
+        ultra_flat = np.zeros((80, 1000, 3), dtype=np.uint8)
+        frame_flat = self.detector.detect(ultra_flat)
+        self.assertEqual(frame_flat.status, "skipped_aspect")
+        self.assertIsNone(frame_flat.canonical)
+
+    def test_stretched_5x4_hud_strip_accepted(self) -> None:
+        # 校验 5 比 4 拉伸到 16 比 9 与 4 比 3 拉伸到 21 比 9 的扁平条带都能正常归一
+        strip_5x4 = np.zeros((85, 585, 3), dtype=np.uint8)
+        frame_5x4 = self.detector.detect(strip_5x4)
+        self.assertEqual(frame_5x4.status, "ok")
+        self.assertEqual(frame_5x4.canonical.shape[:2], (120, 585))
+
+        strip_4x3_uw = np.zeros((90, 768, 3), dtype=np.uint8)
+        frame_uw = self.detector.detect(strip_4x3_uw)
+        self.assertEqual(frame_uw.status, "ok")
+        self.assertEqual(frame_uw.canonical.shape[:2], (120, 585))
+
     def test_canonicalization_from_small_hud(self) -> None:
         small = np.zeros((90, 439, 3), dtype=np.uint8)
         frame = self.detector.detect(small)
