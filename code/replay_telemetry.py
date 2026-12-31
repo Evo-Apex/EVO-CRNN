@@ -467,17 +467,169 @@ def _attach_fight_formations(
     return out_fights
 
 
+# 单锚点主时钟官方缩圈时长预设 实测与经典两套
+_RING_PRESETS: dict[str, dict[int, tuple[int, int]]] = {
+    "br_live": {
+        1: (180, 264),
+        2: (124, 101),
+        3: (94, 47),
+        4: (94, 52),
+        5: (60, 40),
+        6: (30, 60),
+    },
+    "br_ranked_s24": {
+        1: (180, 160),
+        2: (120, 100),
+        3: (90, 60),
+        4: (75, 40),
+        5: (60, 40),
+        6: (30, 60),
+    },
+    "br_classic": {
+        1: (180, 180),
+        2: (165, 120),
+        3: (135, 90),
+        4: (105, 60),
+        5: (90, 45),
+        6: (60, 60),
+    },
+}
+
+
 def _fmt_ring_clock_str(sec: int) -> str:
     s = max(0, int(sec))
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
-def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """按物理连续规律补全圈号 缩圈态 倒计时 剩余队人数 累计伤害与朝向 消除回放闪烁"""
+def _build_master_ring_timeline(
+    obs_runs: Sequence[tuple[int, bool, float, float, float, int]],
+    max_t: float,
+    *,
+    match_tol: float = 3.5,
+) -> list[dict[str, Any]]:
+    """根据各段浮点和零点观测锁定单锚点主时钟 失配时回退观测段"""
+    if not obs_runs:
+        return []
+    # 汇总各轮次与缩圈状态最大内点簇 作为主时钟锁定候选
+    best_by_key: dict[tuple[int, bool], tuple[int, bool, float, float, float, int]] = {}
+    for run in obs_runs:
+        key = (run[0], run[1])
+        prev = best_by_key.get(key)
+        if prev is None or run[5] > prev[5]:
+            best_by_key[key] = run
+
+    # 剔除与同轮次另一状态零点几乎重合的误判小簇
+    clean_obs: dict[tuple[int, bool], tuple[int, bool, float, float, float, int]] = {}
+    rounds_seen = sorted({k[0] for k in best_by_key})
+    for r in rounds_seen:
+        w = best_by_key.get((r, False))
+        c = best_by_key.get((r, True))
+        if w is not None and c is not None and abs(c[4] - w[4]) <= 4.0:
+            if c[5] >= w[5]:
+                clean_obs[(r, True)] = c
+            else:
+                clean_obs[(r, False)] = w
+        else:
+            if w is not None:
+                clean_obs[(r, False)] = w
+            if c is not None:
+                clean_obs[(r, True)] = c
+
+    # 以第一圈为唯一主锚点校验其余观测段 偏差超限时回退观测段
+    best_preset: tuple[float, float, list[dict[str, Any]]] | None = None
+    r1_w = clean_obs.get((1, False))
+    r1_c = clean_obs.get((1, True))
+    if r1_w is not None or r1_c is not None:
+        for preset in _RING_PRESETS.values():
+            if r1_w is not None:
+                t_r1_close_start = float(r1_w[4])
+                anchor_key = (1, False)
+            else:
+                assert r1_c is not None
+                t_r1_close_start = float(r1_c[4]) - float(preset[1][1])
+                anchor_key = (1, True)
+
+            pred_tz: dict[tuple[int, bool], float] = {}
+            tl_cands: list[dict[str, Any]] = []
+            cur_t = t_r1_close_start - float(preset[1][0])
+            for r in sorted(preset):
+                w_dur, c_dur = preset[r]
+                w_start = cur_t
+                w_zero = w_start + float(w_dur)
+                c_start = w_zero
+                c_zero = c_start + float(c_dur)
+                pred_tz[(r, False)] = w_zero
+                pred_tz[(r, True)] = c_zero
+                if w_start <= max_t + 5.0:
+                    tl_cands.append({
+                        "round": int(r),
+                        "closing": False,
+                        "t_start": round(max(0.0, w_start), 2),
+                        "t_zero": round(w_zero, 2),
+                        "anchored": True,
+                    })
+                if c_start <= max_t + 5.0:
+                    tl_cands.append({
+                        "round": int(r),
+                        "closing": True,
+                        "t_start": round(max(0.0, c_start), 2),
+                        "t_zero": round(c_zero, 2),
+                        "anchored": True,
+                    })
+                cur_t = c_zero
+
+            other_errs: list[float] = []
+            for key, run in clean_obs.items():
+                if key == anchor_key or key not in pred_tz:
+                    continue
+                other_errs.append(abs(float(run[4]) - pred_tz[key]))
+
+            if not other_errs:
+                continue
+            max_err = max(other_errs)
+            mean_err = sum(other_errs) / len(other_errs)
+            if max_err <= match_tol:
+                if best_preset is None or (max_err, mean_err) < (best_preset[0], best_preset[1]):
+                    best_preset = (max_err, mean_err, tl_cands)
+
+    if best_preset is not None:
+        return best_preset[2]
+
+    # 回退使用观测浮点和零点段 按零点排序并合并近邻误判段
+    merged: list[tuple[int, bool, float, float, float, int]] = []
+    for run in sorted(obs_runs, key=lambda x: (x[4], -x[5])):
+        if merged and abs(run[4] - merged[-1][4]) <= 4.0:
+            if run[5] > merged[-1][5]:
+                prev = merged[-1]
+                merged[-1] = (run[0], run[1], min(prev[2], run[2]), max(prev[3], run[3]), run[4], run[5])
+            else:
+                prev = merged[-1]
+                merged[-1] = (prev[0], prev[1], min(prev[2], run[2]), max(prev[3], run[3]), prev[4], prev[5])
+        else:
+            merged.append(run)
+    fallback_tl: list[dict[str, Any]] = []
+    for idx_m, (r, is_c, t_lo, _t_hi, tz, _inl) in enumerate(merged):
+        ts = float(t_lo) if idx_m == 0 else max(float(t_lo), float(merged[idx_m - 1][4]))
+        if ts >= tz:
+            ts = max(0.0, float(t_lo))
+        fallback_tl.append({
+            "round": int(r),
+            "closing": bool(is_c),
+            "t_start": round(ts, 2),
+            "t_zero": round(float(tz), 2),
+            "anchored": False,
+        })
+    return fallback_tl
+
+
+def _stabilize_continuous_telemetry_with_ring(
+    samples: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按物理连续规律补全圈号 缩圈态 倒计时 剩余队人数 累计伤害与朝向 并生成主时钟时间轴"""
     rows: list[dict[str, Any]] = [dict(s) for s in samples if isinstance(s, dict) and isinstance(s.get("t"), (int, float))]
     n = len(rows)
     if n < 2:
-        return rows
+        return rows, []
     rows.sort(key=lambda r: float(r["t"]))
 
     # 1 清除开局跳伞落地点之前的误报缩圈态与孤立时钟毛刺
@@ -562,7 +714,8 @@ def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[d
     for i in range(n):
         rows[i]["ring_closing"] = cls_arr[i]
 
-    # 4 缩圈倒计时按负一秒每秒精确锁相 按圈号与缩圈态连续段拟合零点时刻并补齐缺失帧
+    # 4 缩圈倒计时按负一秒每秒精确锁相 并通过单锚点主时钟统一回写
+    obs_runs: list[tuple[int, bool, float, float, float, int]] = []
     i = 0
     while i < n:
         ph = clean_ph[i]
@@ -588,6 +741,14 @@ def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[d
                     best_inliers = inl
             if len(best_inliers) >= 2 or (len(best_inliers) == 1 and (float(rows[j]["t"]) - float(rows[i]["t"])) <= 20.0):
                 t_zero_lock = float(np.median(best_inliers))
+                obs_runs.append((
+                    int(ph),
+                    bool(is_c),
+                    float(rows[i]["t"]),
+                    float(rows[j]["t"]),
+                    t_zero_lock,
+                    len(best_inliers),
+                ))
                 for k in range(i, j + 1):
                     tk = float(rows[k]["t"])
                     rem = t_zero_lock - tk
@@ -596,6 +757,43 @@ def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[d
                         rows[k]["ring_clock_sec"] = sec_i
                         rows[k]["ring_clock"] = _fmt_ring_clock_str(sec_i)
         i = j + 1
+
+    # 按主时钟或回退观测段统一回写圈号 缩圈状态与倒计时
+    ring_timeline = _build_master_ring_timeline(obs_runs, float(rows[-1]["t"]))
+    if ring_timeline:
+        is_anchored = bool(ring_timeline[0].get("anchored"))
+        for idx_r in range(n):
+            tk = float(rows[idx_r]["t"])
+            if (
+                first_ground_idx is not None
+                and idx_r < first_ground_idx
+                and rows[idx_r].get("minimap_state") == "skydive"
+                and rows[idx_r].get("ring_clock_sec") is None
+            ):
+                continue
+            seg_hit: dict[str, Any] | None = None
+            for seg_i, seg in enumerate(ring_timeline):
+                ts_seg = float(seg["t_start"])
+                tz_seg = float(seg["t_zero"])
+                is_last = seg_i == len(ring_timeline) - 1
+                if ts_seg - 1e-6 <= tk < tz_seg - 1e-6:
+                    seg_hit = seg
+                    break
+                if is_last and tz_seg - 1e-6 <= tk <= tz_seg + 0.5:
+                    seg_hit = seg
+                    break
+            if seg_hit is None:
+                continue
+            if not is_anchored and rows[idx_r].get("ring_clock_sec") is None and tk < float(seg_hit["t_start"]):
+                continue
+            rem_s = float(seg_hit["t_zero"]) - tk
+            max_sec = 299 if seg_hit["closing"] else 240
+            if -0.4 <= rem_s <= max_sec + 1.0:
+                sec_i = max(0, min(max_sec, int(round(rem_s))))
+                rows[idx_r]["ring_phase"] = int(seg_hit["round"])
+                rows[idx_r]["ring_closing"] = bool(seg_hit["closing"])
+                rows[idx_r]["ring_clock_sec"] = sec_i
+                rows[idx_r]["ring_clock"] = _fmt_ring_clock_str(sec_i)
 
     # 5 剩余队伍与人数单调护栏与空洞保持 消除跳帧闪烁
     last_sq: int | None = None
@@ -678,16 +876,29 @@ def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[d
                             u = (float(rows[k]["t"]) - t0) / dt_h
                             rows[k]["heading_deg"] = round((ha + diff * u + 360.0) % 360.0, 1)
             prev_h_idx = i
+    return rows, ring_timeline
+
+
+def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """兼容旧调用签名 仅返回清洗后的采样序列"""
+    rows, _ = _stabilize_continuous_telemetry_with_ring(samples)
     return rows
 
 
-def normalize_replay_payload(data: dict[str, Any]) -> dict[str, Any]:
+def normalize_replay_payload(
+    data: dict[str, Any],
+    *,
+    vitals_ticks: Sequence[Any] | None = None,
+) -> dict[str, Any]:
     """补齐外部或 LiveAPI .replay.json 缺省的派生摘要与地图元数据 保证前后端契约一致"""
     out = dict(data)
     samples = out.get("samples") if isinstance(out.get("samples"), list) else []
     if samples:
-        samples = _stabilize_continuous_telemetry(samples)
+        samples, ring_timeline = _stabilize_continuous_telemetry_with_ring(samples)
         out["samples"] = samples
+        out["ring_timeline"] = ring_timeline
+    elif "ring_timeline" not in out:
+        out["ring_timeline"] = []
     segments = out.get("segments") if isinstance(out.get("segments"), list) else []
     fights = out.get("fights") if isinstance(out.get("fights"), list) else []
     events = out.get("events") if isinstance(out.get("events"), list) else []
@@ -805,8 +1016,9 @@ def normalize_replay_payload(data: dict[str, Any]) -> dict[str, Any]:
             float(span_m) if span_m else None,
             spectate_tracks=out.get("spectate_tracks") if isinstance(out.get("spectate_tracks"), list) else None,
         )
-    if not isinstance(out.get("pressure"), dict):
+    if vitals_ticks is not None or not isinstance(out.get("pressure"), dict):
         out["pressure"] = replay_pressure.solve_pressure_analytics(
+            vitals_ticks=vitals_ticks if vitals_ticks is not None else (),
             samples=samples,
             fights=fights,
             events=events,
@@ -1093,6 +1305,7 @@ def build_replay_payload(
     last_players: int | None = None
     pending_squads: tuple[int, int] | None = None
     pending_players: tuple[int, int] | None = None
+    pending_sample_idx: int | None = None
     last_t = 0.0
     last_seg = 0
 
@@ -1167,6 +1380,7 @@ def build_replay_payload(
         if tick.get("damage") is not None:
             has_damage_obs = True
         prev_pending = tracker._pending_dmg
+        prev_pending_idx = pending_sample_idx
         deltas = tracker.update(
             t,
             damage=tick.get("damage"),
@@ -1174,17 +1388,40 @@ def build_replay_payload(
             assists=tick.get("assists"),
             participation=tick.get("participation"),
         )
+        cur_sample_idx = len(samples)
         if deltas["delta_damage"] > 0:
-            # 确认触发的增量取前序待确认首现时刻 避免静默期误挂到后续确认帧
+            # 确认触发时将伤害时间戳与曲线值回填至首现帧 消除确认滞后
             hit_t = float(prev_pending[0]) if prev_pending is not None else t
             damage_hit_times.append(hit_t)
-        segmenter.ingest(
-            t,
-            segment_id=seg_id,
-            delta_damage=deltas["delta_damage"],
-            delta_kills=deltas["delta_kills"],
-            delta_assists=deltas["delta_assists"],
-        )
+            has_valid_pending = (
+                prev_pending_idx is not None
+                and 0 <= prev_pending_idx < len(samples)
+                and not samples[prev_pending_idx].get("is_spectating")
+            )
+            hit_seg = int(samples[prev_pending_idx].get("segment_id") or seg_id) if has_valid_pending else seg_id
+            segmenter.ingest(
+                hit_t,
+                segment_id=hit_seg,
+                delta_damage=deltas["delta_damage"],
+                delta_kills=deltas["delta_kills"],
+                delta_assists=deltas["delta_assists"],
+            )
+            if has_valid_pending and prev_pending_idx is not None:
+                samples[prev_pending_idx]["damage"] = int(tracker.damage_committed)
+                samples[prev_pending_idx]["dps_3s"] = segmenter.rolling_dps(hit_t, 3.0)
+        else:
+            segmenter.ingest(
+                t,
+                segment_id=seg_id,
+                delta_damage=0,
+                delta_kills=deltas["delta_kills"],
+                delta_assists=deltas["delta_assists"],
+            )
+        if tracker._pending_dmg is not None:
+            if prev_pending is None or tracker._pending_dmg != prev_pending:
+                pending_sample_idx = cur_sample_idx
+        else:
+            pending_sample_idx = None
         sample_row = {
             "t": t,
             "segment_id": seg_id,
@@ -1211,11 +1448,23 @@ def build_replay_payload(
         samples.append(sample_row)
 
     tail_pending = tracker._pending_dmg
+    tail_pending_idx = pending_sample_idx
     flushed = tracker.flush()
     if flushed["delta_damage"] > 0:
-        damage_hit_times.append(float(tail_pending[0]) if tail_pending is not None else last_t)
-        segmenter.ingest(last_t, segment_id=last_seg, delta_damage=flushed["delta_damage"])
-        target_s = next((s for s in reversed(samples) if not s.get("is_spectating")), None)
+        hit_t = float(tail_pending[0]) if tail_pending is not None else last_t
+        damage_hit_times.append(hit_t)
+        has_tail_idx = (
+            tail_pending_idx is not None
+            and 0 <= tail_pending_idx < len(samples)
+            and not samples[tail_pending_idx].get("is_spectating")
+        )
+        target_s = (
+            samples[tail_pending_idx]
+            if (has_tail_idx and tail_pending_idx is not None)
+            else next((s for s in reversed(samples) if not s.get("is_spectating")), None)
+        )
+        hit_seg = int(target_s.get("segment_id") or last_seg) if target_s is not None else last_seg
+        segmenter.ingest(hit_t, segment_id=hit_seg, delta_damage=flushed["delta_damage"])
         if target_s is not None:
             target_s["damage"] = tracker.damage_committed
             target_s["dps_3s"] = segmenter.rolling_dps(float(target_s["t"]), 3.0)

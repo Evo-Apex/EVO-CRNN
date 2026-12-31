@@ -146,14 +146,14 @@
           <span>伤害与换血比走势</span>
           <span class="note num">共 {{ trends.sample_count }} 局</span>
         </figcaption>
-        <div class="rrep-svg-wrap">{{ trends.damage_svg | safe }}</div>
+        <div class="rrep-svg-wrap">{{ trends.damage_svg | safe }}<div class="rrep-tooltip" hidden></div></div>
       </figure>
       <figure class="rrep-svg-card">
         <figcaption class="rrep-card-head">
           <span>有效交火率与 L2+ 减员率</span>
           <span class="note num">按时间正序</span>
         </figcaption>
-        <div class="rrep-svg-wrap">{{ trends.efficiency_svg | safe }}</div>
+        <div class="rrep-svg-wrap">{{ trends.efficiency_svg | safe }}<div class="rrep-tooltip" hidden></div></div>
       </figure>
     </div>
     {% else %}
@@ -678,6 +678,78 @@
     for (var i = 0; i < rows.length; i++) rows[i].hidden = !expanded;
     btn.textContent = expanded ? '收起其余 ' + btn.dataset.rest + ' 局' : '展开其余 ' + btn.dataset.rest + ' 局';
   });
+})();
+</script>
+{% endif %}
+{% if trends and trends.damage_svg and trends.efficiency_svg %}
+<script>
+(function () {
+  var wraps = document.querySelectorAll('.rrep-svg-wrap');
+  for (var i = 0; i < wraps.length; i++) bind(wraps[i]);
+  function bind(wrap) {
+    var tip = wrap.querySelector('.rrep-tooltip');
+    var line = wrap.querySelector('.rrep-crosshair');
+    var svg = wrap.querySelector('svg');
+    if (!tip || !line || !svg) return;
+    var active = null;
+    function hide() {
+      if (active) { active.classList.remove('is-active'); active = null; }
+      line.style.display = 'none';
+      tip.hidden = true;
+    }
+    function show(hit, clientY) {
+      if (active && active !== hit) active.classList.remove('is-active');
+      active = hit;
+      active.classList.add('is-active');
+      var xVal = parseFloat(hit.getAttribute('data-x') || '0');
+      line.setAttribute('x1', String(xVal));
+      line.setAttribute('x2', String(xVal));
+      line.style.display = '';
+      while (tip.firstChild) tip.removeChild(tip.firstChild);
+      var head = document.createElement('div');
+      head.className = 'rrep-tooltip-head';
+      head.textContent = hit.getAttribute('data-head') || '';
+      tip.appendChild(head);
+      var rows = (hit.getAttribute('data-lines') || '').split('|');
+      for (var j = 0; j < rows.length; j++) {
+        if (!rows[j]) continue;
+        var row = document.createElement('div');
+        row.className = 'rrep-tooltip-row';
+        row.textContent = rows[j];
+        tip.appendChild(row);
+      }
+      tip.hidden = false;
+      var wr = wrap.getBoundingClientRect();
+      var sr = svg.getBoundingClientRect();
+      var vb = svg.viewBox && svg.viewBox.baseVal;
+      var scaleX = vb && vb.width ? sr.width / vb.width : 1;
+      var px = (sr.left - wr.left) + xVal * scaleX;
+      var tw = tip.offsetWidth;
+      var th = tip.offsetHeight;
+      var left = px + 12;
+      if (left + tw > wr.width - 4) left = px - tw - 12;
+      if (left < 4) left = 4;
+      var top = typeof clientY === 'number' ? clientY - wr.top - th - 10 : 8;
+      if (top < 4) top = typeof clientY === 'number' ? Math.min(wr.height - th - 4, clientY - wr.top + 14) : 8;
+      if (top < 4) top = 4;
+      tip.style.left = Math.round(left) + 'px';
+      tip.style.top = Math.round(top) + 'px';
+    }
+    wrap.addEventListener('pointermove', function (e) {
+      var hit = e.target && e.target.closest ? e.target.closest('.rrep-hit') : null;
+      if (!hit || !wrap.contains(hit)) { hide(); return; }
+      show(hit, e.clientY);
+    });
+    wrap.addEventListener('pointerleave', hide);
+    wrap.addEventListener('focusin', function (e) {
+      var hit = e.target && e.target.closest ? e.target.closest('.rrep-hit') : null;
+      if (hit && wrap.contains(hit)) show(hit, null);
+    });
+    wrap.addEventListener('blur', hide, true);
+    wrap.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') hide();
+    });
+  }
 })();
 </script>
 {% endif %}

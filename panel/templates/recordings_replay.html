@@ -130,9 +130,9 @@
           <button type="button" class="btn btn-primary rpage-play-btn" id="rpage-play" aria-label="播放或暂停">播放</button>
           <div class="rpage-speeds" role="group" aria-label="回放倍速">
             <button type="button" class="rpage-spd" data-speed="1" aria-pressed="false">1×</button>
-            <button type="button" class="rpage-spd" data-speed="2" aria-pressed="false">2×</button>
+            <button type="button" class="rpage-spd" data-speed="2" aria-pressed="true">2×</button>
             <button type="button" class="rpage-spd" data-speed="4" aria-pressed="false">4×</button>
-            <button type="button" class="rpage-spd" data-speed="8" aria-pressed="true">8×</button>
+            <button type="button" class="rpage-spd" data-speed="8" aria-pressed="false">8×</button>
             <button type="button" class="rpage-spd" data-speed="16" aria-pressed="false">16×</button>
           </div>
           <span class="rpage-clock num" id="rpage-clock">0:00 / 0:00</span>
@@ -332,11 +332,25 @@
     ring_alert: { label: "缩圈提示" }
   };
 
+  var VALID_SPEEDS = [1, 2, 4, 8, 16];
+  var SPEED_STORAGE_KEY = "evo-replay-speed";
   var replay = null;
   var duration = 0;
   var curT = 0;
   var playing = false;
-  var speed = 8;
+  var speed = 2;
+  try {
+    var savedSpd = Number(window.localStorage.getItem(SPEED_STORAGE_KEY));
+    if (VALID_SPEEDS.indexOf(savedSpd) !== -1) speed = savedSpd;
+  } catch (_spdErr) {
+    speed = 2;
+  }
+  function applySpeedUI() {
+    speedBtns.forEach(function (b) {
+      b.setAttribute("aria-pressed", Number(b.dataset.speed) === speed ? "true" : "false");
+    });
+  }
+  applySpeedUI();
   var lastFrameMs = 0;
   var rafId = 0;
   var fightBtnRefs = [];
@@ -1127,8 +1141,12 @@
   });
   speedBtns.forEach(function (btn) {
     btn.addEventListener("click", function () {
-      speed = Number(btn.dataset.speed) || 8;
-      speedBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+      var nextSpd = Number(btn.dataset.speed);
+      speed = VALID_SPEEDS.indexOf(nextSpd) !== -1 ? nextSpd : 2;
+      applySpeedUI();
+      try {
+        window.localStorage.setItem(SPEED_STORAGE_KEY, String(speed));
+      } catch (_spdSaveErr) {}
     });
   });
   if (pickerEl) {

@@ -32,6 +32,7 @@
     var findSampleAt = M.findSampleAt;
     var findSpreadAt = M.findSpreadAt;
     var findSpectatePoseAt = M.findSpectatePoseAt;
+    var evalRingClockAt = M.evalRingClockAt;
     var interpolatePose = M.interpolatePose;
     var interpolateRings = M.interpolateRings;
       if (!canvas) return;
@@ -94,8 +95,9 @@
           state.panX = clampedTarget.panX;
           state.panY = clampedTarget.panY;
         } else if (fdist > 0.00025) {
-          state.panX += fdx * 0.22;
-          state.panY += fdy * 0.22;
+          // 提高跟随阻尼系数 保证快节奏战斗移动跟踪跟手
+          state.panX += fdx * 0.38;
+          state.panY += fdy * 0.38;
           needFollowRaf = true;
         } else {
           state.panX = clampedTarget.panX;
@@ -692,15 +694,19 @@
         var spHovered = state.hoverKey === "spectate";
         var spRad = spHovered ? 8.5 : 6.8;
         if (spectatePose.heading_deg != null) {
+          // 使用紫色径向渐变视野锥替代生硬朝向短棍
           var spRadAngle = ((spectatePose.heading_deg - 90) * Math.PI) / 180;
-          ctx.save();
-          ctx.strokeStyle = "#A78BFA";
-          ctx.lineWidth = 2.0;
+          var spConeSpread = (26 * Math.PI) / 180;
+          var spConeLen = 28;
+          var spGrad = ctx.createRadialGradient(spp[0], spp[1], 2, spp[0], spp[1], spConeLen);
+          spGrad.addColorStop(0, "rgba(167, 139, 250, 0.40)");
+          spGrad.addColorStop(1, "rgba(167, 139, 250, 0.0)");
+          ctx.fillStyle = spGrad;
           ctx.beginPath();
-          ctx.moveTo(spp[0] + Math.cos(spRadAngle) * (spRad + 1), spp[1] + Math.sin(spRadAngle) * (spRad + 1));
-          ctx.lineTo(spp[0] + Math.cos(spRadAngle) * (spRad + 10), spp[1] + Math.sin(spRadAngle) * (spRad + 10));
-          ctx.stroke();
-          ctx.restore();
+          ctx.moveTo(spp[0], spp[1]);
+          ctx.arc(spp[0], spp[1], spConeLen, spRadAngle - spConeSpread, spRadAngle + spConeSpread);
+          ctx.closePath();
+          ctx.fill();
         }
         ctx.save();
         if (spHovered) {
@@ -731,9 +737,10 @@
       state.hoverEntities = entities;
       updateHoverCard(cssSize);
 
-      // 8. 角落遥测 HUD（仅在文案实际变化时更新 DOM 避免每帧重排抖动）
+      // 角落遥测 HUD 优先使用统一连续圈时表逐秒刷新
+      var ringClk = evalRingClockAt ? evalRingClockAt(sp, curT) : null;
       var activeRd = null;
-      var curRoundForHud = (pose && pose.ring_phase != null) ? Number(pose.ring_phase) : (rings.activeRound != null ? Number(rings.activeRound) : null);
+      var curRoundForHud = ringClk ? ringClk.round : ((pose && pose.ring_phase != null) ? Number(pose.ring_phase) : (rings.activeRound != null ? Number(rings.activeRound) : null));
       if (curRoundForHud != null && Array.isArray(sp.ringDecisions)) {
         for (var rhi = 0; rhi < sp.ringDecisions.length; rhi++) {
           if (sp.ringDecisions[rhi] && Number(sp.ringDecisions[rhi].round) === curRoundForHud) {
@@ -744,7 +751,21 @@
       }
       if (tlEl) {
         var pills = [];
-        if (pose && pose.ring_phase != null) {
+        if (ringClk) {
+          var rcCls = ringClk.closing ? "rmap-pill rmap-pill-closing" : "rmap-pill";
+          var rcPctTag = ringClk.closing ? (" " + Math.round(ringClk.closing_pct * 100) + "%") : "";
+          var rcScopeTag = "";
+          var rcTitleAttr = "";
+          if (activeRd && activeRd.scope === "squad_spectate") {
+            rcScopeTag = "（小队）";
+            rcTitleAttr = ' title="阵亡观战队友视角，归属小队进圈决策，不计入个人战斗数据"';
+          }
+          var rcTxt = "R" + escapeHtml(ringClk.round) +
+            " · " + escapeHtml(ringClk.ring_clock) +
+            (ringClk.closing ? (" 缩圈中" + rcPctTag) : "") +
+            (activeRd && activeRd.scope === "spectating_no_pos" ? " · 观战中" : rcScopeTag);
+          pills.push('<span class="' + rcCls + '"' + rcTitleAttr + ">" + rcTxt + "</span>");
+        } else if (pose && pose.ring_phase != null) {
           var isCls = Boolean(pose.ring_closing || rings.isClosing);
           var ringCls = isCls ? "rmap-pill rmap-pill-closing" : "rmap-pill";
           var pctTag = (rings.isClosing && rings.closeProgress != null) ? (" " + Math.round(rings.closeProgress * 100) + "%") : "";
@@ -784,7 +805,9 @@
         if (spectatePose) {
           var spLegTxt = escapeHtml(spectatePose.legend_zh || "队友");
           blParts.push('<span class="rmap-bl-spectate">观战视角（' + spLegTxt + "）</span>");
-          if (pose && pose.ring_phase != null) {
+          if (ringClk) {
+            blParts.push("<span>R" + escapeHtml(ringClk.round) + " · " + escapeHtml(ringClk.ring_clock) + (ringClk.closing ? " 缩圈中" : "") + "</span>");
+          } else if (pose && pose.ring_phase != null) {
             blParts.push("<span>R" + escapeHtml(pose.ring_phase) + (pose.ring_clock ? " · " + escapeHtml(pose.ring_clock) : "") + "</span>");
           }
           if (spectatePose.xy && evalZone && Number.isFinite(evalZone.r)) {
@@ -804,48 +827,53 @@
           if (spectatePose.heading_deg != null) {
             blParts.push("<span>朝向 " + Math.round(spectatePose.heading_deg) + "° " + compassDir(spectatePose.heading_deg) + "</span>");
           }
-        } else if (pose) {
-          // 仅在真正复活过或观战间隔时显示阶段提示，避免普通局全程写「开局阶段」
-          if (pose.segment_id > 0) {
-            var segTag = pose.segment_id === 1 ? "复活后" : ("第 " + pose.segment_id + " 次复活");
-            blParts.push("<span>" + segTag + (pose.state === "gap" ? "（观战间隔）" : "") + "</span>");
-          } else if (pose.state === "gap") {
-            blParts.push("<span>观战间隔</span>");
+        } else {
+          if (ringClk) {
+            blParts.push("<span>R" + escapeHtml(ringClk.round) + " · " + escapeHtml(ringClk.ring_clock) + (ringClk.closing ? " 缩圈中" : "") + "</span>");
           }
-          // 实时圈内 / 圈外距边距离 始终绑定当前时刻所在圈次 避免被历史点选圈次卡住
-          if (pose.xy && evalZone && Number.isFinite(evalZone.r)) {
-            var edgeNorm = evalZone.r - Math.hypot(pose.xy[0] - evalZone.cx, pose.xy[1] - evalZone.cy);
-            var rPrefix = evalRound != null ? ("R" + evalRound + " ") : "";
-            if (sp.mapSpanMeters) {
-              var edgeM = Math.round(Math.abs(edgeNorm) * sp.mapSpanMeters);
-              if (edgeNorm >= 0) {
-                blParts.push('<span class="rmap-bl-in">' + rPrefix + "安全区内 · 距边 " + edgeM + "m</span>");
+          if (pose) {
+            // 仅在真正复活过或观战间隔时显示阶段提示 避免普通局全程写开局阶段
+            if (pose.segment_id > 0) {
+              var segTag = pose.segment_id === 1 ? "复活后" : ("第 " + pose.segment_id + " 次复活");
+              blParts.push("<span>" + segTag + (pose.state === "gap" ? "（观战间隔）" : "") + "</span>");
+            } else if (pose.state === "gap") {
+              blParts.push("<span>观战间隔</span>");
+            }
+            // 实时圈内或圈外距边距离 始终绑定当前时刻所在圈次
+            if (pose.xy && evalZone && Number.isFinite(evalZone.r)) {
+              var edgeNorm = evalZone.r - Math.hypot(pose.xy[0] - evalZone.cx, pose.xy[1] - evalZone.cy);
+              var rPrefix = evalRound != null ? ("R" + evalRound + " ") : "";
+              if (sp.mapSpanMeters) {
+                var edgeM = Math.round(Math.abs(edgeNorm) * sp.mapSpanMeters);
+                if (edgeNorm >= 0) {
+                  blParts.push('<span class="rmap-bl-in">' + rPrefix + "安全区内 · 距边 " + edgeM + "m</span>");
+                } else {
+                  blParts.push('<span class="rmap-bl-out">' + rPrefix + "圈外 " + edgeM + "m</span>");
+                }
               } else {
-                blParts.push('<span class="rmap-bl-out">' + rPrefix + "圈外 " + edgeM + "m</span>");
+                blParts.push(edgeNorm >= 0 ? '<span class="rmap-bl-in">' + rPrefix + "安全区内</span>" : '<span class="rmap-bl-out">' + rPrefix + "圈外</span>");
               }
-            } else {
-              blParts.push(edgeNorm >= 0 ? '<span class="rmap-bl-in">' + rPrefix + "安全区内</span>" : '<span class="rmap-bl-out">' + rPrefix + "圈外</span>");
             }
-          }
-          // 实时最近队友距离 队友与自己重合进中心掩码时结合邻近窗避免误报视野外
-          if (rings.spreadInfo && rings.spreadInfo.nearest_mate_m != null) {
-            blParts.push("<span>队友 " + Math.round(Number(rings.spreadInfo.nearest_mate_m)) + "m</span>");
-          } else if (rings.spreadInfo && rings.spreadInfo.out_of_range_count > 0) {
-            if (rings.mateNearRecently) {
-              blParts.push("<span>队友在附近</span>");
-            } else {
-              blParts.push('<span class="rmap-bl-out">队友在视野外</span>');
+            // 实时最近队友距离 队友与自己重合时结合邻近窗避免误报视野外
+            if (rings.spreadInfo && rings.spreadInfo.nearest_mate_m != null) {
+              blParts.push("<span>队友 " + Math.round(Number(rings.spreadInfo.nearest_mate_m)) + "m</span>");
+            } else if (rings.spreadInfo && rings.spreadInfo.out_of_range_count > 0) {
+              if (rings.mateNearRecently) {
+                blParts.push("<span>队友在附近</span>");
+              } else {
+                blParts.push('<span class="rmap-bl-out">队友在视野外</span>');
+              }
+            } else if (pose.xy && validTmPts.length && sp.mapSpanMeters) {
+              var minTmM = Infinity;
+              for (var dm = 0; dm < validTmPts.length; dm++) {
+                var distM = Math.hypot(validTmPts[dm].xy[0] - pose.xy[0], validTmPts[dm].xy[1] - pose.xy[1]) * sp.mapSpanMeters;
+                if (distM < minTmM) minTmM = distM;
+              }
+              if (Number.isFinite(minTmM)) blParts.push("<span>队友 " + Math.round(minTmM) + "m</span>");
             }
-          } else if (pose.xy && validTmPts.length && sp.mapSpanMeters) {
-            var minTmM = Infinity;
-            for (var dm = 0; dm < validTmPts.length; dm++) {
-              var distM = Math.hypot(validTmPts[dm].xy[0] - pose.xy[0], validTmPts[dm].xy[1] - pose.xy[1]) * sp.mapSpanMeters;
-              if (distM < minTmM) minTmM = distM;
+            if (pose.heading_deg != null) {
+              blParts.push("<span>朝向 " + Math.round(pose.heading_deg) + "° " + compassDir(pose.heading_deg) + "</span>");
             }
-            if (Number.isFinite(minTmM)) blParts.push("<span>队友 " + Math.round(minTmM) + "m</span>");
-          }
-          if (pose.heading_deg != null) {
-            blParts.push("<span>朝向 " + Math.round(pose.heading_deg) + "° " + compassDir(pose.heading_deg) + "</span>");
           }
         }
         var nextBlHtml = blParts.join('<span class="rmap-bl-sep" aria-hidden="true">·</span>');

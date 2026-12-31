@@ -40,6 +40,85 @@ def _short_x_label(row: dict[str, Any], idx: int) -> str:
     return f"#{idx + 1}"
 
 
+_TREND_TOOLTIP_JS = """(function () {
+  var wraps = document.querySelectorAll('.rrep-svg-wrap');
+  for (var i = 0; i < wraps.length; i++) bind(wraps[i]);
+  function bind(wrap) {
+    var tip = wrap.querySelector('.rrep-tooltip');
+    var line = wrap.querySelector('.rrep-crosshair');
+    var svg = wrap.querySelector('svg');
+    if (!tip || !line || !svg) return;
+    var active = null;
+    function hide() {
+      if (active) { active.classList.remove('is-active'); active = null; }
+      line.style.display = 'none';
+      tip.hidden = true;
+    }
+    function show(hit, clientY) {
+      if (active && active !== hit) active.classList.remove('is-active');
+      active = hit;
+      active.classList.add('is-active');
+      var xVal = parseFloat(hit.getAttribute('data-x') || '0');
+      line.setAttribute('x1', String(xVal));
+      line.setAttribute('x2', String(xVal));
+      line.style.display = '';
+      while (tip.firstChild) tip.removeChild(tip.firstChild);
+      var head = document.createElement('div');
+      head.className = 'rrep-tooltip-head';
+      head.textContent = hit.getAttribute('data-head') || '';
+      tip.appendChild(head);
+      var rows = (hit.getAttribute('data-lines') || '').split('|');
+      for (var j = 0; j < rows.length; j++) {
+        if (!rows[j]) continue;
+        var row = document.createElement('div');
+        row.className = 'rrep-tooltip-row';
+        row.textContent = rows[j];
+        tip.appendChild(row);
+      }
+      tip.hidden = false;
+      var wr = wrap.getBoundingClientRect();
+      var sr = svg.getBoundingClientRect();
+      var vb = svg.viewBox && svg.viewBox.baseVal;
+      var scaleX = vb && vb.width ? sr.width / vb.width : 1;
+      var px = (sr.left - wr.left) + xVal * scaleX;
+      var tw = tip.offsetWidth;
+      var th = tip.offsetHeight;
+      var left = px + 12;
+      if (left + tw > wr.width - 4) left = px - tw - 12;
+      if (left < 4) left = 4;
+      var top = typeof clientY === 'number' ? clientY - wr.top - th - 10 : 8;
+      if (top < 4) top = typeof clientY === 'number' ? Math.min(wr.height - th - 4, clientY - wr.top + 14) : 8;
+      if (top < 4) top = 4;
+      tip.style.left = Math.round(left) + 'px';
+      tip.style.top = Math.round(top) + 'px';
+    }
+    wrap.addEventListener('pointermove', function (e) {
+      var hit = e.target && e.target.closest ? e.target.closest('.rrep-hit') : null;
+      if (!hit || !wrap.contains(hit)) { hide(); return; }
+      show(hit, e.clientY);
+    });
+    wrap.addEventListener('pointerleave', hide);
+    wrap.addEventListener('focusin', function (e) {
+      var hit = e.target && e.target.closest ? e.target.closest('.rrep-hit') : null;
+      if (hit && wrap.contains(hit)) show(hit, null);
+    });
+    wrap.addEventListener('blur', hide, true);
+    wrap.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') hide();
+    });
+  }
+})();"""
+
+
+def _svg_hover_head(row: dict[str, Any]) -> str:
+    parts = [
+        str(row.get("when") or "").strip(),
+        str(row.get("map_label") or "").strip(),
+        str(row.get("legend") or "").strip(),
+    ]
+    return " · ".join(p for p in parts if p)
+
+
 def _polyline_pts(points: Sequence[tuple[float, float]]) -> str:
     return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
 
@@ -104,23 +183,24 @@ def _render_damage_svg(chrono: Sequence[dict[str, Any]]) -> str:
 
     roll_pts: list[tuple[float, float]] = []
     trade_pts: list[tuple[float, float]] = []
+    hit_rects: list[str] = []
     label_stride = max(1, (n + 5) // 6)
 
     for i, row in enumerate(chrono):
         cx = pad_l + step * (i + 0.5)
+        hit_x = pad_l + step * i
         d = dmgs[i]
         if d is not None:
             bh = max(1.0, (d / dmg_ceil) * plot_h)
             by = pad_t + plot_h - bh
-            tip = esc(f"{row.get('when', '')} {row.get('legend', '')} 伤害 {int(round(d))}")
             parts.append(
                 f'<rect x="{cx - bar_w / 2:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" '
-                'rx="2" fill="#60a5fa" fill-opacity="0.38" stroke="#60a5fa" stroke-opacity="0.72" stroke-width="0.8">'
-                f'<title>{tip}</title></rect>'
+                'rx="2" fill="#60a5fa" fill-opacity="0.38" stroke="#60a5fa" stroke-opacity="0.72" stroke-width="0.8"/>'
             )
 
         # 5 局滚动平均只统计窗口内有伤害样本的对局
         win_vals = [v for v in dmgs[max(0, i - 4): i + 1] if v is not None]
+        avg_v: float | None = None
         if win_vals:
             avg_v = sum(win_vals) / len(win_vals)
             ry = pad_t + plot_h - (avg_v / dmg_ceil) * plot_h
@@ -130,6 +210,21 @@ def _render_damage_svg(chrono: Sequence[dict[str, Any]]) -> str:
         if tr is not None:
             ty = pad_t + plot_h - min(1.0, tr / tr_ceil) * plot_h
             trade_pts.append((cx, ty))
+
+        head = _svg_hover_head(row)
+        lines = [
+            f"单局伤害 {_fmt_num(d)}",
+            f"5 局均值 {_fmt_num(avg_v)}",
+            f"换血比 {_fmt_ratio(tr)}",
+        ]
+        lines_attr = "|".join(lines)
+        plain_tip = f"{head} " + " ".join(lines) if head else " ".join(lines)
+        hit_rects.append(
+            f'<rect class="rrep-hit" x="{hit_x:.1f}" y="{pad_t}" width="{step:.1f}" height="{plot_h}" '
+            f'fill="transparent" tabindex="0" aria-label="{esc(plain_tip)}" '
+            f'data-x="{cx:.1f}" data-head="{esc(head)}" data-lines="{esc(lines_attr)}">'
+            f'<title>{esc(plain_tip)}</title></rect>'
+        )
 
         if i == 0 or i == n - 1 or (i % label_stride == 0 and n - 1 - i >= label_stride):
             xlbl = esc(_short_x_label(row, i))
@@ -151,6 +246,11 @@ def _render_damage_svg(chrono: Sequence[dict[str, Any]]) -> str:
     for tx, ty in trade_pts:
         parts.append(f'<circle cx="{tx:.1f}" cy="{ty:.1f}" r="2.4" fill="#34d399"/>')
 
+    # 十字参考线置于数据层上方 透明热区置顶接收悬停
+    parts.append(
+        f'<line class="rrep-crosshair" x1="0" x2="0" y1="{pad_t}" y2="{pad_t + plot_h}" style="display:none"/>'
+    )
+    parts.extend(hit_rects)
     parts.append("</svg>")
     return "".join(parts)
 
@@ -190,18 +290,37 @@ def _render_efficiency_svg(chrono: Sequence[dict[str, Any]]) -> str:
 
     prod_pts: list[tuple[float, float]] = []
     cas_pts: list[tuple[float, float]] = []
+    hit_rects: list[str] = []
     label_stride = max(1, (n + 5) // 6)
 
     for i, row in enumerate(chrono):
         cx = pad_l + step * (i + 0.5)
+        hit_x = pad_l + step * i
         pr = row.get("productive_fight_rate")
-        if isinstance(pr, (int, float)):
-            py = pad_t + plot_h * (1.0 - max(0.0, min(1.0, float(pr))))
+        pr_val = float(pr) if isinstance(pr, (int, float)) else None
+        if pr_val is not None:
+            py = pad_t + plot_h * (1.0 - max(0.0, min(1.0, pr_val)))
             prod_pts.append((cx, py))
         cr = row.get("l2plus_casualty_rate")
-        if isinstance(cr, (int, float)):
-            cy = pad_t + plot_h * (1.0 - max(0.0, min(1.0, float(cr))))
+        cr_val = float(cr) if isinstance(cr, (int, float)) else None
+        if cr_val is not None:
+            cy = pad_t + plot_h * (1.0 - max(0.0, min(1.0, cr_val)))
             cas_pts.append((cx, cy))
+        fights_n = int(row.get("fights_count") or 0)
+        head = _svg_hover_head(row)
+        lines = [
+            f"有效交火率 {_fmt_pct(pr_val)}",
+            f"L2+ 减员率 {_fmt_pct(cr_val)}",
+            f"交火 {fights_n} 波",
+        ]
+        lines_attr = "|".join(lines)
+        plain_tip = f"{head} " + " ".join(lines) if head else " ".join(lines)
+        hit_rects.append(
+            f'<rect class="rrep-hit" x="{hit_x:.1f}" y="{pad_t}" width="{step:.1f}" height="{plot_h}" '
+            f'fill="transparent" tabindex="0" aria-label="{esc(plain_tip)}" '
+            f'data-x="{cx:.1f}" data-head="{esc(head)}" data-lines="{esc(lines_attr)}">'
+            f'<title>{esc(plain_tip)}</title></rect>'
+        )
         if i == 0 or i == n - 1 or (i % label_stride == 0 and n - 1 - i >= label_stride):
             xlbl = esc(_short_x_label(row, i))
             parts.append(
@@ -224,6 +343,10 @@ def _render_efficiency_svg(chrono: Sequence[dict[str, Any]]) -> str:
     for cx_p, cy_p in cas_pts:
         parts.append(f'<circle cx="{cx_p:.1f}" cy="{cy_p:.1f}" r="2.8" fill="#f87171"/>')
 
+    parts.append(
+        f'<line class="rrep-crosshair" x1="0" x2="0" y1="{pad_t}" y2="{pad_t + plot_h}" style="display:none"/>'
+    )
+    parts.extend(hit_rects)
     parts.append("</svg>")
     return "".join(parts)
 
@@ -614,8 +737,8 @@ def render_report_html(report: dict[str, Any]) -> str:
     if trends.get("damage_svg") and trends.get("efficiency_svg"):
         trends_html = (
             '<div class="trends-grid">'
-            f'<div class="svg-card"><div class="svg-title">伤害与换血比走势</div><div class="svg-wrap">{trends["damage_svg"]}</div></div>'
-            f'<div class="svg-card"><div class="svg-title">有效交火率与 L2+ 减员率</div><div class="svg-wrap">{trends["efficiency_svg"]}</div></div>'
+            f'<div class="svg-card"><div class="svg-title">伤害与换血比走势</div><div class="svg-wrap rrep-svg-wrap">{trends["damage_svg"]}<div class="rrep-tooltip" hidden></div></div></div>'
+            f'<div class="svg-card"><div class="svg-title">有效交火率与 L2+ 减员率</div><div class="svg-wrap rrep-svg-wrap">{trends["efficiency_svg"]}<div class="rrep-tooltip" hidden></div></div></div>'
             '</div>'
         )
     else:
@@ -772,6 +895,15 @@ h1{{margin:0;font-size:22px;}} h2{{margin:0 0 12px;font-size:15px;user-select:no
 .svg-title{{font-size:12px;color:var(--muted);margin-bottom:6px;user-select:none;}}
 .svg-wrap svg{{display:block;width:100%;height:auto;color:var(--fg);}}
 .svg-wrap text{{user-select:none;}}
+[hidden]:not([hidden="until-found"]){{display:none !important;}}
+.rrep-svg-wrap{{position:relative;}}
+.rrep-crosshair{{stroke:rgba(148,163,184,.55);stroke-width:1;stroke-dasharray:3 3;pointer-events:none;}}
+.rrep-hit{{cursor:crosshair;outline:none;}}
+.rrep-hit.is-active{{fill:rgba(148,163,184,.08);}}
+.rrep-hit:focus-visible{{fill:rgba(96,165,250,.14);stroke:rgba(96,165,250,.65);stroke-width:1;}}
+.rrep-tooltip{{position:absolute;pointer-events:none;z-index:20;background:rgba(15,21,32,.96);border:1px solid rgba(148,163,184,.28);border-radius:8px;padding:8px 10px;font-size:12px;color:#f1f5f9;font-variant-numeric:tabular-nums;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,.45);white-space:nowrap;}}
+.rrep-tooltip-head{{font-weight:600;color:#f8fafc;margin-bottom:4px;padding-bottom:3px;border-bottom:1px solid rgba(148,163,184,.2);}}
+.rrep-tooltip-row{{color:rgba(226,232,240,.92);font-size:11.5px;}}
 .ins-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;}}
 .ins{{padding:10px 12px;border-radius:8px;border:1px solid var(--line);display:flex;flex-direction:column;gap:4px;}}
 .ins.is-good{{border-color:rgba(52,211,153,.4);}} .ins.is-warn{{border-color:rgba(245,158,11,.45);}} .ins.is-info{{border-color:rgba(96,165,250,.4);}}
@@ -830,5 +962,6 @@ footer{{color:var(--muted);font-size:12px;padding:12px 14px;border-top:1px solid
   </section>
   <footer>{p4_note}</footer>
 </div>
+<script>{_TREND_TOOLTIP_JS}</script>
 </body>
 </html>"""

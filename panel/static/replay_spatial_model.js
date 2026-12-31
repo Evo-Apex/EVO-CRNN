@@ -2,8 +2,6 @@
 (function () {
   "use strict";
 
-  "use strict";
-
   var SEG_COLORS = ["#3987E5", "#199E70", "#D95926", "#C98500", "#D55181"];
   var EVENT_META = {
     kill: { label: "击杀", color: "#FF5A5A", shape: "cross" },
@@ -68,7 +66,7 @@
     return (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r;
   }
 
-  /* 前端轻量连续态兜底 保证旧侧车文件也有无闪烁圈号 倒计时与队人数 */
+  // 清理伪跳伞残尾并前向补全队伍与战绩计数
   function stabilizePtsTelemetry(pts) {
     var n = pts.length;
     if (n < 2) return;
@@ -111,167 +109,9 @@
         }
       }
     }
-    var validPh = [];
     for (var i = 0; i < n; i++) {
       var ph = pts[i].ring_phase != null && Number.isFinite(Number(pts[i].ring_phase)) ? Number(pts[i].ring_phase) : null;
-      if (ph != null && ph >= 1 && ph <= 6) {
-        pts[i].ring_phase = ph;
-        validPh.push(i);
-      } else {
-        pts[i].ring_phase = null;
-      }
-    }
-    if (validPh.length) {
-      for (var vi = 0; vi + 1 < validPh.length; vi++) {
-        var aIdx = validPh[vi], bIdx = validPh[vi + 1];
-        for (var k = aIdx + 1; k < bIdx; k++) pts[k].ring_phase = pts[aIdx].ring_phase;
-      }
-      var fIdx = validPh[0];
-      if (pts[fIdx].ring_phase === 1 && firstGround >= 0 && firstGround < fIdx && (pts[fIdx].t - pts[firstGround].t) <= 220) {
-        for (var k0 = firstGround; k0 < fIdx; k0++) pts[k0].ring_phase = 1;
-      }
-      var lIdx = validPh[validPh.length - 1];
-      for (var k1 = lIdx + 1; k1 < n; k1++) pts[k1].ring_phase = pts[lIdx].ring_phase;
-    }
-
-    function lockTZero(list) {
-      if (list.length < 2) return list.length === 1 ? list[0] : null;
-      var bestInl = [];
-      for (var ti = 0; ti < list.length; ti++) {
-        var inl = [];
-        for (var tj = 0; tj < list.length; tj++) {
-          if (Math.abs(list[tj] - list[ti]) <= 3.0) inl.push(list[tj]);
-        }
-        if (inl.length > bestInl.length) bestInl = inl;
-      }
-      if (bestInl.length < 2) return null;
-      bestInl.sort(function (x, y) { return x - y; });
-      return bestInl[Math.floor(bestInl.length / 2)];
-    }
-
-    // 识别跳轮后紧接下轮等待期的真实缩圈归属 例如成盒错过 R2 等待期但复活落在 R2 缩圈尾段
-    var rawRuns = [];
-    var rScan = 0;
-    while (rScan < n) {
-      var rp0 = pts[rScan].ring_phase;
-      var rc0 = Boolean(pts[rScan].ring_closing);
-      var rEnd = rScan;
-      while (
-        rEnd + 1 < n &&
-        pts[rEnd + 1].ring_phase === rp0 &&
-        Boolean(pts[rEnd + 1].ring_closing) === rc0 &&
-        pts[rEnd + 1].t - pts[rEnd].t <= 12.0
-      ) rEnd++;
-      var maxS0 = rc0 ? 299 : 240;
-      var tzs0 = [];
-      for (var rkk = rScan; rkk <= rEnd; rkk++) {
-        var sc0 = pts[rkk].ring_clock_sec;
-        if (sc0 != null && Number.isFinite(Number(sc0)) && Number(sc0) >= 0 && Number(sc0) <= maxS0) {
-          tzs0.push(pts[rkk].t + Number(sc0));
-        }
-      }
-      rawRuns.push({
-        i0: rScan,
-        i1: rEnd,
-        t0: pts[rScan].t,
-        t1: pts[rEnd].t,
-        phase: rp0,
-        closing: rc0,
-        tZero: lockTZero(tzs0)
-      });
-      rScan = rEnd + 1;
-    }
-    var firstCloseZeroByPh = {};
-    for (var ri0 = 0; ri0 < rawRuns.length; ri0++) {
-      var rr0 = rawRuns[ri0];
-      if (rr0.phase != null && rr0.closing && rr0.tZero != null && firstCloseZeroByPh[rr0.phase] == null) {
-        firstCloseZeroByPh[rr0.phase] = rr0.tZero;
-      }
-    }
-    for (var ri1 = 0; ri1 < rawRuns.length; ri1++) {
-      var rr1 = rawRuns[ri1];
-      if (rr1.phase == null || !rr1.closing || rr1.tZero == null) continue;
-      var baseZero = firstCloseZeroByPh[rr1.phase];
-      if (baseZero == null || rr1.tZero <= baseZero + 40.0) continue;
-      var nextWait = null;
-      for (var ri2 = ri1 + 1; ri2 < rawRuns.length; ri2++) {
-        if (rawRuns[ri2].phase != null && !rawRuns[ri2].closing && rawRuns[ri2].phase >= rr1.phase + 2) {
-          nextWait = rawRuns[ri2];
-          break;
-        }
-      }
-      if (nextWait && nextWait.t0 - rr1.tZero <= 25.0 && nextWait.t0 >= rr1.tZero - 5.0) {
-        var deducedPh = nextWait.phase - 1;
-        for (var rfix = rr1.i0; rfix <= nextWait.i0 - 1; rfix++) {
-          if (pts[rfix].t >= rr1.t0 - 1.0 && pts[rfix].t <= nextWait.t0) {
-            pts[rfix].ring_phase = deducedPh;
-          }
-        }
-      }
-    }
-
-    // 汇总每轮全局等待零点与缩圈零点 全场圈时统一 复活跳伞或短遮挡期间自动连续推算
-    var waitZeros = {};
-    var closeZeros = {};
-    for (var phScan = 1; phScan <= 6; phScan++) {
-      var wList = [], cList = [];
-      for (var pIdx = 0; pIdx < n; pIdx++) {
-        if (pts[pIdx].ring_phase !== phScan) continue;
-        var scv = pts[pIdx].ring_clock_sec;
-        if (scv == null || !Number.isFinite(Number(scv))) continue;
-        var scNum = Number(scv);
-        if (pts[pIdx].ring_closing) {
-          if (scNum >= 0 && scNum <= 299) cList.push(pts[pIdx].t + scNum);
-        } else {
-          if (scNum >= 0 && scNum <= 240) wList.push(pts[pIdx].t + scNum);
-        }
-      }
-      var wz = lockTZero(wList);
-      var cz = lockTZero(cList);
-      if (wz != null) waitZeros[phScan] = wz;
-      if (cz != null) closeZeros[phScan] = cz;
-    }
-
-    for (var phFill = 1; phFill <= 6; phFill++) {
-      var wZero = waitZeros[phFill];
-      var cZero = closeZeros[phFill];
-      var prevCZero = closeZeros[phFill - 1];
-      if (wZero != null) {
-        var wStart = prevCZero != null ? prevCZero + 0.5 : (firstGround >= 0 ? pts[firstGround].t : 0);
-        for (var wf = 0; wf < n; wf++) {
-          if (pts[wf].ring_phase !== phFill) continue;
-          if (pts[wf].t >= wStart && pts[wf].t <= wZero + 0.4) {
-            var wRem = clamp(Math.round(wZero - pts[wf].t), 0, 240);
-            pts[wf].ring_closing = false;
-            pts[wf].ring_clock_sec = wRem;
-            pts[wf].ring_clock = fmtRingClock(wRem);
-          }
-        }
-      }
-      if (cZero != null) {
-        var cStart = wZero != null ? wZero + 0.5 : null;
-        if (cStart == null) {
-          for (var cf0 = 0; cf0 < n; cf0++) {
-            if (pts[cf0].ring_phase === phFill && pts[cf0].ring_closing) {
-              cStart = pts[cf0].t;
-              break;
-            }
-          }
-        }
-        if (cStart != null && cZero > cStart + 2.0) {
-          for (var cf = 0; cf < n; cf++) {
-            if (pts[cf].t >= cStart && pts[cf].t <= cZero + 0.4) {
-              if (pts[cf].ring_phase == null || pts[cf].ring_phase === phFill) {
-                var cRem = clamp(Math.round(cZero - pts[cf].t), 0, 299);
-                pts[cf].ring_phase = phFill;
-                pts[cf].ring_closing = true;
-                pts[cf].ring_clock_sec = cRem;
-                pts[cf].ring_clock = fmtRingClock(cRem);
-              }
-            }
-          }
-        }
-      }
+      pts[i].ring_phase = (ph != null && ph >= 1 && ph <= 6) ? ph : null;
     }
 
     var lastSq = null, lastPl = null, lastDmg = null, lastK = null, lastA = null;
@@ -288,6 +128,73 @@
       if (p.assists != null && Number.isFinite(Number(p.assists))) lastA = Number(p.assists);
       else if (lastA != null) p.assists = lastA;
     }
+  }
+
+  // 解析后端统一圈时表 缺省时用相邻轮次中位数做轻量兜底
+  function buildRingTimeline(replay, pts) {
+    var out = [];
+    var raw = replay && Array.isArray(replay.ring_timeline) ? replay.ring_timeline : null;
+    if (raw && raw.length) {
+      for (var i = 0; i < raw.length; i++) {
+        var seg = raw[i];
+        if (!seg) continue;
+        var ts = Number(seg.t_start), tz = Number(seg.t_zero), rn = Number(seg.round);
+        if (!Number.isFinite(ts) || !Number.isFinite(tz) || tz < ts || !Number.isFinite(rn)) continue;
+        out.push({ round: rn, closing: Boolean(seg.closing), t_start: ts, t_zero: tz, anchored: seg.anchored !== false });
+      }
+    } else if (Array.isArray(pts) && pts.length) {
+      for (var k = 0; k < pts.length; ) {
+        var rp = pts[k].ring_phase, rc = Boolean(pts[k].ring_closing);
+        if (rp == null || rp < 1 || rp > 6) { k++; continue; }
+        var end = k;
+        while (end + 1 < pts.length && pts[end + 1].ring_phase === rp && Boolean(pts[end + 1].ring_closing) === rc && pts[end + 1].t - pts[end].t <= 12.0) end++;
+        var maxSec = rc ? 299 : 240, tzs = [];
+        for (var j = k; j <= end; j++) {
+          var sc = pts[j].ring_clock_sec;
+          if (sc != null && Number.isFinite(Number(sc)) && Number(sc) >= 0 && Number(sc) <= maxSec) tzs.push(pts[j].t + Number(sc));
+        }
+        if (tzs.length) {
+          tzs.sort(function (a, b) { return a - b; });
+          var medZero = tzs[Math.floor(tzs.length / 2)], t0 = pts[k].t;
+          if (medZero >= t0 - 1.0) out.push({ round: rp, closing: rc, t_start: t0, t_zero: Math.max(t0, medZero), anchored: true });
+        }
+        k = end + 1;
+      }
+    }
+    return out.sort(function (a, b) { return (a.t_start - b.t_start) || (a.round - b.round) || ((a.closing ? 1 : 0) - (b.closing ? 1 : 0)); });
+  }
+
+  // 按连续圈时表逐秒计算倒计时与缩圈进度 与定位状态完全解耦
+  function evalRingClockAt(sp, curT) {
+    var tl = sp && sp.ringTimeline;
+    if (!Array.isArray(tl) || !tl.length) return null;
+    var t = Number(curT);
+    if (!Number.isFinite(t)) return null;
+    var seg = null;
+    for (var i = 0; i < tl.length; i++) {
+      if (t >= tl[i].t_start && t <= tl[i].t_zero + 1.5) seg = tl[i];
+    }
+    if (!seg) {
+      var bestDist = Infinity;
+      for (var j = 0; j < tl.length; j++) {
+        var c = tl[j];
+        var d = t < c.t_start ? (c.t_start - t) : (t > c.t_zero ? (t - c.t_zero) : 0);
+        if (d < bestDist) { bestDist = d; seg = c; }
+      }
+      if (!seg || (t < tl[0].t_start && bestDist > 2.0) || bestDist > 15.0) return null;
+    }
+    var rem = Math.max(0, Math.round(seg.t_zero - t));
+    var closing = Boolean(seg.closing);
+    return {
+      round: seg.round,
+      closing: closing,
+      rem_sec: rem,
+      ring_clock: fmtRingClock(rem),
+      closing_pct: closing ? clamp((t - seg.t_start) / Math.max(1, seg.t_zero - seg.t_start), 0, 1) : 0,
+      anchored: Boolean(seg.anchored),
+      t_start: seg.t_start,
+      t_zero: seg.t_zero
+    };
   }
 
   function compassDir(deg) {
@@ -344,26 +251,33 @@
     return out;
   }
 
+  // 同段前向保持查找微样本 避免稀疏战斗帧回退到低频基样本
   function findMicroOverlayAt(microSamples, t, segId) {
     if (!Array.isArray(microSamples) || !microSamples.length) return null;
-    var lo = 0, hi = microSamples.length - 1;
+    var lo = 0, hi = microSamples.length;
     while (lo < hi) {
       var mid = (lo + hi) >> 1;
-      if ((Number(microSamples[mid].t) || 0) < t) lo = mid + 1;
+      if ((Number(microSamples[mid].t) || 0) <= t) lo = mid + 1;
       else hi = mid;
     }
-    var best = null, bestDt = 0.18;
-    for (var k = Math.max(0, lo - 1); k <= Math.min(microSamples.length - 1, lo + 1); k++) {
-      var m = microSamples[k];
-      if (!m || m.t == null) continue;
-      if (segId != null && m.segment_id != null && Number(m.segment_id) !== Number(segId)) continue;
-      var dt = Math.abs(Number(m.t) - t);
-      if (dt <= bestDt) {
-        bestDt = dt;
-        best = m;
-      }
+    for (var b = lo - 1; b >= 0; b--) {
+      var mb = microSamples[b];
+      if (!mb || mb.t == null) continue;
+      var backDt = t - Number(mb.t);
+      if (backDt > 2.2) break;
+      if (backDt < 0) continue;
+      if (segId != null && mb.segment_id != null && Number(mb.segment_id) !== Number(segId)) continue;
+      return mb;
     }
-    return best;
+    for (var f = lo; f < microSamples.length; f++) {
+      var mf = microSamples[f];
+      if (!mf || mf.t == null) continue;
+      var fwdDt = Number(mf.t) - t;
+      if (fwdDt > 0.15) break;
+      if (segId != null && mf.segment_id != null && Number(mf.segment_id) !== Number(segId)) continue;
+      return mf;
+    }
+    return null;
   }
 
   function prepareSpatialData(replay) {
@@ -436,6 +350,7 @@
       });
     }
     stabilizePtsTelemetry(pts);
+    var ringTimeline = buildRingTimeline(replay, pts);
 
     // 开局跳伞防外推夹边兜底：若该段首个 locked 锚点之前的点均为 skydive，不连假轨迹线，仅保留跳伞状态提示
     var firstLockedBySeg = {};
@@ -759,6 +674,7 @@
       distinctRings: distinctRings,
       closeWindows: closeWindows,
       ringDecisions: ringDecisions,
+      ringTimeline: ringTimeline,
       observedRings: observedRings,
       ringsByRound: ringsByRound,
       roundWindows: roundWindows,
@@ -881,272 +797,127 @@
   function interpolateRings(sp, t, pose) {
     var allAnchors = sp.allAnchors || sp.anchors || [];
     var rings = sp.distinctRings || [];
-    var windows = sp.closeWindows || [];
     var observedRings = sp.observedRings || [];
     var ringsByRound = sp.ringsByRound || {};
     var roundWindows = sp.roundWindows || {};
+    var segId = pose ? pose.segment_id : null;
 
-    function hasRecentCloseMate(spreadPts, t, segId, maxWinSec, maxDistM) {
-      if (!spreadPts || !spreadPts.length) return false;
-      for (var k = 0; k < spreadPts.length; k++) {
-        var p = spreadPts[k];
-        if (segId != null && p.segment_id != null && Number(p.segment_id) !== Number(segId)) continue;
-        var dt = Math.abs((Number(p.t) || 0) - t);
-        if (dt <= maxWinSec && p.nearest_mate_m != null && Number(p.nearest_mate_m) <= maxDistM) {
-          return true;
-        }
+    var spreadInfo = findSpreadAt(sp.spreadPts, t, segId);
+    var mateNearRecently = false;
+    for (var mk = 0; sp.spreadPts && mk < sp.spreadPts.length; mk++) {
+      var mp = sp.spreadPts[mk];
+      if (segId != null && mp.segment_id != null && Number(mp.segment_id) !== Number(segId)) continue;
+      if (Math.abs((Number(mp.t) || 0) - t) <= 6.0 && mp.nearest_mate_m != null && Number(mp.nearest_mate_m) <= 40.0) {
+        mateNearRecently = true;
+        break;
       }
-      return false;
     }
-
-    // 优先使用实时小地图队友估算坐标（±3.5s），缺失时回退至最近 130s 内的大地图锚点队友位置
-    var spreadInfo = findSpreadAt(sp.spreadPts, t, pose ? pose.segment_id : null);
-    var mateNearRecently = hasRecentCloseMate(sp.spreadPts, t, pose ? pose.segment_id : null, 6.0, 40.0);
-    var tm = [];
-    var tmSource = "fullmap";
+    var tm = [], tmSource = "fullmap";
     if (spreadInfo && Array.isArray(spreadInfo.mates_xy) && spreadInfo.mates_xy.length) {
       tm = spreadInfo.mates_xy;
       tmSource = "minimap";
     } else {
       for (var ai = 0; ai < allAnchors.length; ai++) {
         var at = Number(allAnchors[ai].t) || 0;
-        if (at <= t) {
-          if (t - at <= 130.0 && Array.isArray(allAnchors[ai].teammates_xy) && allAnchors[ai].teammates_xy.length) {
-            tm = allAnchors[ai].teammates_xy;
-            tmSource = "fullmap";
-          }
-        } else {
-          break;
+        if (at > t) break;
+        if (t - at <= 130.0 && Array.isArray(allAnchors[ai].teammates_xy) && allAnchors[ai].teammates_xy.length) {
+          tm = allAnchors[ai].teammates_xy;
         }
       }
     }
+    function pack(cur, nxt, az, round, closing, prog) {
+      var out = { current: cur, next: nxt, activeZone: az, activeRound: round, teammates: tm, teammateSource: tmSource, spreadInfo: spreadInfo };
+      if (closing !== undefined) { out.isClosing = closing; out.closeProgress = prog; out.mateNearRecently = mateNearRecently; }
+      return out;
+    }
 
-    // 优先按真实圈次（ring_phase / ring_decisions）精确对齐安全区：
-    // 1) 未观测到安全区的轮次（例如无 R1 半径或未按 M）诚实返回 null，绝不把 R2/R3 错位提前画到开局；
-    // 2) 已观测到的轮次在等待期显示本轮安全区，缩圈期在上一观测圈 -> 本轮安全区之间单调平滑缩放。
+    // 优先按真实圈次精确对齐安全区 未观测轮次诚实返回空值绝不错位
     if (observedRings.length) {
-      var activeRound = (pose && pose.ring_phase != null && Number.isFinite(Number(pose.ring_phase)))
-        ? Number(pose.ring_phase)
-        : null;
+      var activeRound = (pose && pose.ring_phase != null && Number.isFinite(Number(pose.ring_phase))) ? Number(pose.ring_phase) : null;
       if (activeRound === null) {
         var rwKeys = Object.keys(roundWindows).map(Number).sort(function (a, b) { return a - b; });
         for (var rk = 0; rk < rwKeys.length; rk++) {
           var rw = roundWindows[rwKeys[rk]];
-          if (t >= rw.tStart - 1.5 && t <= rw.tEnd + 1.5) {
-            activeRound = rw.round;
-            break;
-          }
+          if (t >= rw.tStart - 1.5 && t <= rw.tEnd + 1.5) { activeRound = rw.round; break; }
         }
       }
-      if (activeRound === null) {
-        return { current: null, next: null, activeZone: null, activeRound: null, teammates: tm, teammateSource: tmSource, spreadInfo: spreadInfo };
-      }
+      if (activeRound === null) return pack(null, null, null, null);
       var curRing = ringsByRound[activeRound] || null;
-      if (!curRing) {
-        return { current: null, next: null, activeZone: null, activeRound: activeRound, teammates: tm, teammateSource: tmSource, spreadInfo: spreadInfo };
-      }
+      if (!curRing) return pack(null, null, null, activeRound);
       var prevRing = ringsByRound[activeRound - 1] || null;
       var rwCur = roundWindows[activeRound] || null;
       var tClose = rwCur && rwCur.tClose != null ? rwCur.tClose : curRing.tClose;
       var tCloseEnd = rwCur && rwCur.tCloseEnd != null ? rwCur.tCloseEnd : (rwCur ? rwCur.tEnd : curRing.tEnd);
-      var isClosingNow = Boolean(
-        (pose && pose.ring_closing) ||
-        (tClose != null && t >= tClose && t <= tCloseEnd + 1.0)
-      );
+      var isClosingNow = Boolean((pose && pose.ring_closing) || (tClose != null && t >= tClose && t <= tCloseEnd + 1.0));
+      var curTarget = { cx: curRing.cx, cy: curRing.cy, r: curRing.r, round: curRing.round };
       if (isClosingNow && tClose != null && tCloseEnd > tClose + 1.0) {
         var fromZone = prevRing || (activeRound === 1 ? { cx: 0.5, cy: 0.5, r: 0.72 } : null);
         if (fromZone) {
           var u = clamp((t - tClose) / Math.max(1e-6, tCloseEnd - tClose), 0, 1);
-          var interp = {
+          return pack({
             cx: fromZone.cx + (curRing.cx - fromZone.cx) * u,
             cy: fromZone.cy + (curRing.cy - fromZone.cy) * u,
             r: Math.max(0, fromZone.r + (curRing.r - fromZone.r) * u)
-          };
-          return {
-            current: interp,
-            next: { cx: curRing.cx, cy: curRing.cy, r: curRing.r, round: curRing.round },
-            activeZone: curRing,
-            activeRound: activeRound,
-            isClosing: true,
-            closeProgress: u,
-            teammates: tm,
-            teammateSource: tmSource,
-            spreadInfo: spreadInfo,
-            mateNearRecently: mateNearRecently
-          };
+          }, curTarget, curRing, activeRound, true, u);
         }
       }
-      // 等待期 有上轮已观测圈则外圈画上轮毒墙 虚线预告本轮安全区 否则直接展示本轮目标圈
-      if (prevRing) {
-        return {
-          current: { cx: prevRing.cx, cy: prevRing.cy, r: prevRing.r, round: prevRing.round },
-          next: { cx: curRing.cx, cy: curRing.cy, r: curRing.r, round: curRing.round },
-          activeZone: curRing,
-          activeRound: activeRound,
-          isClosing: false,
-          closeProgress: 0,
-          teammates: tm,
-          teammateSource: tmSource,
-          spreadInfo: spreadInfo,
-          mateNearRecently: mateNearRecently
-        };
-      }
+      // 等待期 有上轮观测圈则外圈画上轮毒墙 虚线预告本轮安全区
+      if (prevRing) return pack({ cx: prevRing.cx, cy: prevRing.cy, r: prevRing.r, round: prevRing.round }, curTarget, curRing, activeRound, false, 0);
       if (activeRound === 1 && (tClose == null || t < tClose)) {
-        return {
-          current: { cx: 0.5, cy: 0.5, r: 0.72, round: 0 },
-          next: { cx: curRing.cx, cy: curRing.cy, r: curRing.r, round: curRing.round },
-          activeZone: curRing,
-          activeRound: activeRound,
-          isClosing: false,
-          closeProgress: 0,
-          teammates: tm,
-          teammateSource: tmSource,
-          spreadInfo: spreadInfo,
-          mateNearRecently: mateNearRecently
-        };
+        return pack({ cx: 0.5, cy: 0.5, r: 0.72, round: 0 }, curTarget, curRing, activeRound, false, 0);
       }
-      return {
-        current: { cx: curRing.cx, cy: curRing.cy, r: curRing.r, round: curRing.round },
-        next: null,
-        activeZone: curRing,
-        activeRound: activeRound,
-        isClosing: false,
-        closeProgress: 0,
-        teammates: tm,
-        teammateSource: tmSource,
-        spreadInfo: spreadInfo,
-        mateNearRecently: mateNearRecently
-      };
+      return pack(curTarget, null, curRing, activeRound, false, 0);
     }
 
-    if (!rings.length) {
-      return { current: null, next: null, activeZone: null, activeRound: null, teammates: tm, teammateSource: tmSource, spreadInfo: spreadInfo };
-    }
-
-    // 兼容无 ring_decisions 的旧版样例
+    if (!rings.length) return pack(null, null, null, null);
     var idx = -1;
     for (var i = 0; i < rings.length; i++) {
-      if (rings[i].tFirst <= t) idx = i;
-      else break;
+      if (rings[i].tFirst <= t) idx = i; else break;
     }
-    if (idx < 0) {
-      return { current: null, next: null, activeZone: null, activeRound: null, teammates: tm, teammateSource: tmSource, spreadInfo: spreadInfo };
-    }
-    var curR = rings[idx];
-    var nxtR = rings[idx + 1] || null;
+    if (idx < 0) return pack(null, null, null, null);
+    var curR = rings[idx], nxtR = rings[idx + 1] || null;
     var curZone = { cx: curR.cx, cy: curR.cy, r: curR.r };
     if (nxtR && t > curR.tLast && t < nxtR.tFirst) {
       var u2 = clamp((t - curR.tLast) / Math.max(1e-6, nxtR.tFirst - curR.tLast), 0, 1);
-      curZone = {
-        cx: curR.cx + (nxtR.cx - curR.cx) * u2,
-        cy: curR.cy + (nxtR.cy - curR.cy) * u2,
-        r: Math.max(0, curR.r + (nxtR.r - curR.r) * u2)
-      };
+      curZone = { cx: curR.cx + (nxtR.cx - curR.cx) * u2, cy: curR.cy + (nxtR.cy - curR.cy) * u2, r: Math.max(0, curR.r + (nxtR.r - curR.r) * u2) };
     }
-    return {
-      current: curZone,
-      next: nxtR ? { cx: nxtR.cx, cy: nxtR.cy, r: nxtR.r } : null,
-      activeZone: curZone,
-      activeRound: null,
-      teammates: tm,
-      teammateSource: tmSource,
-      spreadInfo: spreadInfo
-    };
+    return pack(curZone, nxtR ? { cx: nxtR.cx, cy: nxtR.cy, r: nxtR.r } : null, curZone, null);
   }
-
 
   // 按时间查询观战队友姿态 仅在同一段观战轨迹内插值 严禁跨轨迹连接
   function findSpectatePoseAt(sp, t) {
     if (!sp || !Array.isArray(sp.spectateChains) || !sp.spectateChains.length) return null;
     var curT = Number(t);
     if (!Number.isFinite(curT)) return null;
+    function pack(tr, xy, hdg, st) {
+      return { t: curT, xy: [xy[0], xy[1]], heading_deg: hdg, legend: tr.legend, legend_zh: tr.legend_zh, track_id: tr.track_id, state: st || "spectate" };
+    }
     for (var i = 0; i < sp.spectateChains.length; i++) {
       var tr = sp.spectateChains[i];
       if (!tr || !Array.isArray(tr.points) || !tr.points.length) continue;
       if (curT < tr.t_start - 0.001 || curT > tr.t_end + 0.001) continue;
       var pts = tr.points;
       if (curT < pts[0].t - 0.001 || curT > pts[pts.length - 1].t + 0.001) continue;
-      if (pts.length === 1) {
-        if (Math.abs(pts[0].t - curT) > 4.0) return null;
-        return {
-          t: curT,
-          xy: [pts[0].xy[0], pts[0].xy[1]],
-          heading_deg: pts[0].heading_deg,
-          legend: tr.legend,
-          legend_zh: tr.legend_zh,
-          track_id: tr.track_id,
-          state: pts[0].state || "spectate"
-        };
-      }
-      if (curT <= pts[0].t) {
-        return {
-          t: curT,
-          xy: [pts[0].xy[0], pts[0].xy[1]],
-          heading_deg: pts[0].heading_deg,
-          legend: tr.legend,
-          legend_zh: tr.legend_zh,
-          track_id: tr.track_id,
-          state: pts[0].state || "spectate"
-        };
-      }
-      if (curT >= pts[pts.length - 1].t) {
-        var last = pts[pts.length - 1];
-        return {
-          t: curT,
-          xy: [last.xy[0], last.xy[1]],
-          heading_deg: last.heading_deg,
-          legend: tr.legend,
-          legend_zh: tr.legend_zh,
-          track_id: tr.track_id,
-          state: last.state || "spectate"
-        };
-      }
+      if (pts.length === 1) return Math.abs(pts[0].t - curT) <= 4.0 ? pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state) : null;
+      if (curT <= pts[0].t) return pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state);
+      var last = pts[pts.length - 1];
+      if (curT >= last.t) return pack(tr, last.xy, last.heading_deg, last.state);
       var lo = 0, hi = pts.length - 1;
       while (lo + 1 < hi) {
         var mid = (lo + hi) >> 1;
-        if (pts[mid].t <= curT) lo = mid;
-        else hi = mid;
+        if (pts[mid].t <= curT) lo = mid; else hi = mid;
       }
       var a = pts[lo], b = pts[hi];
-      if (Math.abs(curT - a.t) < 0.001) {
-        return {
-          t: curT,
-          xy: [a.xy[0], a.xy[1]],
-          heading_deg: a.heading_deg,
-          legend: tr.legend,
-          legend_zh: tr.legend_zh,
-          track_id: tr.track_id,
-          state: a.state || "spectate"
-        };
-      }
-      if (Math.abs(b.t - curT) < 0.001) {
-        return {
-          t: curT,
-          xy: [b.xy[0], b.xy[1]],
-          heading_deg: b.heading_deg,
-          legend: tr.legend,
-          legend_zh: tr.legend_zh,
-          track_id: tr.track_id,
-          state: b.state || "spectate"
-        };
-      }
+      if (Math.abs(curT - a.t) < 0.001) return pack(tr, a.xy, a.heading_deg, a.state);
+      if (Math.abs(b.t - curT) < 0.001) return pack(tr, b.xy, b.heading_deg, b.state);
       var span = b.t - a.t;
       if (span <= 0 || span > 4.0) return null;
       var u = clamp((curT - a.t) / span, 0, 1);
       var hdg = a.heading_deg;
       if (a.heading_deg != null && b.heading_deg != null) {
-        var diff = ((b.heading_deg - a.heading_deg + 540) % 360) - 180;
-        hdg = (a.heading_deg + diff * u + 360) % 360;
+        hdg = (a.heading_deg + ((((b.heading_deg - a.heading_deg + 540) % 360) - 180) * u) + 360) % 360;
       }
-      return {
-        t: curT,
-        xy: [a.xy[0] + (b.xy[0] - a.xy[0]) * u, a.xy[1] + (b.xy[1] - a.xy[1]) * u],
-        heading_deg: hdg,
-        legend: tr.legend,
-        legend_zh: tr.legend_zh,
-        track_id: tr.track_id,
-        state: a.state || "spectate"
-      };
+      return pack(tr, [a.xy[0] + (b.xy[0] - a.xy[0]) * u, a.xy[1] + (b.xy[1] - a.xy[1]) * u], hdg, a.state);
     }
     return null;
   }
@@ -1169,6 +940,7 @@
     prepareSpatialData: prepareSpatialData,
     findSampleAt: findSampleAt,
     findSpectatePoseAt: findSpectatePoseAt,
+    evalRingClockAt: evalRingClockAt,
     interpolatePose: interpolatePose,
     findSpreadAt: findSpreadAt,
     interpolateRings: interpolateRings

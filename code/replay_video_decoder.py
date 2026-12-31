@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -256,6 +257,86 @@ def probe_video_info(video_path: Path) -> tuple[int, int, float, float] | None:
     return _probe_video_info_ffmpeg(video_path)
 
 
+def _find_ffprobe(caps: FfmpegCaps) -> Path | None:
+    name = "ffprobe.exe" if caps.path.suffix.lower() == ".exe" else "ffprobe"
+    sib = caps.path.with_name(name)
+    if sib.is_file():
+        return sib
+    found = shutil.which("ffprobe")
+    return Path(found) if found else None
+
+
+def _probe_keyframe_pts(
+    caps: FfmpegCaps,
+    video_path: Path,
+    *,
+    governor: AnalyzeResourceGovernor | None = None,
+) -> list[float]:
+    """仅读取容器包索引提取真实关键帧时间戳 零视频解码"""
+    # 通过容器包索引读取真实关键帧时间戳 无解码开销
+    ffp = _find_ffprobe(caps)
+    if ffp is None:
+        return []
+    cmd = [
+        str(ffp),
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=pts_time,flags",
+        "-of",
+        "csv=p=0",
+        str(video_path),
+    ]
+    flags = governor.creation_flags() if governor else int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=flags,
+        )
+    except OSError:
+        return []
+    if governor:
+        governor.register_process(proc)
+    pts: list[float] = []
+    try:
+        out, _ = proc.communicate(timeout=12.0)
+        if proc.returncode == 0 and out:
+            for line in out.splitlines():
+                if "," not in line:
+                    continue
+                parts = line.split(",")
+                if len(parts) < 2 or "K" not in parts[1]:
+                    continue
+                try:
+                    pts.append(float(parts[0]))
+                except ValueError:
+                    continue
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return []
+    finally:
+        if governor:
+            governor.unregister_process(proc)
+    if not pts:
+        return []
+    pts.sort()
+    dedup: list[float] = [pts[0]]
+    for val in pts[1:]:
+        if val - dedup[-1] > 1e-4:
+            dedup.append(val)
+    return dedup
+
+
 def _build_packed_layout(
     vw: int,
     vh: int,
@@ -265,8 +346,8 @@ def _build_packed_layout(
 ) -> tuple[str, int, int, dict[str, tuple[int, int, int, int]], dict[str, tuple[int, int, int, int]]]:
     """构建单次 FFmpeg 多区域紧凑拼图滤镜链 返回滤镜文本 总宽高 源坐标与拼图坐标"""
     src_boxes = replay_crops.compute_video_roi_boxes(vw, vh, game_ratio=game_ratio)
-    # 规范化右上条带直接缩放到 585x120 其余三块保留原分辨率贴入工作画布确保零坐标误差
     tr_x0, tr_y0, tr_x1, tr_y1 = src_boxes["top_right"]
+    trs_x0, trs_y0, trs_x1, trs_y1 = src_boxes["top_right_spec"]
     tl_x0, tl_y0, tl_x1, tl_y1 = src_boxes["top_left"]
     cp_x0, cp_y0, cp_x1, cp_y1 = src_boxes["compass"]
     bl_x0, bl_y0, bl_x1, bl_y1 = src_boxes["bottom_left"]
@@ -277,16 +358,16 @@ def _build_packed_layout(
     bl_w, bl_h = bl_x1 - bl_x0, bl_y1 - bl_y0
     pr_w, pr_h = 160, 90
 
-    # 行 1: top_right(585x120) + compass + probe(160x90)
-    # 行 2: top_left + bottom_left
+    # 行 1 并排放置存活右上 指南针 探针与观战右上 行 2 放置左上与左下
     row1_h = max(tr_h, cp_h, pr_h if include_probe else 0)
-    row1_w = tr_w + cp_w + (pr_w if include_probe else 0)
+    spec_x = tr_w + cp_w + (pr_w if include_probe else 0)
+    row1_w = spec_x + tr_w
     row2_h = max(tl_h, bl_h)
     row2_w = tl_w + bl_w
     pack_w = ((max(row1_w, row2_w) + 1) // 2) * 2
     pack_h = ((row1_h + row2_h + 1) // 2) * 2
 
-    n_split = 5 if include_probe else 4
+    n_split = 6 if include_probe else 5
     splits = "".join(f"[s{i}]" for i in range(n_split))
     parts = [
         f"[base]split={n_split}{splits}",
@@ -295,10 +376,18 @@ def _build_packed_layout(
     ]
     if include_probe:
         parts.append(f"[s2]scale={pr_w}:{pr_h}:flags=fast_bilinear,pad={pr_w}:{row1_h}:0:0[p2]")
-        parts.append(f"[p0][p1][p2]hstack=inputs=3,pad={pack_w}:{row1_h}:0:0[r1]")
+        parts.append(
+            f"[s5]crop={trs_x1-trs_x0}:{trs_y1-trs_y0}:{trs_x0}:{trs_y0},"
+            f"scale={tr_w}:{tr_h}:flags=fast_bilinear,pad={tr_w}:{row1_h}:0:0[p5]"
+        )
+        parts.append(f"[p0][p1][p2][p5]hstack=inputs=4,pad={pack_w}:{row1_h}:0:0[r1]")
         tl_tag, bl_tag = "s3", "s4"
     else:
-        parts.append(f"[p0][p1]hstack=inputs=2,pad={pack_w}:{row1_h}:0:0[r1]")
+        parts.append(
+            f"[s4]crop={trs_x1-trs_x0}:{trs_y1-trs_y0}:{trs_x0}:{trs_y0},"
+            f"scale={tr_w}:{tr_h}:flags=fast_bilinear,pad={tr_w}:{row1_h}:0:0[p5]"
+        )
+        parts.append(f"[p0][p1][p5]hstack=inputs=3,pad={pack_w}:{row1_h}:0:0[r1]")
         tl_tag, bl_tag = "s2", "s3"
     parts.append(f"[{tl_tag}]crop={tl_w}:{tl_h}:{tl_x0}:{tl_y0},pad={tl_w}:{row2_h}:0:0[p3]")
     parts.append(f"[{bl_tag}]crop={bl_w}:{bl_h}:{bl_x0}:{bl_y0},pad={bl_w}:{row2_h}:0:0[p4]")
@@ -308,6 +397,7 @@ def _build_packed_layout(
     pack_boxes: dict[str, tuple[int, int, int, int]] = {
         "top_right": (0, 0, tr_w, tr_h),
         "compass": (tr_w, 0, tr_w + cp_w, cp_h),
+        "top_right_spec": (spec_x, 0, spec_x + tr_w, tr_h),
         "top_left": (0, row1_h, tl_w, row1_h + tl_h),
         "bottom_left": (tl_w, row1_h, tl_w + bl_w, row1_h + bl_h),
     }
@@ -328,6 +418,7 @@ def _build_shard_cmd(
     use_noref: bool,
     pack_chain: str | None,
     skip_mode: str | None = None,
+    native_pts: bool = False,
 ) -> list[str]:
     cmd = [str(caps.path), "-hide_banner", "-loglevel", "error", "-threads", str(max(1, int(threads)))]
     if skip_mode:
@@ -338,21 +429,26 @@ def _build_shard_cmd(
         # 软解跳过非参考 B 帧 保持全部参考帧且不破坏容器 PTS
         cmd.extend(["-skip_frame", "noref"])
     if t_start > 0.0:
-        cmd.extend(["-ss", f"{t_start:.3f}"])
+        cmd.extend(["-ss", f"{t_start:.6f}" if native_pts else f"{t_start:.3f}"])
     cmd.extend(["-i", str(video_path)])
     if t_dur > 0.0:
         cmd.extend(["-t", f"{t_dur:.3f}"])
     cmd.extend(["-an", "-sn"])
 
     if pack_chain and caps.can_pack_rois:
-        if caps.has_fps:
+        if native_pts:
+            fc = f"[0:v]format=bgr24[base];{pack_chain}"
+            cmd.extend(["-fps_mode", "passthrough", "-filter_complex", fc, "-map", "[out]"])
+        elif caps.has_fps:
             fc = f"[0:v]fps={fps:g}:start_time=0,format=bgr24[base];{pack_chain}"
             cmd.extend(["-filter_complex", fc, "-map", "[out]"])
         else:
             fc = f"[0:v]format=bgr24[base];{pack_chain}"
             cmd.extend(["-r", f"{fps:g}", "-fps_mode", "cfr", "-filter_complex", fc, "-map", "[out]"])
     else:
-        if caps.has_fps:
+        if native_pts:
+            cmd.extend(["-fps_mode", "passthrough"])
+        elif caps.has_fps:
             cmd.extend(["-vf", f"fps={fps:g}:start_time=0"])
         else:
             cmd.extend(["-r", f"{fps:g}", "-fps_mode", "cfr"])
@@ -459,6 +555,7 @@ def _decode_one_shard_stream(
     pack_cfg: tuple[str, int, int, dict[str, tuple[int, int, int, int]], dict[str, tuple[int, int, int, int]]] | None,
     use_hwaccel: bool,
     use_nokey: bool = False,
+    keyframe_pts: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """流式解码单个时间分片 按微批立刻提取数字与小图并丢弃原始整帧像素"""
     hud = hud_mod.Hud(engine=None)
@@ -508,22 +605,34 @@ def _decode_one_shard_stream(
     first_alive_start = min((float(s["t_start"]) for s in segments), default=0.0) if segments else 0.0
     spectate_box = ((hud.cfg.get("spectate") or {}).get("player_box")) if isinstance(hud.cfg, dict) else None
     spec_dy = int(round(replay_crops.SPECTATE_TOP_HUD_DY_1080 * vh / 1080.0))
+    tr_h_px = max(16, ty1 - ty0)
+    spec_ty0 = min(max(0, vh - tr_h_px), ty0 + spec_dy)
+    spec_ty1 = min(vh, spec_ty0 + tr_h_px)
     spec_full_buf: np.ndarray | None = None
     legend_det: Any = False
+    shard_kpts = [float(x) for x in keyframe_pts] if keyframe_pts else []
 
     for try_hw, try_noref, try_skip in attempts:
         prof = governor.current_profile()
+        use_native_pts = try_skip == "nokey" and bool(shard_kpts)
+        if use_native_pts:
+            seek_t = max(0.0, shard_kpts[0] - 0.001) if shard_kpts[0] > 0.001 else 0.0
+            cmd_dur = max(0.05, (shard_kpts[-1] - seek_t) + 0.5)
+        else:
+            seek_t = t_abs_start
+            cmd_dur = t_dur
         cmd = _build_shard_cmd(
             caps,
             video_path,
-            t_start=t_abs_start,
-            t_dur=t_dur,
+            t_start=seek_t,
+            t_dur=cmd_dur,
             fps=fps,
             threads=prof.ffmpeg_threads,
             use_hwaccel=try_hw and prof.allow_hwaccel,
             use_noref=try_noref,
             pack_chain=pack_chain if use_pack else None,
             skip_mode=try_skip,
+            native_pts=use_native_pts,
         )
         proc = subprocess.Popen(
             cmd,
@@ -558,11 +667,13 @@ def _decode_one_shard_stream(
         try:
             assert proc.stdout is not None
             while True:
+                if use_native_pts and fidx >= len(shard_kpts):
+                    break
                 buf = proc.stdout.read(frame_bytes)
                 if len(buf) < frame_bytes:
                     break
                 f_raw = np.frombuffer(buf, dtype=np.uint8).reshape((frame_h, frame_w, 3))
-                t_abs = t_abs_start + (fidx / float(fps))
+                t_abs = shard_kpts[fidx] if use_native_pts else (t_abs_start + (fidx / float(fps)))
                 t_sec = max(0.0, t_abs - t0_win)
                 seg_cur = _segment_for_time(t_sec, segments)
                 if seg_cur is not None:
@@ -573,10 +684,14 @@ def _decode_one_shard_stream(
                 prev_spectating = is_spectating
                 fidx += 1
 
+                spec_strip: np.ndarray | None = None
                 if use_pack:
                     assert canvas is not None
                     px0, py0, px1, py1 = pack_boxes["top_right"]
                     strip = f_raw[py0:py1, px0:px1].copy()
+                    if is_spectating and "top_right_spec" in pack_boxes:
+                        spx0, spy0, spx1, spy1 = pack_boxes["top_right_spec"]
+                        spec_strip = f_raw[spy0:spy1, spx0:spx1].copy()
                     for rk in ("top_left", "compass", "bottom_left"):
                         sx0, sy0, sx1, sy1 = src_boxes[rk]
                         kx0, ky0, kx1, ky1 = pack_boxes[rk]
@@ -608,6 +723,8 @@ def _decode_one_shard_stream(
                         if replay_crops.has_minimap_frame(spec_full_buf, game_ratio=game_ratio):
                             work_frame = spec_full_buf
                     strip = cv2.resize(f_raw[ty0:ty1, tx0:tx1], (585, 120), interpolation=cv2.INTER_AREA)
+                    if is_spectating and spec_dy > 0:
+                        spec_strip = cv2.resize(f_raw[spec_ty0:spec_ty1, tx0:tx1], (585, 120), interpolation=cv2.INTER_AREA)
                     probe_img = None
 
                 if (
@@ -633,15 +750,30 @@ def _decode_one_shard_stream(
                         tick_entry[ckey] = None
                 raw_ticks.append(tick_entry)
 
-                snip = _make_fake_snip(strip, hud)
-                field_crops = replay_crops.extract_hud_field_crops(hud, snip)
+                if is_spectating:
+                    # 观战态优先读取下移右上条带 仅提取全局队数与人数
+                    first_strip = spec_strip if spec_strip is not None else strip
+                    snip = _make_fake_snip(first_strip, hud)
+                    field_crops = {
+                        k: v
+                        for k, v in replay_crops.extract_hud_field_crops(hud, snip).items()
+                        if k in _GLOBAL_HUD_FIELDS
+                    }
+                    # 观战下移条带无命中时回退常规右上框 仍严禁本人战斗字段
+                    if not field_crops and spec_strip is not None:
+                        fb_snip = _make_fake_snip(strip, hud)
+                        field_crops = {
+                            k: v
+                            for k, v in replay_crops.extract_hud_field_crops(hud, fb_snip).items()
+                            if k in _GLOBAL_HUD_FIELDS
+                        }
+                else:
+                    snip = _make_fake_snip(strip, hud)
+                    field_crops = replay_crops.extract_hud_field_crops(hud, snip)
                 if field_crops:
-                    if is_spectating:
-                        field_crops = {k: v for k, v in field_crops.items() if k in _GLOBAL_HUD_FIELDS}
-                    if field_crops:
-                        dirty_names, _ = ink_diff.dirty_fields(field_crops)
-                        for fname in dirty_names:
-                            hud_crop_refs.append((tick_idx, fname, field_crops[fname].copy()))
+                    dirty_names, _ = ink_diff.dirty_fields(field_crops)
+                    for fname in dirty_names:
+                        hud_crop_refs.append((tick_idx, fname, field_crops[fname].copy()))
 
                 if not with_map_track:
                     continue
@@ -860,16 +992,32 @@ def decode_video_unified(
             else float(fps)
         )
         n_shards = min(6, max(1, int(prof.shards))) if use_nokey_fast else min(6, max(1, int(prof.shards)))
-        # 按实际采样步长对齐分片边界 消除相邻分片时间戳重影与缺口
-        step_sec = 1.0 / max(0.25, float(eff_fps))
-        shard_specs: list[tuple[int, float, float]] = []
-        raw_chunk = span / float(n_shards)
-        for i in range(n_shards):
-            s_rel = round((i * raw_chunk) / step_sec) * step_sec
-            e_rel = span if i == n_shards - 1 else round(((i + 1) * raw_chunk) / step_sec) * step_sec
-            if e_rel <= s_rel + 0.05:
-                continue
-            shard_specs.append((i, t0_win + s_rel, e_rel - s_rel))
+        keyframe_pts: list[float] = _probe_keyframe_pts(caps, video_path, governor=gov) if use_nokey_fast else []
+        shard_specs: list[tuple[int, float, float, list[float] | None]] = []
+        if use_nokey_fast and keyframe_pts:
+            # 按真实关键帧时间戳切分分片 消除边界重叠与相位漂移
+            kpts_win = [p for p in keyframe_pts if t0_win - 1e-4 <= p <= t1_win + 1e-4]
+            if kpts_win:
+                eff_chunks = min(n_shards, len(kpts_win))
+                for i in range(eff_chunks):
+                    lo = (i * len(kpts_win)) // eff_chunks
+                    hi = ((i + 1) * len(kpts_win)) // eff_chunks
+                    sub = kpts_win[lo:hi]
+                    if not sub:
+                        continue
+                    s_abs = sub[0]
+                    e_abs = kpts_win[hi] if hi < len(kpts_win) else max(sub[-1] + 0.5, t1_win)
+                    shard_specs.append((len(shard_specs), s_abs, max(0.05, e_abs - s_abs), sub))
+        if not shard_specs:
+            # 按实际采样步长对齐分片边界 消除相邻分片时间戳重影与缺口
+            step_sec = 1.0 / max(0.25, float(eff_fps))
+            raw_chunk = span / float(n_shards)
+            for i in range(n_shards):
+                s_rel = round((i * raw_chunk) / step_sec) * step_sec
+                e_rel = span if i == n_shards - 1 else round(((i + 1) * raw_chunk) / step_sec) * step_sec
+                if e_rel <= s_rel + 0.05:
+                    continue
+                shard_specs.append((i, t0_win + s_rel, e_rel - s_rel, None))
 
         pack_cfg = _build_packed_layout(vw, vh, game_ratio, include_probe=with_map_track) if caps.can_pack_rois else None
 
@@ -879,7 +1027,7 @@ def decode_video_unified(
         max_workers = max(1, min(len(shard_specs), n_shards))
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="replay-dec") as pool:
             futs = []
-            for idx_i, (sidx, s_abs, s_dur) in enumerate(shard_specs):
+            for idx_i, (sidx, s_abs, s_dur, s_kpts) in enumerate(shard_specs):
                 futs.append(
                     pool.submit(
                         _decode_one_shard_stream,
@@ -900,6 +1048,7 @@ def decode_video_unified(
                         pack_cfg=pack_cfg,
                         use_hwaccel=False,
                         use_nokey=use_nokey_fast,
+                        keyframe_pts=s_kpts,
                     )
                 )
             for fut in as_completed(futs):

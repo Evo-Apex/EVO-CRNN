@@ -1207,6 +1207,11 @@ def analyze_video_to_replay(
                 for tm in match_roster.get("teammates") or ():
                     if isinstance(tm, dict) and tm.get("legend"):
                         known_legs.append(str(tm["legend"]))
+            eff_mode = None
+            if isinstance(match_roster, dict) and match_roster.get("mode"):
+                eff_mode = str(match_roster["mode"])
+            elif match_meta.get("mode"):
+                eff_mode = str(match_meta["mode"])
             pregame_phases = replay_pregame.detect_pregame_phases(
                 unified.get("pregame_probes") or (),
                 t_dropship_start=t_ds,
@@ -1215,6 +1220,9 @@ def analyze_video_to_replay(
                 known_squad_legends=known_legs or None,
                 caps=replay_video_decoder.probe_ffmpeg_caps(),
                 governor=gov,
+                mode=eff_mode,
+                match_roster=match_roster,
+                vitals_ticks=unified.get("vitals_ticks") or (),
             )
 
         if audio_fut is not None:
@@ -1312,22 +1320,8 @@ def analyze_video_to_replay(
             payload["vitals_summary"] = micro.get("vitals_summary")
             payload["squad_spread"] = micro.get("squad_spread")
             payload["death_diagnosis"] = micro.get("death_diagnosis") or []
-            payload = normalize_replay_payload(payload)
-            payload["pressure"] = replay_pressure.solve_pressure_analytics(
-                vitals_ticks=merged_vitals,
-                samples=payload.get("samples") or (),
-                fights=payload.get("fights") or (),
-                events=payload.get("events") or (),
-                audio_events=payload.get("audio_events") or (),
-                squad_spread=payload.get("squad_spread"),
-                ring_decisions=payload.get("ring_decisions") or (),
-                map_span_meters=payload.get("map_span_meters"),
-                duration=payload.get("duration"),
-            )
-            payload["fights"] = replay_pressure.attach_pressure_to_fights(
-                payload.get("fights") or [],
-                payload["pressure"],
-            )
+            # 合并传参避免重复求解压力曲线
+            payload = normalize_replay_payload(payload, vitals_ticks=merged_vitals)
         if micro_samples:
             payload["micro_samples"] = micro_samples
         if decode_meta:

@@ -69,12 +69,12 @@ _MATE_SLOT_IDX = np.asarray(
     dtype=np.intp,
 )
 
-_BLOB_K5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+_BLOB_K3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _BLOB_YY48, _BLOB_XX48 = np.ogrid[:48, :48]
 _BLOB_RR48 = np.hypot(_BLOB_XX48 - 23.5, _BLOB_YY48 - 23.5)
-_BLOB_VALID_FIXED_48 = (_BLOB_RR48 >= 3.0) & (_BLOB_XX48 >= 1) & (_BLOB_XX48 < 47) & (_BLOB_YY48 >= 1) & (_BLOB_YY48 < 47)
-_BLOB_SELF_CONE_48 = (np.abs(_BLOB_XX48 - 23.5) <= 2.6) & (_BLOB_YY48 >= 18.5) & (_BLOB_YY48 <= 24.5)
-_BLOB_VALID_ROT_48 = (_BLOB_RR48 >= 3.2) & (_BLOB_RR48 <= 21.8) & (~_BLOB_SELF_CONE_48)
+# 缩小中心排除半径并移除前方锥形挖空 保留贴身与前方队友候选点
+_BLOB_VALID_FIXED_48 = (_BLOB_RR48 >= 1.5) & (_BLOB_XX48 >= 1) & (_BLOB_XX48 < 47) & (_BLOB_YY48 >= 1) & (_BLOB_YY48 < 47)
+_BLOB_VALID_ROT_48 = (_BLOB_RR48 >= 1.5) & (_BLOB_RR48 <= 21.8)
 
 
 @dataclass(frozen=True)
@@ -1043,7 +1043,7 @@ def extract_minimap_teammate_blobs_96(
     valid = valid_geom & (p_chroma >= 24) & (raw_chroma >= 36) & (cmax >= 90) & (~is_orange_red)
 
     sc = np.where(valid, p_chroma, np.uint8(0))
-    peaks = (sc >= 28) & (sc == cv2.dilate(sc, _BLOB_K5))
+    peaks = (sc >= 28) & (sc == cv2.dilate(sc, _BLOB_K3))
     ys, xs = np.nonzero(peaks)
     if len(xs) == 0:
         return []
@@ -1124,8 +1124,12 @@ def solve_teammate_spread_timeline(
 
     # 优先采用左下角实采队友边框色相 缺失时按常见高饱和队友色相做无监督聚类追踪
     eff_hues: list[float] = []
+    eff_hue_origins: list[int | None] = []
     if mate_hues_deg:
-        eff_hues = [float(h) % 360.0 for h in mate_hues_deg if h is not None]
+        for idx_h, h in enumerate(mate_hues_deg):
+            if h is not None:
+                eff_hues.append(float(h) % 360.0)
+                eff_hue_origins.append(idx_h if idx_h < 2 else None)
     elif vitals_ticks:
         m1_hs = [float(tk.mate1_hue) for tk in vitals_ticks if tk.mate1_hue is not None]
         m2_hs = [float(tk.mate2_hue) for tk in vitals_ticks if tk.mate2_hue is not None]
@@ -1133,8 +1137,35 @@ def solve_teammate_spread_timeline(
         h2_med = _circular_hue_median_deg(m2_hs)
         if h1_med is not None:
             eff_hues.append(h1_med)
+            eff_hue_origins.append(0)
         if h2_med is not None:
             eff_hues.append(h2_med)
+            eff_hue_origins.append(1)
+
+    pos_dts = [
+        float(track_points[k].t - track_points[k - 1].t)
+        for k in range(1, n)
+        if (track_points[k].t - track_points[k - 1].t) > 0.05
+    ]
+    median_dt = float(np.median(pos_dts)) if pos_dts else 1.0
+    min_pts_matched = max(3, int(round(5.0 / max(median_dt, 0.5))))
+
+    # 预建每帧阵亡队友集合 避免将已成盒队友误计入超距人数
+    dead_mates_per_frame: list[set[int]] = [set() for _ in range(n)]
+    if vitals_ticks:
+        vt_sorted = sorted(vitals_ticks, key=lambda tk: float(tk.t))
+        vt_idx = 0
+        vt_len = len(vt_sorted)
+        for i in range(n):
+            ti = float(track_points[i].t)
+            while vt_idx + 1 < vt_len and abs(float(vt_sorted[vt_idx + 1].t) - ti) <= abs(float(vt_sorted[vt_idx].t) - ti):
+                vt_idx += 1
+            tk = vt_sorted[vt_idx]
+            if abs(float(tk.t) - ti) <= 2.5:
+                if tk.mate1_state == "dead":
+                    dead_mates_per_frame[i].add(0)
+                if tk.mate2_state == "dead":
+                    dead_mates_per_frame[i].add(1)
 
     anc_t = np.array([a.t for a in (anchors or []) if a.sz4k is not None and a.sz4k > 200.0], dtype=np.float64)
     anc_sz = np.array([a.sz4k for a in (anchors or []) if a.sz4k is not None and a.sz4k > 200.0], dtype=np.float64)
@@ -1150,7 +1181,7 @@ def solve_teammate_spread_timeline(
 
     tracks: list[dict[str, Any]] = []
     active: list[int] = []
-    clamped_counts: list[int] = [0] * n
+    clamped_hits_per_frame: list[list[tuple[int, float, float]]] = [[] for _ in range(n)]
 
     for i in range(n):
         pt = track_points[i]
@@ -1168,15 +1199,15 @@ def solve_teammate_spread_timeline(
         ch, sh = math.cos(hr), math.sin(hr)
 
         obs: list[tuple[float, float, float, float, int, float, int]] = []
-        n_clamp_match = 0
+        dead_slots = dead_mates_per_frame[i]
         for bl in blobs:
             hb = _bgr_to_hue_deg(bl.b, bl.g, bl.r)
             # 暖橙岩浆与暖色地形频段提高彩度与响应门槛 防止静态暖地貌混入黄橙槽位
             if hb < 48.0 and ((max(bl.b, bl.g, bl.r) - min(bl.b, bl.g, bl.r)) < 56 or bl.score < 42):
                 continue
             slot_id = 0
+            best_hd = 999.0
             if eff_hues:
-                best_hd = 999.0
                 matched_slot: int | None = None
                 for si, mh in enumerate(eff_hues):
                     hd_v = _hue_dist_deg(hb, mh)
@@ -1192,7 +1223,11 @@ def solve_teammate_spread_timeline(
                 slot_id = int(hb // 60.0)
 
             if bl.clamped:
-                n_clamp_match += 1
+                # 仅计入色相严格匹配且未阵亡且色彩响应充足的边缘箭头
+                if eff_hues and best_hd <= 12.0 and bl.score >= 38:
+                    orig = eff_hue_origins[slot_id] if slot_id < len(eff_hue_origins) else None
+                    if orig is None or orig not in dead_slots:
+                        clamped_hits_per_frame[i].append((slot_id, float(bl.dx_px), float(bl.dy_px)))
                 continue
 
             wx = px + (ch * bl.dx_px - sh * bl.dy_px) * npp
@@ -1207,7 +1242,6 @@ def solve_teammate_spread_timeline(
                     continue
             obs.append((wx, wy, bl.dx_px, bl.dy_px, slot_id, hb, bl.score))
 
-        clamped_counts[i] = min(2, n_clamp_match)
         active = [tid for tid in active if (pt.t - tracks[tid]["last_t"]) <= 4.0 and tracks[tid]["seg"] == pt.segment_id]
         used_obs: set[int] = set()
         pairs: list[tuple[float, int, int]] = []
@@ -1241,15 +1275,43 @@ def solve_teammate_spread_timeline(
             tracks.append({"seg": pt.segment_id, "last_t": pt.t, "slot": sm_i, "hue": hb, "pts": [(i, pt.t, wx, wy, dx, dy, sc)]})
             active.append(tid)
 
-    # 双坐标系运动学过滤 剔除世界静止的标点或信标以及屏幕静止的主播水印边框
+    # 识别边缘静态像素伪影 玩家位移后仍锁死同一屏幕坐标的边缘点不计超距
+    border_pix_stats: dict[tuple[int, int, int], list[tuple[float, float]]] = {}
+    for i in range(n):
+        pt = track_points[i]
+        if pt.minimap_xy is None:
+            continue
+        px, py = float(pt.minimap_xy[0]), float(pt.minimap_xy[1])
+        for slot_id, dx_b, dy_b in clamped_hits_per_frame[i]:
+            key = (slot_id, int(round(dx_b)), int(round(dy_b)))
+            border_pix_stats.setdefault(key, []).append((px, py))
+    static_border_keys: set[tuple[int, int, int]] = set()
+    for key, xys in border_pix_stats.items():
+        if len(xys) >= 4:
+            x0_p, y0_p = xys[0]
+            if max(math.hypot(x - x0_p, y - y0_p) * span_m for x, y in xys[1:]) >= 25.0:
+                static_border_keys.add(key)
+
+    clamped_counts: list[int] = [0] * n
+    for i in range(n):
+        valid_slots = {
+            slot_id
+            for slot_id, dx_b, dy_b in clamped_hits_per_frame[i]
+            if (slot_id, int(round(dx_b)), int(round(dy_b))) not in static_border_keys
+        }
+        clamped_counts[i] = min(2, len(valid_slots))
+
+    # 双坐标系运动学过滤 剔除世界静止标点与长期屏幕锁死的静态水印
     mate_tracks: list[tuple[float, dict[str, Any]]] = []
     for tr in tracks:
         pts = tr["pts"]
-        if len(pts) < 6:
-            continue
-        dur = float(pts[-1][1] - pts[0][1])
-        if dur < 6.0:
-            continue
+        dur = float(pts[-1][1] - pts[0][1]) if len(pts) >= 2 else 0.0
+        if eff_hues:
+            if len(pts) < min_pts_matched or dur < 4.0:
+                continue
+        else:
+            if len(pts) < 6 or dur < 6.0:
+                continue
         xs = np.array([p[2] for p in pts], dtype=np.float64) * span_m
         ys = np.array([p[3] for p in pts], dtype=np.float64) * span_m
         dxs = np.array([p[4] for p in pts], dtype=np.float64)
@@ -1258,7 +1320,14 @@ def solve_teammate_spread_timeline(
         net_w = float(math.hypot(xs[-1] - xs[0], ys[-1] - ys[0]))
         std_w = float(math.hypot(xs.std(), ys.std()))
         std_scr = float(math.hypot(dxs.std(), dys.std()))
-        if max_w >= 40.0 and std_w >= 10.5 and net_w >= 26.0 and std_scr >= 1.1:
+        if eff_hues:
+            # 已知队友色相时仅拒绝长期屏幕完全静止的水印 允许并行推进
+            if dur > 45.0 and std_scr < 0.35:
+                continue
+            keep_tr = (max_w >= 20.0) or (net_w >= 12.0)
+        else:
+            keep_tr = max_w >= 40.0 and std_w >= 10.5 and net_w >= 26.0 and std_scr >= 1.1
+        if keep_tr:
             q = dur * math.log1p(len(pts)) * float(np.mean([p[6] for p in pts]))
             mate_tracks.append((q, tr))
 

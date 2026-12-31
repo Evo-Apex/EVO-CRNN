@@ -598,8 +598,12 @@ def compute_video_roi_boxes(vw: int, vh: int, game_ratio: float | None = None) -
         if game_ratio is not None:
             layout.set_game_aspect(prev_aspect)
 
+    tr_box = _even_box(tx0, ty0, tx1, ty1, pad=0)
+    # 观战右上条带独立下移裁框 保持存活裁框零偏移
+    tr_spec_box = _even_box(tx0, min(vh - 16, ty0 + spec_dy), tx1, min(vh, ty1 + spec_dy), pad=0)
     return {
-        "top_right": _even_box(tx0, ty0, tx1, ty1, pad=0),
+        "top_right": tr_box,
+        "top_right_spec": tr_spec_box,
         "top_left": tl_box,
         "compass": cmp_box,
         "bottom_left": bl_box,

@@ -2,13 +2,6 @@
 (function () {
   "use strict";
 
-  var PREGAME_STEPS = [
-    { key: "waiting", label: "等待选角" },
-    { key: "legend_select", label: "选角中" },
-    { key: "squad_banner", label: "捍卫者展示" },
-    { key: "dropship", label: "运输机起跳" }
-  ];
-
   function isSafeIconUrl(url) {
     if (!url || typeof url !== "string") return false;
     var u = url.trim();
@@ -126,7 +119,9 @@
       userAdjustedCamera: false,
       autoZoomedAfterLanding: true,
       pregameCollapsed: false,
-      lastPregameSig: ""
+      lastPregameSig: "",
+      pregameDom: null,
+      poppedSlots: {}
     };
 
     function applyCamera(panX, panY, zoom) {
@@ -142,6 +137,46 @@
       return (pgInfo && pgInfo.tDropship !== null) ? pgInfo : null;
     }
 
+    function makeEl(tag, cls, txt) {
+      var el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (txt != null) el.textContent = txt;
+      return el;
+    }
+
+    function setPregameAvatar(slotObj, iconUrl, ch) {
+      var nextIcon = iconUrl || "";
+      var nextCh = ch || "队";
+      if (slotObj.lastIcon === nextIcon && slotObj.lastChar === nextCh) return;
+      slotObj.lastIcon = nextIcon;
+      slotObj.lastChar = nextCh;
+      var oldEl = slotObj.avatarEl;
+      var nextEl;
+      if (nextIcon) {
+        nextEl = makeEl("img", "rmap-pregame-avatar");
+        nextEl.src = nextIcon;
+        nextEl.alt = "";
+        nextEl.addEventListener("error", function () {
+          var badge = makeEl("span", "rmap-pregame-avatar", nextCh);
+          badge.setAttribute("aria-hidden", "true");
+          if (nextEl.parentNode === slotObj.el) {
+            slotObj.el.replaceChild(badge, nextEl);
+            slotObj.avatarEl = badge;
+            slotObj.lastIcon = "";
+          }
+        });
+      } else {
+        nextEl = makeEl("span", "rmap-pregame-avatar", nextCh);
+        nextEl.setAttribute("aria-hidden", "true");
+      }
+      if (oldEl && oldEl.parentNode === slotObj.el) {
+        slotObj.el.replaceChild(nextEl, oldEl);
+      } else {
+        slotObj.el.insertBefore(nextEl, slotObj.legendEl || null);
+      }
+      slotObj.avatarEl = nextEl;
+    }
+
     function updatePregameOverlay() {
       if (!pregameOverlayEl || !pregameToggleBtn) return;
       var pgMeta = getPregameMeta(state.replay);
@@ -149,6 +184,7 @@
         pregameOverlayEl.hidden = true;
         pregameToggleBtn.hidden = true;
         state.lastPregameSig = "";
+        state.poppedSlots = {};
         return;
       }
       pregameToggleBtn.hidden = false;
@@ -157,81 +193,167 @@
       pregameOverlayEl.hidden = state.pregameCollapsed;
       if (state.pregameCollapsed) return;
 
-      var phases = Array.isArray(pgMeta.raw.phases) ? pgMeta.raw.phases : [];
-      var curPh = phases.find(function (ph) { return ph && state.t >= Number(ph.t_start) && state.t < Number(ph.t_end); });
-      var stepIdx = curPh ? Math.max(0, PREGAME_STEPS.findIndex(function (s) { return s.key === (curPh.phase || curPh.key); })) : 0;
+      // 仅渲染实际观测到的赛前阶段 不硬编码固定四步
+      var phases = Array.isArray(pgMeta.raw.phases) ? pgMeta.raw.phases.filter(Boolean) : [];
+      var curPh = phases.find(function (ph) { return state.t >= Number(ph.t_start) && state.t < Number(ph.t_end); }) || null;
+      var legendPh = phases.find(function (ph) { return (ph.phase || ph.key) === "legend_select"; }) || null;
+      var isWaitingPhase = Boolean(
+        (curPh && (curPh.phase || curPh.key) === "waiting") ||
+        (legendPh && Number.isFinite(Number(legendPh.t_start)) && state.t < Number(legendPh.t_start))
+      );
 
       var match = (state.replay && state.replay.match) || {};
       var pickOrder = Array.isArray(pgMeta.raw.pick_order) ? pgMeta.raw.pick_order : [];
+      var hasPickTimes = pickOrder.some(function (p) {
+        return p && Number.isFinite(Number(p.t_start)) && Number.isFinite(Number(p.t_end));
+      });
+      var slotWindows = Array.isArray(pgMeta.raw.slot_windows) ? pgMeta.raw.slot_windows : [];
       var rawMembers = pickOrder.length
         ? pickOrder.slice(0, 3)
         : [{ is_self: true, legend_zh: match.legend_zh || match.legend, name: match.player_name, icon: match.icon }].concat(
             Array.isArray(match.teammates) && match.teammates.length
               ? match.teammates.slice(0, 2)
               : (match.teammates_legend_zh || match.teammates_legend || []).slice(0, 2).map(function (lz, idx) {
-                  return { slot: idx + 1, legend_zh: lz };
+                  return { legend_zh: lz, _fallbackIdx: idx + 1 };
                 })
           );
       var members = rawMembers.filter(Boolean).map(function (p, i) {
         var legRaw = p.legend_zh || p.legend || "";
         var leg = resolveLegend(legRaw);
-        var hasT = Number.isFinite(Number(p.t_start)) && Number.isFinite(Number(p.t_end));
         var isSelf = Boolean(p.is_self);
+        var isWaiting = false;
+        var isActive = false;
+        var isPicked = false;
+        if (isWaitingPhase) {
+          isWaiting = true;
+          delete state.poppedSlots[i];
+        } else if (hasPickTimes && Number.isFinite(Number(p.t_start)) && Number.isFinite(Number(p.t_end))) {
+          var pt0 = Number(p.t_start);
+          var pt1 = Number(p.t_end);
+          if (state.t < pt0) {
+            isWaiting = true;
+            delete state.poppedSlots[i];
+          } else if (state.t < pt1) {
+            isActive = true;
+            state.poppedSlots[i] = true;
+          } else {
+            isPicked = true;
+            state.poppedSlots[i] = true;
+          }
+        } else if (slotWindows[i] && Array.isArray(slotWindows[i]) && slotWindows[i].length >= 2) {
+          var wt0 = Number(slotWindows[i][0]);
+          var wt1 = Number(slotWindows[i][1]);
+          if (Number.isFinite(wt0) && Number.isFinite(wt1)) {
+            if (state.t < wt0) {
+              isWaiting = true;
+              delete state.poppedSlots[i];
+            } else if (state.t < wt1) {
+              isActive = true;
+              state.poppedSlots[i] = true;
+            } else {
+              isPicked = true;
+              state.poppedSlots[i] = true;
+            }
+          } else {
+            isWaiting = !legRaw;
+            isPicked = Boolean(legRaw);
+            if (isPicked) state.poppedSlots[i] = true;
+          }
+        } else {
+          isWaiting = !legRaw;
+          isPicked = Boolean(legRaw);
+          if (isPicked) state.poppedSlots[i] = true;
+        }
+        var displayName = (typeof p.name === "string" && p.name.trim())
+          ? p.name.trim()
+          : (isSelf ? (match.player_name || "本人") : (p.slot != null ? ("队友 " + p.slot) : ("队友 " + (p._fallbackIdx || i))));
         return {
           isSelf: isSelf,
-          isActive: hasT && state.t >= Number(p.t_start) && state.t < Number(p.t_end),
-          isPicked: hasT ? state.t >= Number(p.t_end) : Boolean(legRaw),
-          legend: leg ? leg.name : (legRaw || "待选角"),
-          name: (typeof p.name === "string" && p.name.trim()) ? p.name.trim() : (isSelf ? (match.player_name || "本人") : ("队友 " + (p.slot != null ? p.slot : (i + 1)))),
-          icon: isSafeIconUrl(p.icon) ? p.icon : ((leg && isSafeIconUrl(leg.url)) ? leg.url : "")
+          isWaiting: isWaiting,
+          isActive: isActive,
+          isPicked: isPicked,
+          isPop: Boolean(state.poppedSlots[i]),
+          legend: isWaiting ? "待选角" : (leg ? leg.name : (legRaw || "待选角")),
+          name: displayName,
+          icon: isWaiting ? "" : (isSafeIconUrl(p.icon) ? p.icon : ((leg && isSafeIconUrl(leg.url)) ? leg.url : ""))
         };
       });
 
-      var sig = stepIdx + "|" + members.map(function (m) {
-        return [m.isSelf ? 1 : 0, m.isActive ? 1 : 0, m.isPicked ? 1 : 0, m.legend, m.name, m.icon].join(":");
-      }).join("|");
-      if (sig === state.lastPregameSig) return;
-      state.lastPregameSig = sig;
+      // 仅在阶段结构或人数变化时重建节点 帧间仅切换状态类保留弹簧动画
+      var phaseSig = phases.map(function (ph) {
+        return (ph.phase || ph.key || "") + ":" + (ph.label || "");
+      }).join(",");
+      var structSig = phaseSig + "|" + members.length;
+      if (!state.pregameDom || state.lastPregameSig !== structSig) {
+        state.lastPregameSig = structSig;
+        var card = makeEl("div", "rmap-pregame-card");
+        var stepsWrap = makeEl("div", "rmap-pregame-steps");
+        stepsWrap.style.gridTemplateColumns = "repeat(" + Math.max(1, phases.length) + ", minmax(0, 1fr))";
+        var stepEls = phases.map(function (ph) {
+          var lbl = (typeof ph.label === "string" && ph.label.trim()) ? ph.label.trim() : (ph.phase || ph.key || "");
+          var stEl = makeEl("span", "rmap-pregame-step", lbl);
+          stepsWrap.appendChild(stEl);
+          return stEl;
+        });
+        card.appendChild(stepsWrap);
 
-      var makeEl = function (tag, cls, txt) {
-        var el = document.createElement(tag);
-        if (cls) el.className = cls;
-        if (txt != null) el.textContent = txt;
-        return el;
-      };
-      var card = makeEl("div", "rmap-pregame-card");
-      var stepsWrap = makeEl("div", "rmap-pregame-steps");
-      PREGAME_STEPS.forEach(function (st, si) {
-        stepsWrap.appendChild(makeEl("span", "rmap-pregame-step" + (si < stepIdx ? " is-done" : (si === stepIdx ? " is-current" : "")), st.label));
-      });
-      card.appendChild(stepsWrap);
+        var statusEl = makeEl("p", "rmap-pregame-sub note", "");
+        statusEl.hidden = true;
+        card.appendChild(statusEl);
 
-      var rosterWrap = makeEl("div", "rmap-pregame-roster");
-      members.forEach(function (mem) {
-        var mEl = makeEl("div", "rmap-pregame-member" + (mem.isSelf ? " is-self" : "") + (mem.isActive ? " is-active" : "") + (mem.isPicked ? " is-picked" : ""));
-        var ch = mem.legend ? mem.legend.slice(0, 1) : (mem.isSelf ? "我" : "队");
-        if (mem.icon) {
-          var img = makeEl("img", "rmap-pregame-avatar");
-          img.src = mem.icon;
-          img.alt = "";
-          img.addEventListener("error", function () {
-            var badge = makeEl("span", "rmap-pregame-avatar", ch);
-            badge.setAttribute("aria-hidden", "true");
-            if (img.parentNode === mEl) mEl.replaceChild(badge, img);
-          });
-          mEl.appendChild(img);
-        } else {
-          var av = makeEl("span", "rmap-pregame-avatar", ch);
+        var rosterWrap = makeEl("div", "rmap-pregame-roster");
+        var memberEls = members.map(function () {
+          var mEl = makeEl("div", "rmap-pregame-member");
+          var av = makeEl("span", "rmap-pregame-avatar", "队");
           av.setAttribute("aria-hidden", "true");
+          var legEl = makeEl("span", "rmap-pregame-legend", "待选角");
+          var nameEl = makeEl("span", "rmap-pregame-name", "");
           mEl.appendChild(av);
+          mEl.appendChild(legEl);
+          mEl.appendChild(nameEl);
+          rosterWrap.appendChild(mEl);
+          return { el: mEl, avatarEl: av, legendEl: legEl, nameEl: nameEl, lastIcon: "", lastChar: "队", lastLegend: "待选角", lastName: "" };
+        });
+        card.appendChild(rosterWrap);
+        pregameOverlayEl.textContent = "";
+        pregameOverlayEl.appendChild(card);
+        state.pregameDom = { stepEls: stepEls, statusEl: statusEl, memberEls: memberEls };
+      }
+
+      var dom = state.pregameDom;
+      for (var si = 0; si < phases.length && si < dom.stepEls.length; si++) {
+        var phItem = phases[si];
+        var phS = Number(phItem.t_start);
+        var phE = Number(phItem.t_end);
+        var stNode = dom.stepEls[si];
+        stNode.classList.toggle("is-done", Number.isFinite(phE) && state.t >= phE);
+        stNode.classList.toggle("is-current", Number.isFinite(phS) && Number.isFinite(phE) && state.t >= phS && state.t < phE);
+      }
+      if (dom.statusEl) {
+        dom.statusEl.hidden = !isWaitingPhase;
+        if (isWaitingPhase && dom.statusEl.textContent !== "等待玩家加入对局") {
+          dom.statusEl.textContent = "等待玩家加入对局";
         }
-        mEl.appendChild(makeEl("span", "rmap-pregame-legend", mem.legend));
-        mEl.appendChild(makeEl("span", "rmap-pregame-name", mem.name));
-        rosterWrap.appendChild(mEl);
-      });
-      card.appendChild(rosterWrap);
-      pregameOverlayEl.textContent = "";
-      pregameOverlayEl.appendChild(card);
+      }
+      for (var mi = 0; mi < members.length && mi < dom.memberEls.length; mi++) {
+        var mem = members[mi];
+        var slot = dom.memberEls[mi];
+        slot.el.classList.toggle("is-self", mem.isSelf);
+        slot.el.classList.toggle("is-waiting", mem.isWaiting);
+        slot.el.classList.toggle("is-active", mem.isActive);
+        slot.el.classList.toggle("is-picked", mem.isPicked);
+        slot.el.classList.toggle("is-pop", mem.isPop);
+        var avCh = mem.isWaiting ? (mem.isSelf ? "我" : "队") : (mem.legend ? mem.legend.slice(0, 1) : (mem.isSelf ? "我" : "队"));
+        setPregameAvatar(slot, mem.icon, avCh);
+        if (slot.lastLegend !== mem.legend) {
+          slot.lastLegend = mem.legend;
+          slot.legendEl.textContent = mem.legend;
+        }
+        if (slot.lastName !== mem.name) {
+          slot.lastName = mem.name;
+          slot.nameEl.textContent = mem.name;
+        }
+      }
     }
 
     function resolveLegend(raw) {
@@ -614,6 +736,8 @@
         state.userAdjustedCamera = false;
         state.pregameCollapsed = false;
         state.lastPregameSig = "";
+        state.pregameDom = null;
+        state.poppedSlots = {};
         var pgMeta = getPregameMeta(replay);
         state.autoZoomedAfterLanding = !pgMeta;
         if (allRingsBtn) {

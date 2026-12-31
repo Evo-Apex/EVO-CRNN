@@ -108,6 +108,8 @@ def _match_roster_for_match_id(match_id: int | None) -> dict[str, Any] | None:
             return {
                 "id": int(row["match_id"]),
                 "player_name": str(row["player_name"] or ""),
+                "mode": str(row["mode"] or ""),
+                "placement": row["placement"],
                 "legend": self_key,
                 "legend_zh": self_zh,
                 "icon": self_icon,

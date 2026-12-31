@@ -250,33 +250,47 @@ def _split_vo_teleport_chunks(
     vo_steps: Sequence[minimap_vo.VoStep],
     *,
     max_step_px: float,
-    max_dt_sec: float = 2.5,
+    max_dt_sec: float | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """第二层视觉瞬移切分 内点归零失效或单步大幅跳变时硬切并重置里程计"""
+    """第二层视觉瞬移切分 连续多帧失效或单步大幅跳变时硬切并重置里程计"""
     if len(items) < 2 or len(vo_steps) != len(items):
         return [items]
+    pos_dts = [
+        float(items[k]["t"]) - float(items[k - 1]["t"])
+        for k in range(1, len(items))
+        if (float(items[k]["t"]) - float(items[k - 1]["t"])) > 0.05
+    ]
+    median_dt = float(np.median(pos_dts)) if pos_dts else 2.0
+    eff_max_dt = float(max_dt_sec) if max_dt_sec is not None else max(8.0, 3.5 * median_dt)
     cuts: list[int] = [0]
+    bad_streak = 0
     for i in range(1, len(items)):
         st = vo_steps[i]
         dt = float(items[i]["t"]) - float(items[i - 1]["t"])
-        if dt > max_dt_sec:
+        if dt > eff_max_dt:
             cuts.append(i)
+            bad_streak = 0
             continue
         both_lit = _is_non_black_frame(items[i - 1].get("frame_96")) and _is_non_black_frame(items[i].get("frame_96"))
         if not both_lit:
+            bad_streak = 0
             continue
         dx = float(st.dx_px) if st.dx_px is not None else 0.0
         dy = float(st.dy_px) if st.dy_px is not None else 0.0
         jump_px = math.hypot(dx, dy)
         if jump_px > max_step_px:
             cuts.append(i)
+            bad_streak = 0
             continue
         collapsed = (st.state == "lost") or (int(st.inliers) == 0 and st.method in ("lost", "none", "fft_fail"))
-        if collapsed and (i + 1 < len(vo_steps)):
-            nxt = vo_steps[i + 1]
-            nxt_dt = float(items[i + 1]["t"]) - float(items[i]["t"])
-            if nxt_dt <= max_dt_sec and nxt.state == "locked":
+        if collapsed:
+            # 需连续三帧失效才预切分 避免单帧波动打碎连续观战轨迹
+            bad_streak += 1
+            if bad_streak >= 3:
                 cuts.append(i)
+                bad_streak = 0
+        else:
+            bad_streak = 0
     cuts.append(len(items))
     return [items[a:b] for a, b in zip(cuts, cuts[1:]) if b - a >= 2]
 

@@ -1971,6 +1971,260 @@ class TestPostMatchReplay(unittest.TestCase):
                 self.assertEqual([m["legend_zh"] for m in mates], ["班加罗尔", "寻血猎犬"])
                 self.assertTrue(all(str(m["icon"] or "").startswith("/static/legends/") for m in mates))
 
+    def test_master_ring_clock_1anchor_and_ltm_fallback(self):
+        import replay_telemetry as rt
+
+        # 构造匹配现网大逃杀缩圈预设的连续观测帧
+        def _make_ring_ticks(r2_shift: float = 0.0) -> list[dict[str, object]]:
+            ticks: list[dict[str, object]] = []
+            # 第一圈等待 180 秒 零点 180
+            for t in (20.0, 24.0, 100.0, 104.0, 170.0, 174.0):
+                ticks.append({
+                    "t": t,
+                    "segment_id": 0,
+                    "ring_phase": 1,
+                    "ring_closing": False,
+                    "ring_clock_sec": int(round(180.0 - t)),
+                    "minimap_state": "ok",
+                })
+            # 第一圈收缩 264 秒 零点 444
+            for t in (200.0, 204.0, 320.0, 324.0, 430.0, 434.0):
+                ticks.append({
+                    "t": t,
+                    "segment_id": 0,
+                    "ring_phase": 1,
+                    "ring_closing": True,
+                    "ring_clock_sec": int(round(444.0 - t)),
+                    "minimap_state": "ok",
+                })
+            # 第二圈等待 124 秒 偏移量用于模拟限时模式
+            r2_zero = 568.0 + r2_shift
+            for t in (460.0, 464.0, 520.0, 524.0):
+                ticks.append({
+                    "t": t,
+                    "segment_id": 0,
+                    "ring_phase": 2,
+                    "ring_closing": False,
+                    "ring_clock_sec": int(round(r2_zero - t)),
+                    "minimap_state": "ok",
+                })
+            return ticks
+
+        segs = [{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 560.0}]
+        payload_br = rt.build_replay_payload(raw_ticks=_make_ring_ticks(0.0), segments=segs)
+        tl_br = payload_br["ring_timeline"]
+        self.assertTrue(len(tl_br) > 0)
+        self.assertTrue(all(seg["anchored"] for seg in tl_br))
+
+        # 第二圈等待整体平移二十五秒后必须回退非锚定观测段
+        payload_ltm = rt.build_replay_payload(raw_ticks=_make_ring_ticks(25.0), segments=segs)
+        tl_ltm = payload_ltm["ring_timeline"]
+        self.assertTrue(len(tl_ltm) > 0)
+        self.assertTrue(all(not seg["anchored"] for seg in tl_ltm))
+
+    def test_damage_first_hit_timestamp_backfill_zero_lag(self):
+        import replay_telemetry as rt
+
+        raw_ticks = [
+            {"t": 0.0, "segment_id": 0, "damage": 0, "kills": 0, "assists": 0, "minimap_state": "ok"},
+            {"t": 2.0, "segment_id": 0, "damage": 88, "kills": 0, "assists": 0, "minimap_state": "ok"},
+            {"t": 4.0, "segment_id": 0, "damage": 88, "kills": 0, "assists": 0, "minimap_state": "ok"},
+            {"t": 6.0, "segment_id": 0, "damage": 176, "kills": 0, "assists": 0, "minimap_state": "ok"},
+            {"t": 8.0, "segment_id": 0, "damage": 176, "kills": 0, "assists": 0, "minimap_state": "ok"},
+        ]
+        segs = [{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 10.0}]
+        payload = rt.build_replay_payload(raw_ticks=raw_ticks, segments=segs)
+        self.assertTrue(len(payload["fights"]) >= 1)
+        self.assertEqual(payload["fights"][0]["t_start"], 2.0)
+        self.assertEqual(payload["samples"][1]["damage"], 88)
+
+    def test_spectate_top_right_spec_zero_alive_offset_and_report_tooltips(self):
+        import replay_crops as rc
+        import replay_report as rr
+
+        boxes = rc.compute_video_roi_boxes(1920, 1080, game_ratio=4.0 / 3.0)
+        self.assertIn("top_right_spec", boxes)
+        tx0, ty0, tx1, ty1 = boxes["top_right"]
+        sx0, sy0, sx1, sy1 = boxes["top_right_spec"]
+        self.assertEqual(rc.SPECTATE_TOP_HUD_DY_1080, 48)
+        self.assertEqual(ty0, 34)
+        self.assertEqual(sy0 - ty0, rc.SPECTATE_TOP_HUD_DY_1080)
+        self.assertEqual(sx1 - sx0, tx1 - tx0)
+        self.assertEqual(sy1 - sy0, ty1 - ty0)
+
+        # 构造三场合成复盘验证折线图悬浮提示契约
+        entries = []
+        for idx, (place, dmg, kills, ts) in enumerate(
+            [
+                (2, 620, 2, "2026-12-25T20:00:00"),
+                (5, 480, 1, "2026-12-26T20:00:00"),
+                (1, 890, 4, "2026-12-27T20:00:00"),
+            ],
+            1,
+        ):
+            entries.append({
+                "key": f"video:2026-12/tip{idx}",
+                "source_kind": "video",
+                "video_id": f"2026-12/tip{idx}",
+                "match_id": idx,
+                "title": "恶灵",
+                "when": ts[5:16].replace("T", " "),
+                "sort_ts": ts,
+                "map_slug": "e_district",
+                "map_label": "电力区域",
+                "legend": "恶灵",
+                "duration": 420.0,
+                "source": "offline_video",
+                "analysis_revision": ra.ANALYSIS_REVISION,
+                "vitals_scope": "full_3p_shields",
+                "has_trajectory": True,
+                "replay": {
+                    "schema_version": 1,
+                    "analysis_revision": ra.ANALYSIS_REVISION,
+                    "sealed": True,
+                    "source": "offline_video",
+                    "ended_at": ts,
+                    "duration": 420.0,
+                    "map_slug": "e_district",
+                    "map_label": "电力区域",
+                    "match": {"map": "电力区域", "legend_zh": "恶灵", "placement": place},
+                    "summary": {
+                        "final_damage": dmg,
+                        "final_kills": kills,
+                        "fights_count": 1,
+                        "has_trajectory": True,
+                        "overall_trade_ratio": 1.5,
+                    },
+                    "segments": [{"segment_id": 0, "state": "alive", "t_start": 0.0, "t_end": 420.0}],
+                    "events": [],
+                    "weapon_holds": [],
+                    "fights": [{
+                        "fight_id": 1,
+                        "segment_id": 0,
+                        "t_start": 120.0,
+                        "t_last": 135.0,
+                        "total_damage": dmg // 2,
+                        "damage_taken": 120,
+                        "kills_gained": kills,
+                        "primary_weapon": "flatline",
+                        "primary_weapon_label": "flatline",
+                    }],
+                    "ring_decisions": [],
+                    "pressure": {"squad_vitals_scope": "full_3p_shields", "episodes": [], "armor_swap_events": []},
+                },
+            })
+
+        rep = rr.build_multi_match_report(entries, limit=10)
+        html_txt = rr.render_report_html(rep)
+        for token in ("rrep-crosshair", "rrep-hit", "data-head", "data-lines", "rrep-tooltip"):
+            self.assertIn(token, html_txt)
+
+    def test_close_range_teammate_and_purified_out_of_range(self):
+        import inmatch_micro_hud as imh
+        import minimap_vo as mvo
+        from replay_vision.atlas import MapTrackPoint
+
+        # 合成九十六像素小地图 中心放置自身白标 前方五像素放置亮绿队友点
+        mm = np.full((96, 96, 3), 40, dtype=np.uint8)
+        mm[46:49, 46:49] = (255, 255, 255)
+        mm[41:44, 46:49] = (0, 255, 0)
+        blobs = imh.extract_minimap_teammate_blobs_96(mm, is_rot=False)
+        self.assertTrue(len(blobs) >= 1)
+        self.assertTrue(any((not b.clamped) and abs(b.dy_px) <= 8.0 and abs(b.dx_px) <= 4.0 for b in blobs))
+
+        # 验证两秒步长五帧并行队友在已知色相下可正常保留
+        track_pts = []
+        vo_steps = []
+        blobs_walk = []
+        for i in range(5):
+            t_val = float(i * 2.0)
+            track_pts.append(
+                MapTrackPoint(
+                    t=t_val,
+                    segment_id=0,
+                    minimap_xy=(0.5 + i * 0.004, 0.5),
+                    minimap_conf=0.95,
+                    minimap_state="ok",
+                )
+            )
+            vo_steps.append(
+                mvo.VoStep(
+                    t=t_val,
+                    segment_id=0,
+                    dx_px=0.0,
+                    dy_px=0.0,
+                    cum_x_px=0.0,
+                    cum_y_px=0.0,
+                    method="lk",
+                    state="ok",
+                    confidence=0.95,
+                    inliers=20,
+                    psr=10.0,
+                    dt=2.0,
+                    heading_deg=0.0,
+                    minimap_rotate=False,
+                )
+            )
+            blobs_walk.append([
+                imh.MinimapBlob(dx_px=0.0, dy_px=-6.0, b=0, g=255, r=0, clamped=False, score=60),
+            ])
+        spread_walk = imh.solve_teammate_spread_timeline(
+            blobs_walk,
+            track_pts,
+            vo_steps,
+            mate_hues_deg=[120.0],
+            minimap_rotate=False,
+        )
+        self.assertEqual(len(spread_walk), 5)
+        self.assertTrue(all(p.tracked_mates >= 1 for p in spread_walk))
+
+        # 队友已标记阵亡时边缘同色钳制点不得计入超距人数
+        clamped_blobs = [[
+            imh.MinimapBlob(dx_px=42.0, dy_px=float(i - 2) * 2.0, b=0, g=255, r=0, clamped=True, score=60),
+        ] for i in range(5)]
+        dead_vitals = [
+            imh.SquadVitalsTick(
+                t=float(i * 2.0),
+                segment_id=0,
+                self_hp=100,
+                self_shield=50,
+                shield_tier=2,
+                mate1_hue=120.0,
+                mate1_state="dead",
+            )
+            for i in range(5)
+        ]
+        alive_vitals = [
+            imh.SquadVitalsTick(
+                t=float(i * 2.0),
+                segment_id=0,
+                self_hp=100,
+                self_shield=50,
+                shield_tier=2,
+                mate1_hue=120.0,
+                mate1_state="alive",
+            )
+            for i in range(5)
+        ]
+        spread_dead = imh.solve_teammate_spread_timeline(
+            clamped_blobs,
+            track_pts,
+            vo_steps,
+            mate_hues_deg=[120.0],
+            vitals_ticks=dead_vitals,
+            minimap_rotate=False,
+        )
+        spread_alive = imh.solve_teammate_spread_timeline(
+            clamped_blobs,
+            track_pts,
+            vo_steps,
+            mate_hues_deg=[120.0],
+            vitals_ticks=alive_vitals,
+            minimap_rotate=False,
+        )
+        self.assertTrue(all(p.out_of_range_count == 0 for p in spread_dead))
+        self.assertTrue(all(p.out_of_range_count == 1 for p in spread_alive))
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPostMatchReplay)
