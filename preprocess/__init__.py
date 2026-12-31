@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .damage_locator import locate_damage_bbox
 from .detector import AnchorDetection, HudDetector
 from .layout import LayoutConfig, load_layout_config
 from .pipeline import FieldCrop, HudPreprocessor, PreprocessResult
@@ -73,6 +74,7 @@ __all__ = [
     "has_foreground_signal",
     "has_minimap_frame",
     "load_layout_config",
+    "locate_damage_bbox",
     "locate_remaining_squads_bbox",
     "read_compass_heading_frame",
     "solve_ring_clock_timeline",

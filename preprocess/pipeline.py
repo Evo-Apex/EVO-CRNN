@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .damage_locator import locate_damage_bbox
 from .detector import AnchorDetection, HudDetector
 from .layout import LayoutConfig, load_layout_config
 from .squads_locator import locate_remaining_squads_bbox
@@ -95,12 +96,14 @@ class HudPreprocessor:
         config: LayoutConfig | str | Path | None = None,
         fast_early_exit: bool = False,
         dynamic_remaining_squads: bool = True,
+        dynamic_damage_bbox: bool = True,
     ) -> None:
         self.config = (
             config if isinstance(config, LayoutConfig) else load_layout_config(config)
         )
         self.detector = HudDetector(self.config, fast_early_exit=fast_early_exit)
         self.dynamic_remaining_squads = bool(dynamic_remaining_squads)
+        self.dynamic_damage_bbox = bool(dynamic_damage_bbox)
 
     def process(self, image: np.ndarray) -> PreprocessResult:
         started = time.perf_counter()
@@ -132,6 +135,13 @@ class HudPreprocessor:
             ax, ay = anchor.bbox[:2]
             if spec.name == "remaining_squads" and self.dynamic_remaining_squads:
                 x1, y1, x2, y2 = locate_remaining_squads_bbox(
+                    canvas,
+                    ax,
+                    ay,
+                    default_bbox=spec.bbox,
+                )
+            elif spec.name == "damage" and self.dynamic_damage_bbox:
+                x1, y1, x2, y2 = locate_damage_bbox(
                     canvas,
                     ax,
                     ay,

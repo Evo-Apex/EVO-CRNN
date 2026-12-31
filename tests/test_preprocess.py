@@ -9,7 +9,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from preprocess import HudDetector, HudPreprocessor, load_layout_config, locate_remaining_squads_bbox
+from preprocess import (
+    HudDetector,
+    HudPreprocessor,
+    load_layout_config,
+    locate_damage_bbox,
+    locate_remaining_squads_bbox,
+)
 from preprocess.cli import main as cli_main
 from preprocess.visualize import draw_overlay
 
@@ -83,7 +89,7 @@ class PreprocessUnitTests(unittest.TestCase):
         rp_spec = next(f for f in self.config.fields if f.name == "rp_delta")
         self.assertEqual(rp_spec.bbox, (-52, 0, -3, 26))
         dmg_spec = next(f for f in self.config.fields if f.name == "damage")
-        self.assertEqual(dmg_spec.bbox, (39, -6, 120, 31))
+        self.assertEqual(dmg_spec.bbox, (39, -5, 132, 29))
         player_spec = self.config.anchor_map()["player"]
         self.assertAlmostEqual(player_spec.min_score, 0.74, places=3)
 
@@ -241,6 +247,63 @@ class PreprocessUnitTests(unittest.TestCase):
         blank = np.full((120, 585, 3), 80, dtype=np.uint8)
         fb = locate_remaining_squads_bbox(blank, ax, ay, default_bbox=(-220, -3, -174, 28))
         self.assertEqual(fb, (145, 11, 191, 42))
+
+    @staticmethod
+    def _make_synthetic_damage_canvas(
+        bevel_x_bot: int,
+        digit_widths: tuple[int, ...],
+        *,
+        ax: int = 300,
+        ay: int = 69,
+        outside_bgr: tuple[int, int, int] = (242, 246, 250),
+        semi_edge_x_bot: int | None = None,
+    ) -> np.ndarray:
+        # 构造模拟伤害胶囊规范画布 包含左对齐白色数字 六十度右斜边与胶囊外亮天
+        canvas = np.full((120, 585, 3), outside_bgr, dtype=np.uint8)
+        y1, y2 = ay - 5, ay + 29
+        for y in range(y1, y2):
+            rx = int(round(bevel_x_bot + (y2 - 1 - y) * 0.58))
+            canvas[y, max(0, ax + 34) : min(585, rx)] = (62, 60, 72)
+            if semi_edge_x_bot is not None:
+                sx = int(round(semi_edge_x_bot + (y2 - 1 - y) * 0.58))
+                if sx < rx:
+                    canvas[y, max(0, sx) : min(585, rx)] = (108, 106, 118)
+            if 0 <= rx < 583:
+                canvas[y, rx : rx + 2] = (238, 238, 242)
+
+        cur_x = ax + 41
+        for idx, dw in enumerate(digit_widths):
+            if idx > 0:
+                cur_x += 3
+            canvas[ay + 6 : ay + 22, cur_x : cur_x + dw] = (250, 250, 250)
+            cur_x += dw
+        return canvas
+
+    def test_locate_damage_bbox_trims_bright_sky_and_protects_digits(self) -> None:
+        # 验证两位数伤害在亮天外缘下紧贴右斜边裁切 避免右界亮天反相背景取样
+        ax, ay = 300, 69
+        can_2d = self._make_synthetic_damage_canvas(ax + 74, (13, 13), ax=ax, ay=ay)
+        x1, y1, x2, y2 = locate_damage_bbox(can_2d, ax, ay)
+        self.assertEqual((x1, y1, y2), (ax + 39, ay - 5, ay + 29))
+        self.assertGreaterEqual(x2, ax + 89)
+        self.assertLessEqual(x2, ax + 98)
+
+        # 验证四位数在胶囊内存在半透明亮墙斜线干扰时仍被竖直笔画守卫完整保护
+        can_4d = self._make_synthetic_damage_canvas(
+            ax + 106,
+            (12, 12, 12, 12),
+            ax=ax,
+            ay=ay,
+            semi_edge_x_bot=ax + 72,
+        )
+        dx1, _, dx2, _ = locate_damage_bbox(can_4d, ax, ay)
+        self.assertEqual(dx1, ax + 39)
+        self.assertGreaterEqual(dx2, ax + 120)
+
+        # 验证低对比纯色画布安全回退默认相对框
+        blank = np.full((120, 585, 3), 80, dtype=np.uint8)
+        fb = locate_damage_bbox(blank, ax, ay, default_bbox=(39, -5, 132, 29))
+        self.assertEqual(fb, (ax + 39, ay - 5, ax + 132, ay + 29))
 
     @unittest.skipUnless(RED_REFERENCE.is_file(), "evo-pool reference image is not available")
     def test_red_reference_extracts_all_fields(self) -> None:
