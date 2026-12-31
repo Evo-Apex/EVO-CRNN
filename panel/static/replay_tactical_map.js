@@ -409,20 +409,32 @@
       }
     }
 
-    // 从样本提取每轮真实缩圈起止窗口（ring_closing: true）
+    // 从样本提取每轮真实缩圈起止窗口 并按倒计时反推真实缩圈结束零点
     var closeWindows = [];
     var cwCur = null;
     for (var wi = 0; wi < pts.length; wi++) {
       var wp = pts[wi];
       if (wp.ring_closing) {
-        if (!cwCur || cwCur.phase !== wp.ring_phase) {
-          cwCur = { phase: wp.ring_phase, tStart: wp.t, tEnd: wp.t };
+        if (!cwCur || cwCur.phase !== wp.ring_phase || wp.t - cwCur.tEnd > 8.0) {
+          cwCur = { phase: wp.ring_phase, tStart: wp.t, tEnd: wp.t, tZeros: [] };
           closeWindows.push(cwCur);
         } else {
           cwCur.tEnd = wp.t;
         }
+        if (wp.ring_clock_sec != null && Number.isFinite(Number(wp.ring_clock_sec)) && Number(wp.ring_clock_sec) > 0) {
+          cwCur.tZeros.push(wp.t + Number(wp.ring_clock_sec));
+        }
       } else {
         cwCur = null;
+      }
+    }
+    for (var czi = 0; czi < closeWindows.length; czi++) {
+      var zList = closeWindows[czi].tZeros;
+      if (zList.length) {
+        zList.sort(function (a, b) { return a - b; });
+        closeWindows[czi].tZero = zList[Math.floor(zList.length / 2)];
+      } else {
+        closeWindows[czi].tZero = null;
       }
     }
 
@@ -458,13 +470,25 @@
         ringsByRound[rn] = rObj;
       }
     }
-    // 用连续缩圈时钟零点补齐每轮精确缩圈起止时刻 驱动丝滑缩圈动画
+    // 用每轮首个有效缩圈窗口及倒计时零点锁定起止时刻 防止复活后跨段窗口倒写起点导致进度卡零
     for (var cwi = 0; cwi < closeWindows.length; cwi++) {
       var cw = closeWindows[cwi];
       if (!cw || cw.phase == null || !roundWindows[cw.phase]) continue;
       var rwt = roundWindows[cw.phase];
-      if (rwt.tClose == null || Math.abs(rwt.tClose - cw.tStart) > 40) rwt.tClose = cw.tStart;
-      if (cw.tEnd > rwt.tClose + 2.0) rwt.tCloseEnd = cw.tEnd;
+      if (rwt._cwLocked) continue;
+      var cwDur = cw.tEnd - cw.tStart;
+      if (cwDur < 1.5 && cw.tZero == null) continue;
+      if (rwt.tClose == null || cw.tStart < rwt.tClose) {
+        rwt.tClose = cw.tStart;
+      } else if (Math.abs(cw.tStart - rwt.tClose) > 40 && rwt.tClose < rwt.tStart) {
+        rwt.tClose = cw.tStart;
+      }
+      if (cw.tZero != null && cw.tZero > rwt.tClose + 5.0) {
+        rwt.tCloseEnd = cw.tZero;
+      } else if (cw.tEnd > rwt.tClose + 2.0) {
+        rwt.tCloseEnd = cw.tEnd;
+      }
+      rwt._cwLocked = true;
     }
     for (var rnk in roundWindows) {
       if (!Object.prototype.hasOwnProperty.call(roundWindows, rnk)) continue;
