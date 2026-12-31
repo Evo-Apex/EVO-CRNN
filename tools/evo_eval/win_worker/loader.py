@@ -38,7 +38,7 @@ _CORE_MODULES: tuple[str, ...] = (
     "summary_page", "teammates", "xp_page", "lobby", "eliminated", "match_start",
     "pack_vision", "legends", "weapons",
 )
-_OPTIONAL_MODULES: tuple[str, ...] = ("crnn_v2", "crnn_runtime", "replay_analysis", "evo_log")
+_OPTIONAL_MODULES: tuple[str, ...] = ("crnn_v2", "crnn_runtime", "replay_crops", "replay_analysis", "evo_log")
 
 
 def sha256_file(path: Path) -> str:
@@ -206,11 +206,12 @@ def bootstrap_evo_target(
     """Bootstrap one Evo target in isolation, pin single-threaded runtime, and fingerprint it."""
     if crnn_mode not in _VALID_CRNN_MODES:
         raise ValueError(f"Unsupported crnn_mode: {crnn_mode!r}")
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
 
     rt_path = Path(rt_dir).resolve()
     rt_path.mkdir(parents=True, exist_ok=True)
@@ -238,9 +239,11 @@ def bootstrap_evo_target(
     _apply_extra_env(extra_env)
 
     exe_sha256, git_sha = "", ""
+    pyz_app_dir: Path | None = None
     if load_mode == "pyz":
         pyz_loader = _import_pyz_loader()
-        root_path = pyz_loader.resolve_packaged_app_dir(root_path)
+        root_path = Path(pyz_loader.resolve_packaged_app_dir(root_path))
+        pyz_app_dir = root_path
         exe_sha256 = sha256_file(pyz_loader._install_pyz_finder(root_path, set_frozen=True))
     elif load_mode == "source_dir":
         code_dir = root_path / "code"
@@ -272,6 +275,11 @@ def bootstrap_evo_target(
     modules: dict[str, Any] = {"cv2": cv2, "np": np, "ort": ort}
     for name in _CORE_MODULES:
         modules[name] = importlib.import_module(name)
+        if name == "paths" and load_mode == "pyz" and pyz_app_dir is not None and hasattr(modules["paths"], "EXE_DIR"):
+            try:
+                modules["paths"].EXE_DIR = pyz_app_dir
+            except Exception:
+                pass
     for opt_name in _OPTIONAL_MODULES:
         try:
             modules[opt_name] = importlib.import_module(opt_name)
@@ -309,11 +317,18 @@ def bootstrap_evo_target(
         effective_mode = "crnn_fusion" if (crnn_rt is not None and resolved_model_dir is not None and not live_wires_crnn_rt) else "live"
 
     explicit_crnn_rt = effective_mode in ("crnn_fusion", "crnn_only")
+    has_hud_cropper = any(
+        callable(getattr(modules.get(mod_name), "extract_hud_field_crops", None))
+        for mod_name in ("replay_crops", "replay_analysis")
+    )
     if explicit_crnn_rt:
         if crnn_rt is None:
             raise RuntimeError(f"crnn_mode={effective_mode!r} requested, but target {label!r} has no crnn_runtime module.")
-        if require_replay_analysis and not live_wires_crnn_rt and modules["replay_analysis"] is None:
-            raise RuntimeError(f"crnn_mode={effective_mode!r} requested for HUD evaluation, but target {label!r} has no replay_analysis module.")
+        if require_replay_analysis and not live_wires_crnn_rt and not has_hud_cropper:
+            raise RuntimeError(
+                f"crnn_mode={effective_mode!r} requested for HUD evaluation, but target {label!r} "
+                "has neither replay_crops nor replay_analysis providing extract_hud_field_crops."
+            )
 
     if crnn_rt is not None and (resolved_model_dir is not None or explicit_crnn_rt):
         loader_fn = getattr(crnn_rt, "load_hot_inferencer", None)

@@ -215,7 +215,7 @@ def _run_hud_live_observed(handle: loader.EvoRuntimeHandle, h: Any, snip: Any, l
 
     try:
         kp_area = kp_cfg["area"]
-        row_shown = ("kills" in accepted_kp) or ("assists" in accepted_kp)
+        row_shown = any(k in accepted_kp for k in kp_row_names)
         for k in kp_row_names:
             if k in icons_obs:
                 icons_obs[k]["accepted"] = k in accepted_kp
@@ -290,11 +290,12 @@ def _run_xp_scope(handle: loader.EvoRuntimeHandle, img: Any, use_lang: str, lazy
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
 
     ap = argparse.ArgumentParser(description="Run non-summary Evo evaluation on Windows.")
     ap.add_argument("--label", required=True)
@@ -318,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         label=args.label, load_mode=args.load_mode, target_root=args.target_root,
         rt_dir=out_dir / "_rt_nonsummary", crnn_mode=args.crnn_mode, crnn_variant=args.crnn_variant,
         model_dir=args.model_dir or None, extra_env=adapter.parse_json_or_b64(args.extra_env_json),
-        require_replay_analysis=("main" in datasets),
+        require_replay_analysis=bool({"main", "other"} & set(datasets)),
     )
     handle.cv2.setNumThreads(1)
     ocr = handle.ocr

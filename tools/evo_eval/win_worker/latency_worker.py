@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import io
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -58,8 +60,42 @@ def _auto_layout_and_lang(handle: Any, lazy_eng: Any, legend_det: Any, langs: li
 
 
 def main(argv: list[str] | None = None) -> int:
-    proto_out = sys.stdout
-    if hasattr(proto_out, "reconfigure"):
+    for _stream in (sys.stdin, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+
+    orig_stdout = sys.stdout
+    saved_stdout_fd: int | None = None
+    proto_fd_stream: Any = None
+    proto_out: Any = orig_stdout
+    try:
+        stdout_fd = orig_stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+    except (AttributeError, io.UnsupportedOperation, ValueError, OSError):
+        stdout_fd = stderr_fd = None
+
+    if stdout_fd == 1 and stderr_fd is not None:
+        try:
+            orig_stdout.flush()
+            sys.stderr.flush()
+            saved_stdout_fd = os.dup(1)
+            os.dup2(stderr_fd, 1)
+            proto_fd_stream = open(saved_stdout_fd, "w", encoding="utf-8", buffering=1, closefd=False)
+            proto_out = proto_fd_stream
+        except OSError:
+            if saved_stdout_fd is not None:
+                try:
+                    os.close(saved_stdout_fd)
+                except OSError:
+                    pass
+                saved_stdout_fd = None
+            proto_fd_stream = None
+            proto_out = orig_stdout
+
+    if proto_out is orig_stdout and hasattr(proto_out, "reconfigure"):
         try:
             proto_out.reconfigure(encoding="utf-8")
         except Exception:
@@ -350,7 +386,26 @@ def main(argv: list[str] | None = None) -> int:
                 _proto_send({"ok": False, "error": f"Unknown command: {cmd!r}"})
         return 0
     finally:
-        sys.stdout = proto_out
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        if proto_fd_stream is not None:
+            try:
+                proto_fd_stream.flush()
+                proto_fd_stream.close()
+            except Exception:
+                pass
+        if saved_stdout_fd is not None:
+            try:
+                os.dup2(saved_stdout_fd, 1)
+            except OSError:
+                pass
+            try:
+                os.close(saved_stdout_fd)
+            except OSError:
+                pass
+        sys.stdout = orig_stdout
 
 
 if __name__ == "__main__":

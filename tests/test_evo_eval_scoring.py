@@ -1,4 +1,4 @@
-"""端到端评测评分与延迟可比性（tools/evo_eval/scoring.py：覆盖率校验、淡入红线守恒、跨跑次拦截）
+"""Offline behavioral tests for Layer-1 `evo_eval.scoring` (P0-1, P0-2, P0-4 & artifacts).
 
 Requires ONLY stdlib + numpy (zero cv2/PIL, zero external drive, zero personal paths).
 """
@@ -10,14 +10,15 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import unittest
 from typing import Any
+import unittest
 
-TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
+_ROOT = Path(__file__).resolve().parent.parent
+_PKG_PARENT = (_ROOT / "tools") if (_ROOT / "tools" / "evo_eval").is_dir() else _ROOT
+if str(_PKG_PARENT) not in sys.path:
+    sys.path.insert(0, str(_PKG_PARENT))
 
-from evo_eval.models import DEFAULT_SUMMARY_DATASET_VERSION, HUD_KEYS, SUMMARY_FIELD_KEYS
+from evo_eval.models import DEFAULT_SUMMARY_DATASET_VERSION, DatasetPaths, HUD_KEYS, SUMMARY_FIELD_KEYS
 from evo_eval import scoring as sc
 
 CLEAN_RUNTIME: dict[str, Any] = {
@@ -739,5 +740,316 @@ class TestAllDiffTransitionsAndArtifacts(unittest.TestCase):
                 self.assertEqual(len(list(csv.DictReader(fh))), 4)
 
 
+class TestV03Layer1Fixes(unittest.TestCase):
+    def test_dataset_paths_from_archive_root_probes_stage_then_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage_ids = root / "latency_main_ids.json"
+            legacy_ids = root / "non-summary-090b2-eval" / "bench-090b2" / "scripts" / "latency_main_ids.json"
+
+            # Neither exists -> defaults to <root>/latency_main_ids.json
+            self.assertEqual(DatasetPaths.from_archive_root(root).latency_main_ids, stage_ids)
+
+            # Only legacy exists -> picks legacy path
+            legacy_ids.parent.mkdir(parents=True, exist_ok=True)
+            legacy_ids.write_text('["S1"]', encoding="utf-8")
+            self.assertEqual(DatasetPaths.from_archive_root(root).latency_main_ids, legacy_ids)
+
+            # Both exist -> prefers <root>/latency_main_ids.json
+            stage_ids.write_text('["S1"]', encoding="utf-8")
+            self.assertEqual(DatasetPaths.from_archive_root(root).latency_main_ids, stage_ids)
+
+    def test_verdict_flags_new_wrong_val_miss_to_wrong_and_blank_false(self) -> None:
+        box = [100, 50, 60, 24]
+        gt_main = [
+            {
+                "sid": "H00964",
+                "file": "h00964.png",
+                "lang": "zh-CN",
+                "true_aspect": "16:9",
+                "has_bars": "N",
+                "fields": {
+                    "squads_left": _hud_field("present", 12, box),
+                    "kills": _hud_field("present", 5, box),
+                    "assists": _hud_field("present", 2, box),
+                    "participation": _hud_field("absent", None, None),
+                    "damage": _hud_field("present", 49, box),
+                    "rp_delta": _hud_field("present", 30, box),
+                },
+            }
+        ]
+
+        def wrap(vals: dict[str, int | None]) -> dict[str, Any]:
+            return {
+                "runtime": dict(CLEAN_RUNTIME),
+                "main": {
+                    "H00964": {
+                        "sid": "H00964",
+                        "measurements": {
+                            "verified": {
+                                "admitted": True,
+                                "fields": {k: _pred_cell(vals[k], roi=box) for k in HUD_KEYS},
+                            }
+                        },
+                    }
+                },
+                "xp": {},
+                "other": {},
+            }
+
+        # Case 1: Net wrong DECREASES (2 -> 1) and correct INCREASES (+1),
+        # BUT cand introduces NEW_WRONG_VAL on damage (49 -> 3)!
+        base_ns = wrap({"squads_left": 99, "kills": 88, "assists": 2, "participation": None, "damage": 49, "rp_delta": 30})
+        cand_ns = wrap({"squads_left": 12, "kills": 5, "assists": 2, "participation": None, "damage": 3, "rp_delta": 30})
+        a_mixed = sc.compare_two_versions(base_nonsummary=base_ns, cand_nonsummary=cand_ns, gt_main=gt_main, bootstrap_draws=100)
+        self.assertEqual(a_mixed["nonsummary"]["main"]["verified"]["diff"]["regression_counts"].get("NEW_WRONG_VAL"), 1)
+        self.assertIn(a_mixed["verdict"]["status"], ("mixed", "worse"))
+        self.assertNotEqual(a_mixed["verdict"]["status"], "better")
+        self.assertTrue(any("NEW_WRONG_VAL=1" in r for r in a_mixed["verdict"]["regressions"]))
+
+        # Case 2: Net wrong unchanged (1 -> 1) via WRONG_TO_MISS + MISS_TO_WRONG -> must be worse, not parity
+        base_m2w = wrap({"squads_left": 99, "kills": None, "assists": 2, "participation": None, "damage": 49, "rp_delta": 30})
+        cand_m2w = wrap({"squads_left": None, "kills": 77, "assists": 2, "participation": None, "damage": 49, "rp_delta": 30})
+        a_m2w = sc.compare_two_versions(base_nonsummary=base_m2w, cand_nonsummary=cand_m2w, gt_main=gt_main, bootstrap_draws=100)
+        self.assertEqual(a_m2w["verdict"]["status"], "worse")
+        self.assertTrue(any("MISS_TO_WRONG=1" in r for r in a_m2w["verdict"]["regressions"]))
+
+        # Case 3: Blank hallucination increase (false: 0 -> 1) -> regression flagged, never better
+        base_bf = wrap({"squads_left": 99, "kills": 5, "assists": 2, "participation": None, "damage": 49, "rp_delta": 30})
+        cand_bf = wrap({"squads_left": 12, "kills": 5, "assists": 2, "participation": 1, "damage": 49, "rp_delta": 30})
+        a_bf = sc.compare_two_versions(base_nonsummary=base_bf, cand_nonsummary=cand_bf, gt_main=gt_main, bootstrap_draws=100)
+        self.assertNotEqual(a_bf["verdict"]["status"], "better")
+        self.assertTrue(any("NEW_BLANK_HALLUC=1" in r for r in a_bf["verdict"]["regressions"]))
+
+    def test_summarize_main_by_field_zero_v2_not_overwritten_with_frame_sum(self) -> None:
+        box = [100, 50, 60, 24]
+        gt_main = [
+            {
+                "sid": sid,
+                "file": f"{sid}.png",
+                "lang": "zh-CN",
+                "true_aspect": "16:9",
+                "has_bars": "N",
+                "fields": {
+                    "squads_left": _hud_field("present", 10, box),
+                    "kills": _hud_field("present", 2, box),
+                    "assists": _hud_field("present", 1, box),
+                    "participation": _hud_field("absent", None, None),
+                    "damage": _hud_field("present", 300, box),
+                    "rp_delta": _hud_field("absent", None, None),
+                },
+            }
+            for sid in ("U1", "U2")
+        ]
+
+        # Per-field v2 present: participation has v2_accepted=False, other fields have v2_accepted=True (frame v2_hits=4)
+        pred_v2 = {
+            sid: {
+                "sid": sid,
+                "measurements": {
+                    "verified": {
+                        "admitted": True,
+                        "v2_hits": 4,
+                        "rapid_calls": 2,
+                        "fields": {
+                            "squads_left": _pred_cell(10, roi=box, v2=True),
+                            "kills": _pred_cell(2, roi=box, v2=True),
+                            "assists": _pred_cell(1, roi=box, v2=True),
+                            "participation": _pred_cell(None, roi=None, v2=False),
+                            "damage": _pred_cell(300, roi=box, v2=True),
+                            "rp_delta": _pred_cell(None, roi=None, v2=False),
+                        },
+                    }
+                },
+            }
+            for sid in ("U1", "U2")
+        }
+        bd = sc.summarize_main_breakdowns(sc.score_main_rows(gt_main, pred_v2, "verified"))
+        self.assertEqual(bd["summary"]["v2_accepted"], 8)
+        self.assertEqual(bd["by_field"]["participation"]["v2_accepted"], 0)
+        self.assertEqual(bd["ranked_unranked"]["unranked"]["by_field"]["participation"]["v2_accepted"], 0)
+
+        # Legacy flat fields without per-field v2/rapid metadata: full slice falls back, single-field stays 0
+        pred_legacy = {
+            sid: {
+                "sid": sid,
+                "measurements": {
+                    "verified": {
+                        "admitted": True,
+                        "v2_hits": 4,
+                        "rapid_calls": 3,
+                        "fields": {"squads_left": 10, "kills": 2, "assists": 1, "participation": None, "damage": 300, "rp_delta": None},
+                    }
+                },
+            }
+            for sid in ("U1", "U2")
+        }
+        bd_leg = sc.summarize_main_breakdowns(sc.score_main_rows(gt_main, pred_legacy, "verified"))
+        self.assertEqual(bd_leg["summary"]["v2_accepted"], 8)
+        self.assertEqual(bd_leg["summary"]["rapid_calls"], 6)
+        self.assertEqual(bd_leg["by_field"]["participation"]["v2_accepted"], 0)
+        self.assertEqual(bd_leg["by_field"]["participation"]["rapid_calls"], 0)
+
+    def test_legacy_summary_csv_lacking_evo_lang_preserves_summary_json_lang_ok(self) -> None:
+        gt = _make_summary_gt([1, 2])
+        arm_legacy = _make_summary_arm(gt)
+        for row in arm_legacy["fields_rows"]:
+            row.pop("evo_lang", None)
+        arm_legacy["summary"] = {"entry": {"lang_ok": 295}}
+
+        scored_legacy = sc.score_summary_v3(arm_legacy, gt)
+        self.assertEqual(scored_legacy["entry"]["lang_ok"], 295)
+
+        # Canonical CSV with evo_lang column still computes lang_ok from CSV
+        arm_canon = _make_summary_arm(gt)
+        arm_canon["summary"] = {"entry": {"lang_ok": 999}}
+        scored_canon = sc.score_summary_v3(arm_canon, gt)
+        self.assertEqual(scored_canon["entry"]["lang_ok"], 2)
+
+    def test_other_extra_in_match_diffs_in_csv_and_extra_rows_stripped(self) -> None:
+        box = [100, 50, 60, 24]
+        gt_other = [
+            {
+                "sid": "EX1",
+                "scene": "in_match",
+                "owner": "self",
+                "lang": "zh-CN",
+                "true_aspect": "16:9",
+                "has_bars": "N",
+                "fields": {
+                    "squads_left": _hud_field("present", 14, box),
+                    "kills": _hud_field("present", 4, box),
+                    "assists": _hud_field("present", 2, box),
+                    "participation": _hud_field("absent", None, None),
+                    "damage": _hud_field("present", 800, box),
+                    "rp_delta": _hud_field("absent", None, None),
+                },
+            }
+        ]
+
+        def wrap_other(kills_v: int | None, dmg_v: int | None) -> dict[str, Any]:
+            return {
+                "runtime": dict(CLEAN_RUNTIME),
+                "main": {},
+                "xp": {},
+                "other": {
+                    "EX1": {
+                        "sid": "EX1",
+                        "measurements": {
+                            "auto": {
+                                "detected_page": None,
+                                "admitted": True,
+                                "spectating": False,
+                                "fields": {
+                                    "squads_left": _pred_cell(14, roi=box),
+                                    "kills": _pred_cell(kills_v, roi=box),
+                                    "assists": _pred_cell(2, roi=box),
+                                    "participation": _pred_cell(None, roi=None),
+                                    "damage": _pred_cell(dmg_v, roi=box),
+                                    "rp_delta": _pred_cell(None, roi=None),
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+
+        base_ns = wrap_other(None, 800)
+        cand_ns = wrap_other(4, 999)
+        scored_o = sc.score_other(gt_other, cand_ns["other"], "auto")
+        self.assertEqual(len(scored_o["extra_rows"]), len(HUD_KEYS))
+
+        analysis = sc.compare_two_versions(base_nonsummary=base_ns, cand_nonsummary=cand_ns, gt_other=gt_other)
+        oth_auto = analysis["nonsummary"]["other"]["auto"]
+        self.assertNotIn("extra_rows", oth_auto["base"])
+        self.assertNotIn("extra_rows", oth_auto["cand"])
+        self.assertNotIn("side_rows", oth_auto["base"])
+        ex_diffs = oth_auto["diffs"]["extra_in_match_diffs"]
+        self.assertEqual({(d["sid"], d["key"], d["diff_scope"]) for d in ex_diffs}, {("EX1", "kills", "extra_in_match"), ("EX1", "damage", "extra_in_match")})
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            sc.write_diff_artifacts(analysis, out_dir)
+            with (out_dir / "other_diffs.csv").open("r", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            ex_csv = [r for r in rows if r["diff_scope"] == "extra_in_match"]
+            self.assertEqual({(r["sid"], r["key"]) for r in ex_csv}, {("EX1", "kills"), ("EX1", "damage")})
+
+    def test_multi_suite_runtime_parity_drift_and_one_sided_missing_fields(self) -> None:
+        # 1. One-sided missing onnxruntime and unknown crnn mode trigger warnings
+        rt_a = dict(CLEAN_RUNTIME)
+        rt_b = {**CLEAN_RUNTIME, "onnxruntime": ""}
+        p_ort = sc.audit_runtime_parity(rt_a, rt_b)
+        self.assertTrue(p_ort["has_warnings"])
+        self.assertIn("version_onnxruntime", {f["check"] for f in p_ort["findings"]})
+
+        rt_unk = {k: v for k, v in CLEAN_RUNTIME.items() if k != "effective_crnn_mode"}
+        p_unk = sc.audit_runtime_parity(rt_a, rt_unk)
+        self.assertTrue(p_unk["has_warnings"])
+        self.assertIn("effective_crnn_mode", {f["check"] for f in p_unk["findings"]})
+
+        # 2. Multi-suite drift: clean nonsummary, but summary has cv_threads=8 on cand
+        gt_sum = _make_summary_gt([1])
+        box = [100, 50, 60, 24]
+        gt_main = [{"sid": "S1", "file": "s1.png", "lang": "zh-CN", "true_aspect": "16:9", "has_bars": "N", "fields": {k: _hud_field("present", 10, box) for k in HUD_KEYS}}]
+        ns_ok = {
+            "runtime": dict(CLEAN_RUNTIME),
+            "main": {"S1": {"sid": "S1", "measurements": {"verified": {"admitted": True, "fields": {k: _pred_cell(10, roi=box) for k in HUD_KEYS}}}}},
+            "xp": {},
+            "other": {},
+        }
+        sum_base = _make_summary_arm(gt_sum, runtime=dict(CLEAN_RUNTIME))
+        sum_cand_drift = _make_summary_arm(gt_sum, runtime={**CLEAN_RUNTIME, "cv_threads": 8})
+        a_sum_drift = sc.compare_two_versions(
+            base_nonsummary=ns_ok, cand_nonsummary=ns_ok, gt_main=gt_main,
+            base_summary=sum_base, cand_summary=sum_cand_drift, summary_gt_frames=gt_sum,
+            bootstrap_draws=100,
+        )
+        self.assertFalse(a_sum_drift["runtime_parity"]["ok"])
+        self.assertEqual(a_sum_drift["verdict"]["status"], "parity_warning")
+
+        # 3. Clean nonsummary + drifted latency python version triggers warning
+        lat_drift = {
+            "schema_version": "2.0",
+            "rounds": 6,
+            "cv_threads": 1,
+            "arms": {"base": dict(CLEAN_RUNTIME), "cand": {**CLEAN_RUNTIME, "python": "3.11.9"}},
+            "suites": {"main_hud_fixed": {"base": _make_lat_arm(p50_ms=10.0), "cand": _make_lat_arm(p50_ms=10.0)}},
+        }
+        a_lat_drift = sc.compare_two_versions(
+            base_nonsummary=ns_ok, cand_nonsummary=ns_ok, gt_main=gt_main,
+            latency_data=lat_drift, bootstrap_draws=100,
+        )
+        self.assertTrue(a_lat_drift["runtime_parity"]["has_warnings"])
+        self.assertTrue(any("python" in f["check"] for f in a_lat_drift["runtime_parity"]["findings"]))
+
+    def test_single_round_latency_is_not_interpretable(self) -> None:
+        lat_r1 = {
+            "schema_version": "2.0",
+            "rounds": 1,
+            "cv_threads": 1,
+            "arms": {"base": dict(CLEAN_RUNTIME), "cand": dict(CLEAN_RUNTIME)},
+            "suites": {
+                "main_hud_fixed": {
+                    "base": _make_lat_arm(p50_ms=50.0, spread=0.0, rounds=1),
+                    "cand": _make_lat_arm(p50_ms=5.0, spread=0.0, rounds=1),
+                }
+            },
+        }
+        analysis = sc.compare_two_versions(latency_data=lat_r1)
+        sd = analysis["latency"]["suites"]["main_hud_fixed"]
+        self.assertTrue(sd["comparable"])
+        self.assertFalse(sd["interpretable"])
+        self.assertIn("single_round_no_spread", sd["non_comparable_reasons"])
+        self.assertNotEqual(analysis["verdict"]["status"], "better")
+        self.assertEqual(analysis["verdict"]["status"], "parity")
+
+
+def main() -> bool:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return result.wasSuccessful()
+
+
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(0 if main() else 1)

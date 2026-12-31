@@ -1,12 +1,14 @@
-"""端到端评测加载器与共享适配器（tools/evo_eval/win_worker：等工作量总结页计时、显式模式守卫、超时回收）
+"""Offline behavioral tests for Layer-1 loader, adapter, and worker scripts.
 
-Zero external drive, zero Windows host, and zero cv2/PIL required (pure stdlib + numpy).
+Zero external drive, zero Windows host, zero Layer-2 deps, and zero cv2/PIL required
+(pure stdlib + numpy; byte-for-byte syncable into EVO-CRNN).
 """
 
 from __future__ import annotations
 
 import ast
 import base64
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -21,9 +23,10 @@ import warnings
 
 import numpy as np
 
-TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
+_ROOT = Path(__file__).resolve().parent.parent
+_PKG_PARENT = (_ROOT / "tools") if (_ROOT / "tools" / "evo_eval").is_dir() else _ROOT
+if str(_PKG_PARENT) not in sys.path:
+    sys.path.insert(0, str(_PKG_PARENT))
 
 from evo_eval.win_worker import (
     adapter,
@@ -80,6 +83,9 @@ class _IsolatedImports:
         self._orig_env = os.environ.copy()
         self._orig_path = list(sys.path)
         self._orig_modules = dict(sys.modules)
+        # Strip any pre-existing Evo code/ dir (e.g. added by tests/run_all.py -> fake_game)
+        # so optional-module probes never fall through to the host repository's real code/.
+        sys.path[:] = [p for p in sys.path if not (Path(p) / "hud.py").is_file()]
         # Evict any prior Evo stub modules so imports resolve cleanly from temp code_dir.
         for name in (
             *loader._CORE_MODULES,
@@ -283,6 +289,63 @@ class TestBootstrapLoader(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 loader._import_pyz_loader()
             self.assertIn("pyz_loader", str(ctx.exception))
+
+    def test_bootstrap_accepts_replay_crops_and_aligns_pyz_exe_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1. Target providing ONLY replay_crops.extract_hud_field_crops passes require_replay_analysis=True
+            with _IsolatedImports():
+                root = _create_fake_evo_source(
+                    td_path / "evo_rc",
+                    extra_files={
+                        "crnn_runtime.py": (
+                            "class _E:\n"
+                            "    def model_summary(self): return {}\n"
+                            "def load_hot_inferencer(model_dir=None): return _E()\n"
+                        ),
+                        "replay_crops.py": "def extract_hud_field_crops(h, s): return {}\n",
+                    },
+                )
+                handle = loader.bootstrap_evo_target(
+                    label="rc-only",
+                    load_mode="source_dir",
+                    target_root=root,
+                    rt_dir=td_path / "rt_rc",
+                    crnn_mode="crnn_fusion",
+                    require_replay_analysis=True,
+                )
+                self.assertIsNotNone(handle.modules["replay_crops"])
+                self.assertIsNone(handle.modules["replay_analysis"])
+
+            # 2. load_mode='pyz' aligns paths.EXE_DIR to resolved app_dir
+            with _IsolatedImports():
+                fake_src = _create_fake_evo_source(
+                    td_path / "evo_pyz",
+                    extra_files={"paths.py": "from pathlib import Path\nCONFIG_DIR = 'config'\nEXE_DIR = Path('/wrong/python/dir')\n"},
+                )
+                app_dir = (td_path / "packaged_app").resolve()
+                app_dir.mkdir()
+                fake_exe = app_dir / "Evo.exe"
+                fake_exe.write_bytes(b"FAKE_EXE")
+
+                def _fake_install(ad: Path, set_frozen: bool = True) -> Path:
+                    _ = (ad, set_frozen)
+                    sys.path.insert(0, str(fake_src / "code"))
+                    return fake_exe
+
+                fake_pyz_loader = SimpleNamespace(
+                    resolve_packaged_app_dir=lambda p: app_dir,
+                    _install_pyz_finder=_fake_install,
+                )
+                with mock.patch.object(loader, "_import_pyz_loader", return_value=fake_pyz_loader):
+                    h_pyz = loader.bootstrap_evo_target(
+                        label="pyz-exe-dir",
+                        load_mode="pyz",
+                        target_root=app_dir,
+                        rt_dir=td_path / "rt_pyz",
+                        crnn_mode="live",
+                    )
+                self.assertEqual(h_pyz.modules["paths"].EXE_DIR, app_dir)
 
 
 class TestAdapterSummaryParityAndHelpers(unittest.TestCase):
@@ -691,6 +754,160 @@ class TestAdapterSummaryParityAndHelpers(unittest.TestCase):
         self.assertEqual(tr_xp["xp"]["rp_verified"], 50)
         self.assertEqual(st_xp[0], 4)
 
+    def test_crnn_only_summary_rejection_returns_not_found_and_compatible_with_status_text(self):
+        status_text = {"ok": "ok", "low_score": "low", "not_found": "nf", "parse_fail": "pf", "out_of_range": "oor"}
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        h_only, eng_only, cfg_only, _ = self._build_mock_summary_env(crnn_mode="crnn_only")
+
+        # Rejected CRNN decision on `damage` -> status="not_found", score=0.2 (NEVER "empty"!)
+        trace_log: list[dict[str, Any]] = []
+        with adapter.patch_summary_crnn(h_only, eng_only, trace_log=trace_log):
+            out_rej = h_only.summary_page.read_field(eng_only, img, "damage", cfg_only["fields"]["damage"], cfg_only, False)
+        self.assertEqual(out_rej["status"], "not_found")
+        self.assertIn(out_rej["status"], status_text)
+        self.assertAlmostEqual(out_rej["score"], 0.2)
+
+        # Empty crop (`dec is None`) -> status="not_found", score=None
+        h_only.modules["layout"] = SimpleNamespace(cut=lambda im, roi, base, anc: np.zeros((0, 0, 3), dtype=np.uint8))
+        with adapter.patch_summary_crnn(h_only, eng_only):
+            out_none = h_only.summary_page.read_field(eng_only, img, "damage", cfg_only["fields"]["damage"], cfg_only, False)
+        self.assertEqual(out_none["status"], "not_found")
+        self.assertIsNone(out_none["score"])
+        self.assertEqual(status_text[out_none["status"]], "nf")
+
+    def test_wrapped_read_field_forwards_extra_args_and_kwargs(self):
+        seen: dict[str, Any] = {}
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        h_live, eng_live, cfg_live, _ = self._build_mock_summary_env(crnn_mode="live")
+
+        def _extended_read_field(engine, im, name, spec, c, save_crops=False, memo=None, roi_overrides=None, extra_pos=None, *, pixel_roi=None, strict=False, future_flag=False):
+            _ = (engine, im, name, spec, c, save_crops, memo, roi_overrides, pixel_roi, strict)
+            seen["extra_pos"] = extra_pos
+            seen["future_flag"] = future_flag
+            return {"name": name, "label": spec["label"], "value": 99, "raw": "99", "score": 0.99, "ms": 0.1, "status": "ok"}
+
+        h_live.summary_page.read_field = _extended_read_field
+        trace_log: list[dict[str, Any]] = []
+        with adapter.patch_summary_crnn(h_live, eng_live, trace_log=trace_log):
+            out = h_live.summary_page.read_field(
+                eng_live, img, "damage", cfg_live["fields"]["damage"], cfg_live, False, None, None, "POS_ARG", future_flag=True
+            )
+        self.assertEqual(out["value"], 99)
+        self.assertEqual(seen, {"extra_pos": "POS_ARG", "future_flag": True})
+
+    def test_hud_prefers_replay_crops_and_participation_only_kp_row_fallback(self):
+        crop_stub = np.ones((16, 32, 3), dtype=np.uint8)
+        called_modules: list[str] = []
+        kp_fallback_keys: list[str] = []
+
+        hud_cfg = {
+            "top_right": {
+                "upscale": 2,
+                "pad": 2,
+                "fields": {
+                    "squads_left": {"roi": [0, 0, 10, 10], "pattern": r"\d+", "range": [1, 20]},
+                    "rp_delta": {"roi": [0, 0, 10, 10], "pattern": r"[+-]?\d+", "range": [-200, 1000]},
+                },
+                "kp_row": {"area": [0, 0, 40, 10], "digits": [0, 10], "digit_width": 10, "gap_before_next": 1, "range": [0, 60]},
+                "damage": {"cell": [0, 0, 40, 10], "template_box": [0, 0, 5, 5], "min_similarity": 0.5, "range": [0, 20000]},
+            }
+        }
+        lazy_eng = adapter.LazyOcrEngine(lambda img: SimpleNamespace(txts=[], scores=[]))
+
+        def _kp_number(snip, top, icons, k):
+            _ = (snip, top, icons)
+            kp_fallback_keys.append(k)
+            return (3, 0.96) if k == "participation" else (None, None)
+
+        hud_inst = SimpleNamespace(
+            cfg=hud_cfg,
+            _kp_icons=lambda snip, kc: {"participation": (10, 15)},
+            _kp_number=_kp_number,
+            _damage=lambda snip, top: (None, None, None),
+            _texts=lambda piece: [],
+            _number_from_texts=lambda texts, pat, rng, top: (None, None),
+        )
+        snip = SimpleNamespace(
+            x0=100, y0=20, img=np.zeros((60, 200, 3), dtype=np.uint8), custom=False,
+            region=lambda roi: SimpleNamespace(
+                crop=lambda r, u, pad=0: crop_stub,
+                gray=lambda r: np.zeros((10, 10), dtype=np.uint8),
+                map=SimpleNamespace(box=lambda b: (0, 0, 10, 10)),
+            ),
+        )
+        hud_handle = SimpleNamespace(
+            crnn_mode="crnn_fusion",
+            hud=SimpleNamespace(KP_ROW=("kills", "assists", "participation"), MIN_DIGIT_WIDTH=6),
+            modules={
+                "replay_crops": SimpleNamespace(extract_hud_field_crops=lambda h, s: (called_modules.append("replay_crops"), {"participation": crop_stub})[1]),
+                "replay_analysis": SimpleNamespace(extract_hud_field_crops=lambda h, s: (called_modules.append("replay_analysis"), {"participation": crop_stub})[1]),
+            },
+            capabilities={
+                "crnn_rt_engine": SimpleNamespace(
+                    infer_crops=lambda crops, fields, width=128: [
+                        SimpleNamespace(text="", confidence=0.1, valid_prob=0.1, grammar_ok=False, grammar_delta=0.0, rejected=True)
+                        for _ in fields
+                    ]
+                )
+            },
+        )
+
+        # Fast path: replay_crops preferred AND participation-only kp_row enters fallback!
+        vals, _ = adapter.run_hud_crnn_runtime(hud_handle, hud_inst, snip, lazy_eng, fusion=True, collect_trace=False)
+        self.assertEqual(called_modules, ["replay_crops"])
+        self.assertEqual(vals["participation"], 3)
+        self.assertIn("participation", kp_fallback_keys)
+
+        # Trace path: participation-only kp_row populates field_rois["participation"]
+        tr, _ = adapter.run_hud_crnn_runtime(hud_handle, hud_inst, snip, lazy_eng, fusion=True, collect_trace=True)
+        self.assertEqual(tr["fields"]["participation"]["value"], 3)
+        self.assertIsNotNone(tr["field_rois"]["participation"])
+
+        # Live observed path in run_nonsummary also treats participation-only as row_shown
+        hud_live_inst = SimpleNamespace(
+            cfg=hud_cfg,
+            _kp_icons=lambda s, kc: {"participation": (10, 15)},
+            read_top=lambda s: (hud_live_inst._kp_icons(s, hud_cfg["top_right"]["kp_row"]), {"participation": 3}, {"participation": 0.95}, {"participation"})[1:],
+        )
+        live_handle = SimpleNamespace(hud=hud_handle.hud, capabilities={"crnn_v2_engine": None})
+        live_tr = run_nonsummary._run_hud_live_observed(live_handle, hud_live_inst, snip, lazy_eng)
+        self.assertIsNotNone(live_tr["field_rois"]["participation"])
+
+    def test_run_summary_v2_counters_preserves_teammate_kda_retries(self):
+        counters: Counter[str] = Counter()
+        trace_log = [
+            {"field": "left.kda", "v2_called": True, "v2_used": False, "fallback_called": True},
+            {"field": "left.kda", "v2_called": True, "v2_used": True, "fallback_called": False},
+            {"field": "self.damage", "v2_called": False, "v2_used": False, "fallback_called": True},
+        ]
+        run_summary.tally_v2_counters(trace_log, counters)
+        self.assertEqual(counters["v2_called"], 2)
+        self.assertEqual(counters["v2_fallback"], 1)
+        self.assertEqual(counters["v2_used"], 1)
+        self.assertEqual(counters["rapid_only"], 1)
+
+    def test_run_nonsummary_require_replay_analysis_covers_other_dataset(self):
+        captured: list[bool] = []
+
+        def _stop_bootstrap(**kwargs: Any) -> Any:
+            captured.append(bool(kwargs.get("require_replay_analysis")))
+            raise RuntimeError("STOP_AFTER_BOOTSTRAP")
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(loader, "bootstrap_evo_target", side_effect=_stop_bootstrap):
+            for ds_arg in ("other", "xp", "main,xp"):
+                with self.assertRaisesRegex(RuntimeError, "STOP_AFTER_BOOTSTRAP"):
+                    run_nonsummary.main(
+                        [
+                            "--label", "t",
+                            "--load-mode", "source_dir",
+                            "--target-root", td,
+                            "--stage", td,
+                            "--out", td,
+                            "--datasets", ds_arg,
+                        ]
+                    )
+        self.assertEqual(captured, [True, False, True])
+
 
 class TestRunLatencyDriver(unittest.TestCase):
     def test_alternating_order_summarize_and_no_compare_suite_arms(self):
@@ -761,20 +978,94 @@ class TestRunLatencyDriver(unittest.TestCase):
             if hung_proc.stderr:
                 hung_proc.stderr.close()
 
+    def test_run_latency_sets_utf8_env_when_spawning_worker(self):
+        env = run_latency._worker_env()
+        self.assertEqual(env["PYTHONUTF8"], "1")
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+
+        captured_envs: list[dict[str, str]] = []
+
+        def _fake_popen(*args: Any, **kwargs: Any) -> Any:
+            _ = args
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            raise RuntimeError("STOP_AFTER_POPEN")
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(run_latency.subprocess, "Popen", side_effect=_fake_popen):
+            with self.assertRaisesRegex(RuntimeError, "STOP_AFTER_POPEN"):
+                run_latency.main(
+                    [
+                        "--base-spec-json", '{"label":"b","load_mode":"source_dir","target_root":"/tmp/b"}',
+                        "--cand-spec-json", '{"label":"c","load_mode":"source_dir","target_root":"/tmp/c"}',
+                        "--stage", td,
+                        "--out", td,
+                        "--rounds", "2",
+                    ]
+                )
+        self.assertEqual(len(captured_envs), 1)
+        self.assertEqual(captured_envs[0]["PYTHONUTF8"], "1")
+        self.assertEqual(captured_envs[0]["PYTHONIOENCODING"], "utf-8")
+
+    def test_latency_worker_redirects_os_fd1_to_stderr_protecting_json_pipe(self):
+        """Native C++/ORT stdout writes to OS fd 1 must land on stderr, never corrupting JSON protocol stdout."""
+        child_code = (
+            f"import json, os, sys\n"
+            f"from types import SimpleNamespace\n"
+            f"sys.path.insert(0, {str(_PKG_PARENT)!r})\n"
+            f"import numpy as np\n"
+            f"from evo_eval.win_worker import adapter, latency_worker, loader\n"
+            f"def _fake_bootstrap(**kw):\n"
+            f"    os.write(1, b'ORT_CPP_NATIVE_NOISE\\n')\n"
+            f"    print('PYTHON_PRINT_NOISE', flush=True)\n"
+            f"    return SimpleNamespace(\n"
+            f"        cv2=SimpleNamespace(setNumThreads=lambda n: None),\n"
+            f"        np=np,\n"
+            f"        ocr=SimpleNamespace(LazyEngine=None, SMALL_CROP_PARAMS=None, create_engine=lambda p: (lambda im: None), load_config=lambda *a: {{}}),\n"
+            f"        hud=SimpleNamespace(), xp_page=SimpleNamespace(), screens=SimpleNamespace(),\n"
+            f"        game_aspect=SimpleNamespace(), layout=SimpleNamespace(), summary_page=SimpleNamespace(),\n"
+            f"        legends=SimpleNamespace(LegendDetector=lambda: None),\n"
+            f"        weapons=SimpleNamespace(WeaponDetector=lambda: None),\n"
+            f"        crnn_mode='live',\n"
+            f"        capabilities={{'crnn_v2_engine': None, 'crnn_rt_engine': None, 'live_wires_crnn_runtime': False}},\n"
+            f"        runtime_info={{'label': 'fd1-test'}},\n"
+            f"        filtered_languages=lambda: ['zh-CN'],\n"
+            f"    )\n"
+            f"loader.bootstrap_evo_target = _fake_bootstrap\n"
+            f"rc = latency_worker.main([\n"
+            f"    '--label', 'fd1-test', '--load-mode', 'source_dir', '--target-root', '.',\n"
+            f"    '--stage', '.', '--rt-dir', '.', '--suites', '',\n"
+            f"])\n"
+            f"raise SystemExit(rc)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-u", "-c", child_code],
+            input='{"cmd":"quit"}\n',
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}")
+        out_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(out_lines), 2, msg=f"stdout was:\n{proc.stdout!r}")
+        ready_msg = json.loads(out_lines[0])
+        bye_msg = json.loads(out_lines[1])
+        self.assertTrue(ready_msg["ready"])
+        self.assertTrue(bye_msg["bye"])
+        self.assertIn("ORT_CPP_NATIVE_NOISE", proc.stderr)
+        self.assertIn("PYTHON_PRINT_NOISE", proc.stderr)
+
 
 class TestStaticHygieneAndCleanImports(unittest.TestCase):
     OWNED_FILES: tuple[Path, ...] = (
-        TOOLS_DIR / "evo_eval" / "__init__.py",
-        TOOLS_DIR / "evo_eval" / "models.py",
-        TOOLS_DIR / "evo_eval" / "scoring.py",
-        TOOLS_DIR / "evo_eval" / "cli.py",
-        TOOLS_DIR / "evo_eval" / "win_worker" / "constants.py",
-        TOOLS_DIR / "evo_eval" / "win_worker" / "loader.py",
-        TOOLS_DIR / "evo_eval" / "win_worker" / "adapter.py",
-        TOOLS_DIR / "evo_eval" / "win_worker" / "run_nonsummary.py",
-        TOOLS_DIR / "evo_eval" / "win_worker" / "run_summary.py",
-        TOOLS_DIR / "evo_eval" / "win_worker" / "latency_worker.py",
-        TOOLS_DIR / "evo_eval" / "win_worker" / "run_latency.py",
+        _PKG_PARENT / "evo_eval" / "models.py",
+        _PKG_PARENT / "evo_eval" / "scoring.py",
+        _PKG_PARENT / "evo_eval" / "win_worker" / "constants.py",
+        _PKG_PARENT / "evo_eval" / "win_worker" / "loader.py",
+        _PKG_PARENT / "evo_eval" / "win_worker" / "adapter.py",
+        _PKG_PARENT / "evo_eval" / "win_worker" / "run_nonsummary.py",
+        _PKG_PARENT / "evo_eval" / "win_worker" / "run_summary.py",
+        _PKG_PARENT / "evo_eval" / "win_worker" / "latency_worker.py",
+        _PKG_PARENT / "evo_eval" / "win_worker" / "run_latency.py",
         Path(__file__).resolve(),
     )
 
@@ -854,20 +1145,20 @@ class TestStaticHygieneAndCleanImports(unittest.TestCase):
                 self.assertEqual(unused_vars, [], f"Unused locals in {fpath.name}:{node.name}: {unused_vars}")
 
     def test_clean_import_without_cv2_or_pil_and_without_stdout_hijack(self):
-        """All owned modules import cleanly when cv2 and PIL are blocked, and latency_worker does not hijack stdout."""
+        """All Layer-1 modules import cleanly when cv2 and PIL are blocked, and latency_worker does not hijack stdout."""
         script = (
-            "import sys\n"
-            "sys.modules['cv2'] = None\n"
-            "sys.modules['PIL'] = None\n"
-            "from evo_eval import cli, models, scoring\n"
-            "from evo_eval.win_worker import constants, loader, adapter, run_nonsummary, run_summary, latency_worker, run_latency\n"
-            "assert cli and models and scoring and constants and loader and adapter\n"
-            "assert run_nonsummary and run_summary and latency_worker and run_latency\n"
-            "print('CLEAN_IMPORT_OK')\n"
+            f"import sys\n"
+            f"sys.path.insert(0, {str(_PKG_PARENT)!r})\n"
+            f"sys.modules['cv2'] = None\n"
+            f"sys.modules['PIL'] = None\n"
+            f"from evo_eval import models, scoring\n"
+            f"from evo_eval.win_worker import constants, loader, adapter, run_nonsummary, run_summary, latency_worker, run_latency\n"
+            f"assert models and scoring and constants and loader and adapter and run_nonsummary and run_summary and latency_worker and run_latency\n"
+            f"print('CLEAN_IMPORT_OK')\n"
         )
         proc = subprocess.run(
             [sys.executable, "-c", script],
-            cwd=str(TOOLS_DIR),
+            cwd=str(_PKG_PARENT),
             capture_output=True,
             text=True,
             timeout=30,
@@ -886,13 +1177,13 @@ class TestStaticHygieneAndCleanImports(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             flat = Path(td)
             sources = [
-                TOOLS_DIR / "evo_eval" / "win_worker" / "constants.py",
-                TOOLS_DIR / "evo_eval" / "win_worker" / "loader.py",
-                TOOLS_DIR / "evo_eval" / "win_worker" / "adapter.py",
-                TOOLS_DIR / "evo_eval" / "win_worker" / "run_nonsummary.py",
-                TOOLS_DIR / "evo_eval" / "win_worker" / "run_summary.py",
-                TOOLS_DIR / "evo_eval" / "win_worker" / "latency_worker.py",
-                TOOLS_DIR / "evo_eval" / "win_worker" / "run_latency.py",
+                _PKG_PARENT / "evo_eval" / "win_worker" / "constants.py",
+                _PKG_PARENT / "evo_eval" / "win_worker" / "loader.py",
+                _PKG_PARENT / "evo_eval" / "win_worker" / "adapter.py",
+                _PKG_PARENT / "evo_eval" / "win_worker" / "run_nonsummary.py",
+                _PKG_PARENT / "evo_eval" / "win_worker" / "run_summary.py",
+                _PKG_PARENT / "evo_eval" / "win_worker" / "latency_worker.py",
+                _PKG_PARENT / "evo_eval" / "win_worker" / "run_latency.py",
             ]
             for src in sources:
                 shutil.copy2(src, flat / src.name)
@@ -902,7 +1193,6 @@ class TestStaticHygieneAndCleanImports(unittest.TestCase):
                 "sys.modules['cv2'] = None\n"
                 "sys.modules['PIL'] = None\n"
                 "import constants, loader, adapter, run_nonsummary, run_summary, latency_worker, run_latency\n"
-                "assert constants and loader and adapter and run_nonsummary and run_summary and latency_worker and run_latency\n"
                 "print('FLAT_OK')\n"
             )
             proc = subprocess.run(
@@ -917,5 +1207,11 @@ class TestStaticHygieneAndCleanImports(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "FLAT_OK")
 
 
+def main() -> bool:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return result.wasSuccessful()
+
+
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(0 if main() else 1)

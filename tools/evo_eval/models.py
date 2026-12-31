@@ -93,12 +93,17 @@ class DatasetPaths:
     @classmethod
     def from_archive_root(cls, archive_root: Path) -> "DatasetPaths":
         root = archive_root.expanduser()
+        latency_candidates = (
+            root / "latency_main_ids.json",
+            root / "non-summary-090b2-eval" / "bench-090b2" / "scripts" / "latency_main_ids.json",
+        )
+        latency_main_ids = next((p for p in latency_candidates if p.is_file()), latency_candidates[0])
         return cls(
             archive_root=root,
             nonsummary_root=root / "non-summary-v2-20261230-2146",
             summary_gt=root / "v3-finegrained" / "gt_v3_finegrained.json",
             summary_images=root / "summary-20261228-2058",
-            latency_main_ids=root / "non-summary-090b2-eval" / "bench-090b2" / "scripts" / "latency_main_ids.json",
+            latency_main_ids=latency_main_ids,
         )
 
     @property

@@ -348,7 +348,7 @@ def _observe_hud_icon_rois(
     row_shown = False
     try:
         icons_raw = hud_inst._kp_icons(snip, kp_cfg)
-        row_shown = ("kills" in icons_raw) or ("assists" in icons_raw)
+        row_shown = bool(icons_raw and any(k in icons_raw for k in kp_row_names))
         kp_area = kp_cfg["area"]
         for k in kp_row_names:
             icons_obs[k] = {"accepted": k in icons_raw, "score": None, "box": None}
@@ -384,6 +384,17 @@ def _observe_hud_icon_rois(
     return icons_obs, icons_raw, row_shown
 
 
+def _resolve_extract_hud_field_crops(handle: Any) -> Any:
+    """Resolve `extract_hud_field_crops`: prefer `replay_crops` over legacy `replay_analysis`."""
+    modules = getattr(handle, "modules", {}) or {}
+    for mod_name in ("replay_crops", "replay_analysis"):
+        mod = modules.get(mod_name)
+        fn = getattr(mod, "extract_hud_field_crops", None) if mod is not None else None
+        if callable(fn):
+            return fn
+    return None
+
+
 def run_hud_crnn_runtime(
     handle: Any,
     hud_inst: Any,
@@ -395,9 +406,12 @@ def run_hud_crnn_runtime(
 ) -> tuple[dict[str, Any], tuple[int, int]]:
     """Run CRNN-first HUD recognition; returns `(vals_or_trace, (v2_hits, v2_fallbacks))`."""
     crnn_rt_eng = handle.capabilities.get("crnn_rt_engine")
-    replay_analysis = handle.modules.get("replay_analysis")
-    if crnn_rt_eng is None or replay_analysis is None:
-        raise RuntimeError(f"crnn_mode={handle.crnn_mode!r} requires both crnn_runtime inferencer and replay_analysis.")
+    extract_crops_fn = _resolve_extract_hud_field_crops(handle)
+    if crnn_rt_eng is None or extract_crops_fn is None:
+        raise RuntimeError(
+            f"crnn_mode={handle.crnn_mode!r} requires both crnn_runtime inferencer and "
+            "extract_hud_field_crops (from replay_crops or replay_analysis)."
+        )
 
     hud_mod = handle.hud
     top = hud_inst.cfg["top_right"]
@@ -412,7 +426,7 @@ def run_hud_crnn_runtime(
         "damage": top["damage"]["range"],
     }
 
-    field_crops = replay_analysis.extract_hud_field_crops(hud_inst, snip)
+    field_crops = extract_crops_fn(hud_inst, snip)
     crop_keys = [k for k in HUD_KEYS if k in field_crops and field_crops[k] is not None and field_crops[k].size > 0]
     decs_map = (
         dict(zip(crop_keys, crnn_rt_eng.infer_crops([field_crops[k] for k in crop_keys], fields=crop_keys, width=128)))
@@ -466,7 +480,7 @@ def run_hud_crnn_runtime(
     if fusion and missing:
         if icons_raw is None and any(k in kp_row_names for k in missing):
             icons_raw = hud_inst._kp_icons(snip, kp_cfg)
-            row_shown = bool(icons_raw and ("kills" in icons_raw or "assists" in icons_raw))
+            row_shown = bool(icons_raw and any(k in icons_raw for k in kp_row_names))
         for k in missing:
             c_k0 = lazy_eng.calls if collect_trace else 0
             val: int | None = None
@@ -795,7 +809,7 @@ def patch_summary_crnn(
     def _wrapped_read_field(
         engine: Any, img: Any, name: str, spec: dict[str, Any], cfg: dict[str, Any],
         save_crops: bool = False, memo: Any = None, roi_overrides: Any = None,
-        *, pixel_roi: Any = None, strict: bool = False,
+        *extra_args: Any, pixel_roi: Any = None, strict: bool = False, **extra_kwargs: Any,
     ) -> dict[str, Any]:
         cfg_fields = cfg.get("fields", {})
         dx = (int(spec["roi"][0]) - int(cfg_fields[name]["roi"][0])) if (name in cfg_fields and "roi" in spec and "roi" in cfg_fields[name]) else 0
@@ -836,8 +850,8 @@ def patch_summary_crnn(
                 out = {
                     "name": name, "label": spec["label"], "value": None,
                     "raw": getattr(dec, "text", "") if dec is not None else "",
-                    "score": float(getattr(dec, "confidence", 0.0)) if dec is not None else 0.0,
-                    "ms": ms, "status": "empty",
+                    "score": float(getattr(dec, "confidence", 0.0)) if dec is not None else None,
+                    "ms": ms, "status": "not_found",
                 }
                 if tracing and rec is not None and trace_log is not None:
                     rec.update(total_ms=round(ms, 3), final_out=out)
@@ -850,9 +864,11 @@ def patch_summary_crnn(
             native_v2_event.clear()
         t1 = time.perf_counter() if tracing else 0.0
         call_args: list[Any] = [engine, img, name, spec, cfg, save_crops, memo]
-        if has_roi_ov:
+        if has_roi_ov or extra_args:
             call_args.append(roi_overrides)
-        call_kw: dict[str, Any] = {}
+        if extra_args:
+            call_args.extend(extra_args)
+        call_kw: dict[str, Any] = dict(extra_kwargs)
         if has_px_roi and pixel_roi is not None:
             call_kw["pixel_roi"] = pixel_roi
         if has_strict and strict:

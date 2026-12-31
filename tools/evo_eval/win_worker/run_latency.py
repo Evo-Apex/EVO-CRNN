@@ -142,12 +142,18 @@ def summarize_arm_rounds(label: str, rounds_data: list[dict[str, Any]], all_ms: 
     }
 
 
+def _worker_env() -> dict[str, str]:
+    """Ensure spawned Windows worker uses UTF-8 stdio even on Chinese cp936 consoles."""
+    return {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+
+
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
 
     ap = argparse.ArgumentParser(description="Run alternating two-version latency benchmark on Windows.")
     ap.add_argument("--base-spec-json", required=True)
@@ -192,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
-                text=True, encoding="utf-8", bufsize=1,
+                text=True, encoding="utf-8", bufsize=1, env=_worker_env(),
             )
             workers[arm_key] = proc
             line = _readline_with_timeout(proc, STARTUP_TIMEOUT_S)

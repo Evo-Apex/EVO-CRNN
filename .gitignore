@@ -89,3 +89,11 @@ release/看直播封面/
 *.p12
 node_modules/
 cos.json
+
+# ===== 端到端离线评测数据、权重与输出（绝不提交）=====
+eval_datasets/
+eval_out/
+evo-eval.local.json
+*.local.json
+models/evo_crnn/
+*.onnx

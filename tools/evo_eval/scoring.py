@@ -279,6 +279,7 @@ def score_main_rows(
                     "v2_valid_prob": v2_dec.get("valid_prob"), "v2_grammar_ok": v2_dec.get("grammar_ok"),
                     "v2_rejected": v2_dec.get("rejected"), "fallback_entered": bool(meta.get("fallback_entered")),
                     "has_per_field_rapid": is_dict and ("rapid_called" in raw_fo),
+                    "has_per_field_v2": ("v2_accepted" in meta) or ("v2_called" in meta),
                     "frame_rapid_calls": frame_rapid_calls, "frame_v2_hits": frame_v2_hits,
                     "rapid_called": bool(raw_fo.get("rapid_called")) if is_dict else False,
                     "rapid_raw": "".join(raw_fo.get("rapid_raw") or []) if is_dict else "",
@@ -308,14 +309,22 @@ def summarize_main(rows: list[dict[str, Any]], metric: str = "res") -> dict[str,
     fed = [r for r in vis if r["fed"]]
     all_ok_frames = len(has - bad)
 
-    rapid_calls = (
-        sum(1 for r in rows if r["rapid_called"])
-        if any(r.get("has_per_field_rapid") for r in rows)
-        else _sum_per_frame_counter(rows, "frame_rapid_calls")
-    )
-    v2_accepted = sum(1 for r in rows if r["v2_accepted"])
-    if v2_accepted == 0 and any(r.get("frame_v2_hits") for r in rows):
+    is_full_hud_slice = len({r["key"] for r in rows}) == len(HUD_KEYS)
+    per_field_rapid = sum(1 for r in rows if r["rapid_called"])
+    if any(r.get("has_per_field_rapid") for r in rows):
+        rapid_calls = per_field_rapid
+    elif is_full_hud_slice:
+        rapid_calls = _sum_per_frame_counter(rows, "frame_rapid_calls")
+    else:
+        rapid_calls = per_field_rapid
+
+    per_field_v2 = sum(1 for r in rows if r["v2_accepted"])
+    if any(r.get("has_per_field_v2") for r in rows):
+        v2_accepted = per_field_v2
+    elif per_field_v2 == 0 and is_full_hud_slice and any(r.get("frame_v2_hits") for r in rows):
         v2_accepted = _sum_per_frame_counter(rows, "frame_v2_hits")
+    else:
+        v2_accepted = per_field_v2
 
     return {
         "n_frames": len({r["sid"] for r in rows}), "frames_with_present": len(has),
@@ -771,7 +780,7 @@ def score_other(
         "admission": {k: dict(v) for k, v in sorted(admission.items())},
         "pack_confusion": {k: dict(v) for k, v in sorted(pack_conf.items())},
         "risk_summary": dict(risk), "non_self_admitted_ids": non_self_admitted_ids,
-        "side_fields": side_summary, "side_rows": side_rows,
+        "side_fields": side_summary, "side_rows": side_rows, "extra_rows": extra_rows,
         "extra_in_match": {"direct": summarize_main(extra_rows, "res"), "routed": summarize_main(extra_rows, "res_routed")},
     }
 
@@ -818,7 +827,20 @@ def diff_other_scores(
         for xb, xc in ((m_base[kp], m_cand[kp]),)
         if (xb["direct"], xb["routed"], xb["value"]) != (xc["direct"], xc["routed"], xc["value"])
     ]
-    return {"scene_diffs": scene_diffs, "side_diffs": side_diffs}
+    eb_map = {(x["sid"], x["key"]): x for x in base_other.get("extra_rows", [])}
+    ec_map = {(x["sid"], x["key"]): x for x in cand_other.get("extra_rows", [])}
+    extra_in_match_diffs = [
+        {
+            "diff_scope": "extra_in_match", "sid": xc["sid"], "mode": mode, "scene": "in_match",
+            "key": xc["key"], "lang": xc.get("lang") or "", "gt": xc["gt_val"],
+            "base_val": xb["val"], "base_status": f"{xb['res']}/{xb['res_routed']}",
+            "cand_val": xc["val"], "cand_status": f"{xc['res']}/{xc['res_routed']}",
+        }
+        for kp in sorted(set(eb_map) & set(ec_map))
+        for xb, xc in ((eb_map[kp], ec_map[kp]),)
+        if (xb["res"], xb["res_routed"], xb["val"]) != (xc["res"], xc["res_routed"], xc["val"])
+    ]
+    return {"scene_diffs": scene_diffs, "side_diffs": side_diffs, "extra_in_match_diffs": extra_in_match_diffs}
 
 
 # ---------------------------------------------------------------------------
@@ -915,6 +937,7 @@ def score_summary_v3(
         first_row = next(iter(frame_rows.values()))
         page_det = first_row["page_detected"] if "page_detected" in first_row else first_row.get("entry_page", "")
         mode_val = first_row["evo_mode"] if "evo_mode" in first_row else first_row.get("mode", "")
+        has_evo_lang = "evo_lang" in first_row
         evo_lang = first_row.get("evo_lang", "")
         has_champ = "evo_champion" in first_row and first_row["evo_champion"] != ""
         evo_champ = _parse_bool(first_row["evo_champion"]) if has_champ else None
@@ -923,7 +946,8 @@ def score_summary_v3(
             entry_from_csv["summary_total"] += 1
             if page_det == "summary":
                 entry_from_csv["summary_entered"] += 1
-                entry_from_csv["lang_ok"] += int(bool(evo_lang) and evo_lang == rg.get("true_lang"))
+                if has_evo_lang:
+                    entry_from_csv["lang_ok"] += int(bool(evo_lang) and evo_lang == rg.get("true_lang"))
                 if rg.get("true_champion") and evo_champ is not None:
                     entry_from_csv["champ_total"] += 1
                     entry_from_csv["champ_ok"] += int(evo_champ)
@@ -1176,8 +1200,10 @@ def audit_runtime_parity(
     *,
     base_label: str = "base",
     cand_label: str = "cand",
+    base_suite_runtimes: dict[str, dict[str, Any]] | None = None,
+    cand_suite_runtimes: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Audit runtime parity across both versions and flag every fairness/provenance issue."""
+    """Audit runtime parity across both versions and all present suites, flagging every fairness/provenance issue."""
     b, c = dict(base_rt or {}), dict(cand_rt or {})
     findings: list[dict[str, Any]] = []
 
@@ -1196,28 +1222,133 @@ def audit_runtime_parity(
     elif bt != 1 or ct != 1:
         add("cv_threads", "critical", f"OpenCV 线程数未锁定为 1（{base_label}={bt}, {cand_label}={ct}），多线程调度会导致耗时不可比。", bt, ct)
 
-    for key, label, getter in (
+    version_specs = (
         ("python", "Python 版本", lambda d: str(d.get("python") or "")),
         ("cv2", "OpenCV 版本", lambda d: str(d.get("cv2") or "")),
         ("onnxruntime", "ONNXRuntime 版本", _extract_ort_version),
         ("numpy", "NumPy 版本", lambda d: str(d.get("numpy") or "")),
-    ):
+    )
+    primary_ver: dict[str, tuple[str, str]] = {}
+    for key, label, getter in version_specs:
         bv, cv = getter(b), getter(c)
-        if bv and cv and bv != cv:
-            add(f"version_{key}", "warning", f"{label}不一致：{base_label}={bv} vs {cand_label}={cv}。", bv, cv)
+        primary_ver[key] = (bv, cv)
+        if (bv or cv) and bv != cv:
+            if bool(bv) != bool(cv):
+                add(f"version_{key}", "warning", f"{label}仅单侧有记录：{base_label}={bv or '缺失'} vs {cand_label}={cv or '缺失'}，无法确认依赖一致。", bv or None, cv or None)
+            else:
+                add(f"version_{key}", "warning", f"{label}不一致：{base_label}={bv} vs {cand_label}={cv}。", bv, cv)
 
-    for key, label in (("platform", "操作系统"), ("processor", "CPU 处理器")):
+    host_specs = (("platform", "操作系统"), ("processor", "CPU 处理器"))
+    primary_host: dict[str, tuple[str, str]] = {}
+    for key, label in host_specs:
         bv, cv = str(b.get(key) or ""), str(c.get(key) or "")
-        if bv and cv and bv != cv:
-            add(f"host_{key}", "warning", f"{label}不一致：{base_label}={bv} vs {cand_label}={cv}（跨机耗时不可直接比较）。", bv, cv)
+        primary_host[key] = (bv, cv)
+        if (bv or cv) and bv != cv:
+            if bool(bv) != bool(cv):
+                add(f"host_{key}", "warning", f"{label}仅单侧有记录：{base_label}={bv or '缺失'} vs {cand_label}={cv or '缺失'}（无法确认同机运行）。", bv or None, cv or None)
+            else:
+                add(f"host_{key}", "warning", f"{label}不一致：{base_label}={bv} vs {cand_label}={cv}（跨机耗时不可直接比较）。", bv, cv)
 
     bm, cm = _infer_effective_crnn_mode(b), _infer_effective_crnn_mode(c)
-    if bm != cm and "unknown" not in (bm, cm):
+    if bm != cm:
         is_fusion_asym = any(m in ("crnn_fusion", "crnn_only") for m in (bm, cm))
-        note = "注意：crnn_fusion/crnn_only 由评测框架注入小模型，不等同于未改造的原生 live 主链路。" if is_fusion_asym else ""
-        add("effective_crnn_mode", "warning" if is_fusion_asym else "info", f"CRNN 执行模式不同：{base_label}={bm} vs {cand_label}={cm}。{note}", bm, cm)
+        has_unknown = "unknown" in (bm, cm)
+        sev = "warning" if (is_fusion_asym or has_unknown) else "info"
+        note = (
+            "注意：至少一侧 CRNN 执行模式未知 (unknown)，无法确认两侧口径一致。"
+            if has_unknown
+            else ("注意：crnn_fusion/crnn_only 由评测框架注入小模型，不等同于未改造的原生 live 主链路。" if is_fusion_asym else "")
+        )
+        add("effective_crnn_mode", sev, f"CRNN 执行模式不同：{base_label}={bm} vs {cand_label}={cm}。{note}", bm, cm)
     elif bm in ("crnn_fusion", "crnn_only"):
         add("effective_crnn_mode", "info", f"两侧均运行于评测注入模式 ({bm})。", bm, cm)
+
+    # Intra-arm cross-suite drift audit (nonsummary / summary / latency)
+    b_suites = dict(base_suite_runtimes or {})
+    c_suites = dict(cand_suite_runtimes or {})
+    for arm_key, arm_lbl, s_map, primary_rt in (
+        ("base", base_label, b_suites, b),
+        ("cand", cand_label, c_suites, c),
+    ):
+        for sname, srt in sorted(s_map.items()):
+            st_thr = srt.get("cv_threads")
+            if st_thr is not None and st_thr != 1 and st_thr != primary_rt.get("cv_threads"):
+                add(
+                    f"suite_{sname}_{arm_key}_cv_threads",
+                    "critical",
+                    f"{arm_lbl} 套件 {sname} 的 OpenCV 线程数未锁定为 1（cv_threads={st_thr}）。",
+                    st_thr if arm_key == "base" else None,
+                    st_thr if arm_key == "cand" else None,
+                )
+        if len(s_map) < 2:
+            continue
+        hashes_by_suite = {sn: rt["rapidocr_model_hashes"] for sn, rt in sorted(s_map.items()) if rt.get("rapidocr_model_hashes")}
+        if len(hashes_by_suite) >= 2:
+            first_h = next(iter(hashes_by_suite.values()))
+            if any(h != first_h for h in hashes_by_suite.values()):
+                add(
+                    f"intra_arm_drift_{arm_key}_rapidocr_model_hashes",
+                    "critical",
+                    f"{arm_lbl} 内部跨套件 RapidOCR 模型哈希漂移（{', '.join(hashes_by_suite)}）！",
+                    hashes_by_suite if arm_key == "base" else None,
+                    hashes_by_suite if arm_key == "cand" else None,
+                )
+        threads_by_suite = {sn: rt["cv_threads"] for sn, rt in sorted(s_map.items()) if rt.get("cv_threads") is not None}
+        if len(threads_by_suite) >= 2 and len(set(threads_by_suite.values())) > 1:
+            add(
+                f"intra_arm_drift_{arm_key}_cv_threads",
+                "critical",
+                f"{arm_lbl} 内部跨套件 cv_threads 漂移：{threads_by_suite}。",
+                threads_by_suite if arm_key == "base" else None,
+                threads_by_suite if arm_key == "cand" else None,
+            )
+        def _known_crnn_mode(d: dict[str, Any]) -> str:
+            m = _infer_effective_crnn_mode(d)
+            return "" if m == "unknown" else m
+
+        for fkey, flbl, getter, sev in (
+            ("git_sha", "Git SHA", lambda d: str(d.get("git_sha") or ""), "critical"),
+            ("exe_sha256", "EXE SHA-256", lambda d: str(d.get("exe_sha256") or ""), "critical"),
+            ("crnn_model_sha256", "CRNN 权重 SHA-256", _extract_crnn_sha, "critical"),
+            ("effective_crnn_mode", "CRNN 执行模式", _known_crnn_mode, "warning"),
+            ("python", "Python 版本", lambda d: str(d.get("python") or ""), "warning"),
+            ("cv2", "OpenCV 版本", lambda d: str(d.get("cv2") or ""), "warning"),
+            ("onnxruntime", "ONNXRuntime 版本", _extract_ort_version, "warning"),
+            ("numpy", "NumPy 版本", lambda d: str(d.get("numpy") or ""), "warning"),
+            ("platform", "操作系统", lambda d: str(d.get("platform") or ""), "warning"),
+            ("processor", "CPU 处理器", lambda d: str(d.get("processor") or ""), "warning"),
+        ):
+            vals_by_suite = {sn: v for sn, rt in sorted(s_map.items()) if (v := getter(rt))}
+            if len(vals_by_suite) >= 2 and len(set(vals_by_suite.values())) > 1:
+                add(
+                    f"intra_arm_drift_{arm_key}_{fkey}",
+                    sev,
+                    f"{arm_lbl} 内部跨套件 {flbl} 漂移：{vals_by_suite}。",
+                    vals_by_suite if arm_key == "base" else None,
+                    vals_by_suite if arm_key == "cand" else None,
+                )
+
+    # Cross-arm per-suite audit for suites beyond the primary runtime
+    for sname in sorted(set(b_suites) & set(c_suites)):
+        sb, sc = b_suites[sname], c_suites[sname]
+        sbh, sch = sb.get("rapidocr_model_hashes") or {}, sc.get("rapidocr_model_hashes") or {}
+        if sbh and sch and sbh != sch and (sbh, sch) != (bh, ch):
+            add(f"suite_{sname}_rapidocr_model_hashes", "critical", f"套件 {sname} 的 RapidOCR 模型哈希不一致（{base_label} vs {cand_label}）！", sbh, sch)
+        sbt, sct = sb.get("cv_threads"), sc.get("cv_threads")
+        if ((sbt is not None and sbt != 1) or (sct is not None and sct != 1)) and (sbt, sct) != (bt, ct):
+            add(f"suite_{sname}_cv_threads", "critical", f"套件 {sname} 的 OpenCV 线程数未锁定为 1（{base_label}={sbt}, {cand_label}={sct}）。", sbt, sct)
+        for key, label, getter in version_specs:
+            sbv, scv = getter(sb), getter(sc)
+            if (sbv or scv) and sbv != scv and (sbv, scv) != primary_ver[key]:
+                add(f"suite_{sname}_version_{key}", "warning", f"套件 {sname} 的 {label} 不一致：{base_label}={sbv or '缺失'} vs {cand_label}={scv or '缺失'}。", sbv or None, scv or None)
+        for key, label in host_specs:
+            sbv, scv = str(sb.get(key) or ""), str(sc.get(key) or "")
+            if (sbv or scv) and sbv != scv and (sbv, scv) != primary_host[key]:
+                add(f"suite_{sname}_host_{key}", "warning", f"套件 {sname} 的 {label} 不一致：{base_label}={sbv or '缺失'} vs {cand_label}={scv or '缺失'}。", sbv or None, scv or None)
+        sbm, scm = _infer_effective_crnn_mode(sb), _infer_effective_crnn_mode(sc)
+        if sbm != scm and (sbm, scm) != (bm, cm):
+            s_sev = "warning" if (any(m in ("crnn_fusion", "crnn_only") for m in (sbm, scm)) or "unknown" in (sbm, scm)) else "info"
+            add(f"suite_{sname}_effective_crnn_mode", s_sev, f"套件 {sname} 的 CRNN 执行模式不同：{base_label}={sbm} vs {cand_label}={scm}。", sbm, scm)
 
     has_critical = any(f["severity"] == "critical" for f in findings)
     has_warning = any(f["severity"] in ("critical", "warning") for f in findings)
@@ -1308,6 +1439,12 @@ def compare_latency(
         ]
         same_admitted = all(adm_checks) if adm_checks else True
 
+        has_multi_rounds = (
+            base_rounds is not None
+            and cand_rounds is not None
+            and base_rounds >= 2
+            and cand_rounds >= 2
+        )
         reasons: list[str] = []
         if not same_run:
             reasons.append("cross_run")
@@ -1317,13 +1454,15 @@ def compare_latency(
             reasons.append(f"unequal_n_per_round(base={base_n},cand={cand_n})")
         if not same_rounds:
             reasons.append(f"unequal_rounds(base={base_rounds},cand={cand_rounds})")
+        if (base_rounds is not None and base_rounds < 2) or (cand_rounds is not None and cand_rounds < 2):
+            reasons.append("single_round_no_spread")
         if not same_admitted:
             reasons.append(f"unequal_admitted(base={b_adm_r if b_adm_r is not None else b_adm_t},cand={c_adm_r if c_adm_r is not None else c_adm_t})")
         if delta_p50_ms is None:
             reasons.append("missing_p50_ms")
 
         comparable = same_run and errors_ok and same_n and same_rounds and same_admitted and (delta_p50_ms is not None)
-        interpretable = comparable and (delta_p50_ms is not None and abs(delta_p50_ms) > max_spread_ms)
+        interpretable = comparable and has_multi_rounds and (delta_p50_ms is not None and abs(delta_p50_ms) > max_spread_ms)
         if not interpretable:
             uninterpretable.append(suite)
 
@@ -1381,8 +1520,10 @@ def _compare_main_mode_signal(
     c: dict[str, Any],
     improvements: list[str],
     regressions: list[str],
+    diff_res: dict[str, Any] | None = None,
 ) -> None:
     wrong_delta = c["wrong"] - b["wrong"]
+    false_delta = int(c.get("false") or 0) - int(b.get("false") or 0)
     if c["present"] == b["present"] and c["present"] > 0:
         acc_cmp: float = c["correct"] - b["correct"]
     elif c["acc"] is not None and b["acc"] is not None:
@@ -1390,11 +1531,26 @@ def _compare_main_mode_signal(
     else:
         acc_cmp = 0.0
 
+    reg_counts = (diff_res or {}).get("regression_counts") or {}
+    new_wrong_val = int(reg_counts.get("NEW_WRONG_VAL") or 0)
+    miss_to_wrong = int(reg_counts.get("MISS_TO_WRONG") or 0)
+    new_blank_halluc = int(reg_counts.get("NEW_BLANK_HALLUC") or 0)
+    paired_unsafe_new = new_wrong_val + miss_to_wrong + new_blank_halluc
+
     msg = f"{label}: {_fmt_pct(b['acc'])} (wrong={b['wrong']}) -> {_fmt_pct(c['acc'])} (wrong={c['wrong']})"
-    if (wrong_delta < 0 and acc_cmp >= 0) or (wrong_delta == 0 and acc_cmp > 0):
+    if (wrong_delta < 0 and acc_cmp >= 0) or (wrong_delta == 0 and acc_cmp > 0) or (false_delta < 0 and wrong_delta <= 0 and acc_cmp >= 0):
         improvements.append(msg)
-    if wrong_delta > 0 or acc_cmp < 0:
-        regressions.append(msg)
+    if wrong_delta > 0 or acc_cmp < 0 or false_delta > 0 or paired_unsafe_new > 0:
+        reg_parts: list[str] = []
+        if new_wrong_val:
+            reg_parts.append(f"NEW_WRONG_VAL={new_wrong_val}")
+        if miss_to_wrong:
+            reg_parts.append(f"MISS_TO_WRONG={miss_to_wrong}")
+        if new_blank_halluc:
+            reg_parts.append(f"NEW_BLANK_HALLUC={new_blank_halluc}")
+        if false_delta > 0:
+            reg_parts.append(f"blank_false={b.get('false', 0)}->{c.get('false', 0)}")
+        regressions.append(f"{msg} [{', '.join(reg_parts)}]" if reg_parts else msg)
 
 
 def _build_verdict(analysis: dict[str, Any]) -> dict[str, Any]:
@@ -1421,7 +1577,7 @@ def _build_verdict(analysis: dict[str, Any]) -> dict[str, Any]:
             continue
         b, c = m["base"]["direct"], m["cand"]["direct"]
         if m["diff"].get("coverage_valid", True):
-            _compare_main_mode_signal(sig_label, b, c, improvements, regressions)
+            _compare_main_mode_signal(sig_label, b, c, improvements, regressions, diff_res=m["diff"])
         ci_txt = ""
         if include_ci:
             boot = m["bootstrap"]["direct"]
@@ -1475,7 +1631,19 @@ def _build_verdict(analysis: dict[str, Any]) -> dict[str, Any]:
             sname = "main_hud_fixed" if "main_hud_fixed" in lat_suites else next(iter(lat_suites))
             sd = lat_suites[sname]
             prefix = "同机延迟" if lat.get("same_run") else "跨跑次延迟"
-            tag = f" [不可比: {', '.join(sd['non_comparable_reasons'])}]" if not sd["comparable"] else ("" if sd["interpretable"] else " [差异在轮间噪声范围内]")
+            tag = (
+                f" [不可比: {', '.join(sd['non_comparable_reasons'])}]"
+                if not sd["comparable"]
+                else (
+                    ""
+                    if sd["interpretable"]
+                    else (
+                        " [单轮无极差，不可解释]"
+                        if "single_round_no_spread" in sd["non_comparable_reasons"]
+                        else " [差异在轮间噪声范围内]"
+                    )
+                )
+            )
             sp_s = f"（{sd['speedup_x']:.2f}×）" if sd.get("speedup_x") else ""
             bullets.append(f"{prefix}（{sname}）：{_fmt_ms(sd['base_p50_ms'])} → {_fmt_ms(sd['cand_p50_ms'])}{sp_s}{tag}")
 
@@ -1497,6 +1665,24 @@ def _build_verdict(analysis: dict[str, Any]) -> dict[str, Any]:
         "status": status, "headline": headline, "bullets": bullets,
         "improvements": improvements, "regressions": regressions, "invalid_reasons": invalid_reasons,
     }
+
+
+def _collect_arm_suite_runtimes(
+    nonsummary: dict[str, Any] | None,
+    summary: dict[str, Any] | None,
+    latency: dict[str, Any] | None,
+    lat_key: str,
+) -> dict[str, dict[str, Any]]:
+    suites: dict[str, dict[str, Any]] = {}
+    if nonsummary is not None and nonsummary.get("runtime"):
+        suites["nonsummary"] = dict(nonsummary["runtime"])
+    if summary is not None and summary.get("runtime"):
+        suites["summary"] = dict(summary["runtime"])
+    if latency is not None:
+        lat_rt = _extract_runtime_from_latency(latency, lat_key)
+        if lat_rt:
+            suites["latency"] = lat_rt
+    return suites
 
 
 def _resolve_arm_runtime(
@@ -1550,6 +1736,8 @@ def compare_two_versions(
     eff_base_rt = _resolve_arm_runtime(base_runtime, base_nonsummary, base_summary, latency_data, latency_base_key)
     cand_lat_src = cand_latency_data if cand_latency_data is not None else latency_data
     eff_cand_rt = _resolve_arm_runtime(cand_runtime, cand_nonsummary, cand_summary, cand_lat_src, latency_cand_key)
+    base_suite_rts = _collect_arm_suite_runtimes(base_nonsummary, base_summary, latency_data, latency_base_key)
+    cand_suite_rts = _collect_arm_suite_runtimes(cand_nonsummary, cand_summary, cand_lat_src, latency_cand_key)
 
     suites_present: list[str] = []
     coverage_issues: list[str] = []
@@ -1559,7 +1747,14 @@ def compare_two_versions(
             "coverage_valid": True, "coverage_issues": coverage_issues,
             "summary_dataset_version": summary_dataset_version,
         },
-        "runtime_parity": audit_runtime_parity(eff_base_rt, eff_cand_rt, base_label=base_label, cand_label=cand_label),
+        "runtime_parity": audit_runtime_parity(
+            eff_base_rt,
+            eff_cand_rt,
+            base_label=base_label,
+            cand_label=cand_label,
+            base_suite_runtimes=base_suite_rts,
+            cand_suite_runtimes=cand_suite_rts,
+        ),
         "nonsummary": None, "summary_v3": None, "latency": None,
     }
 
@@ -1652,8 +1847,8 @@ def compare_two_versions(
                 if b_ev != c_ev:
                     coverage_issues.append(f"nonsummary.other.{mode}: sid mismatch (missing_in_base={len(c_ev - b_ev)}, missing_in_cand={len(b_ev - c_ev)})")
                 ns_out["other"][mode] = {
-                    "base": {k: v for k, v in ob.items() if k != "side_rows"},
-                    "cand": {k: v for k, v in oc.items() if k != "side_rows"},
+                    "base": {k: v for k, v in ob.items() if k not in ("side_rows", "extra_rows")},
+                    "cand": {k: v for k, v in oc.items() if k not in ("side_rows", "extra_rows")},
                     "diffs": diff_other_scores(gt_other, b_o, c_o, ob, oc, mode),
                 }
 
@@ -1811,7 +2006,15 @@ def render_diff_markdown(analysis: dict[str, Any]) -> str:
         lines.extend(["", lat_heading, "", f"| 套件 | {base_lbl} P50 | {cand_lbl} P50 | Δ P50 | 倍率 | 最大轮间极差 | 可解释 | RapidOCR 调用 |", "|---|---:|---:|---:|---:|---:|:---:|---:|"])
         for sname, sd in lat["suites"].items():
             sp_s = f"{sd['speedup_x']:.2f}×" if sd.get("speedup_x") else "—"
-            interp_s = f"⚠️ 不可比 ({', '.join(sd['non_comparable_reasons'])})" if not sd["comparable"] else ("⚠️ 噪声内" if not sd["interpretable"] else "✅")
+            interp_s = (
+                f"⚠️ 不可比 ({', '.join(sd['non_comparable_reasons'])})"
+                if not sd["comparable"]
+                else (
+                    "⚠️ 单轮无极差"
+                    if (not sd["interpretable"] and "single_round_no_spread" in sd["non_comparable_reasons"])
+                    else ("⚠️ 噪声内" if not sd["interpretable"] else "✅")
+                )
+            )
             rc_s = f"{sd['base_rapid_calls']} → {sd['cand_rapid_calls']} ({sd['rapid_call_reduction_pct']:+.1f}%)" if sd.get("rapid_call_reduction_pct") is not None else f"{sd.get('base_rapid_calls')} → {sd.get('cand_rapid_calls')}"
             delta_s = f"{sd['delta_p50_ms']:+.2f} ms" if sd.get("delta_p50_ms") is not None else "N/A"
             lines.append(f"| `{sname}` | {_fmt_ms(sd['base_p50_ms'])} | {_fmt_ms(sd['cand_p50_ms'])} | {delta_s} | {sp_s} | {sd['max_spread_ms']:.2f} ms | {interp_s} | {rc_s} |")
@@ -1850,6 +2053,7 @@ def write_diff_artifacts(analysis: dict[str, Any], out_dir: Path) -> dict[str, P
         od = ((ns.get("other") or {}).get(mode) or {}).get("diffs") or {}
         other_rows.extend(od.get("scene_diffs") or [])
         other_rows.extend(od.get("side_diffs") or [])
+        other_rows.extend(od.get("extra_in_match_diffs") or [])
     written["other_diffs_csv"] = _write_csv(out_path / "other_diffs.csv", _OTHER_DIFF_CSV_COLS, other_rows)
 
     sum_diffs = ((analysis.get("summary_v3") or {}).get("diff") or {}).get("all_diffs") or []

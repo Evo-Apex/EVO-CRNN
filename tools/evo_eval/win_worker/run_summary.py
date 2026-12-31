@@ -43,12 +43,23 @@ def _timing_stats(vals: list[float]) -> dict[str, float | None]:
     }
 
 
+def tally_v2_counters(trace_log: list[dict[str, Any]], counters: Counter[str]) -> None:
+    """Accumulate V2/fallback counts over ALL trace entries (including retries before deduplication)."""
+    for tr in trace_log:
+        if tr["v2_called"]:
+            counters["v2_called"] += 1
+            counters["v2_used" if tr["v2_used"] else "v2_fallback"] += 1
+        elif tr["fallback_called"]:
+            counters["rapid_only"] += 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
 
     ap = argparse.ArgumentParser(description="Run Summary V3 Mode D observation worker on Windows.")
     ap.add_argument("--label", required=True)
@@ -149,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                 if page_d == "summary":
                     entry_stats["mixtape_false_entry"] += 1
 
+            tally_v2_counters(trace_log, v2_counters)
             trace_by_field = {rec["field"]: rec for rec in trace_log}
             persisted = adapter.extract_persisted_summary(page_d, match, mates)
             for k in adapter.SUMMARY_FIELD_KEYS:
@@ -158,12 +170,6 @@ def main(argv: list[str] | None = None) -> int:
                 role_part, fname_part = k.split(".", 1)
                 evo_st = fout.get("status", "skipped" if (fname_part in skip and role_part in ("left", "right")) else "")
                 evo_sc = fout.get("score")
-                if tr:
-                    if tr["v2_called"]:
-                        v2_counters["v2_called"] += 1
-                        v2_counters["v2_used" if tr["v2_used"] else "v2_fallback"] += 1
-                    elif tr["fallback_called"]:
-                        v2_counters["rapid_only"] += 1
 
                 csv_rows.append({
                     "idx": idx, "sample_id": sample_id, "file": f["file"], "screen_type": rg["screen_type"],
