@@ -1338,6 +1338,9 @@ def extract_fullmap_anchor(
     ay1 = (cy5 + h5_opt / 2.0) / 512.0
     viewport = (ax0, ay0, ax1, ay1)
     zoomed = bool((ax1 - ax0) < 0.82)
+    # 缩放视口匹配要求更高置信门槛 拦截开闭地图过渡帧假峰
+    if zoomed and conf < max(min_reg_ncc, 0.52):
+        return None
 
     player_xy, teammates_xy = _detect_fullmap_arrows(
         map_sq,
@@ -1577,13 +1580,14 @@ def _prune_outlier_anchors(
     ordered = sorted(anchors, key=lambda a: a.t)
     m = len(ordered)
     pref = lost_time_pref if lost_time_pref is not None else _build_lost_time_prefix(vo_steps)
-    dp = [a.conf + (0.45 if a.source == "fullmap_m" else 0.0) for a in ordered]
+    # 仅高置信大地图锚点享有优先权重 低置信大地图帧按普通锚点参与一致度裁剪
+    dp = [a.conf + (0.45 if (a.source == "fullmap_m" and a.conf >= 0.65) else 0.0) for a in ordered]
     parent = [-1] * m
 
     for j in range(m):
         aj = ordered[j]
         sj = (aj.sz4k / 96.0 / 4096.0) if (aj.sz4k is not None and aj.sz4k > 200.0) else fallback_norm_per_px96
-        w_j = aj.conf + (0.45 if aj.source == "fullmap_m" else 0.0)
+        w_j = aj.conf + (0.45 if (aj.source == "fullmap_m" and aj.conf >= 0.65) else 0.0)
         for i in range(j):
             ai = ordered[i]
             dt = max(aj.t - ai.t, 0.5)
@@ -2341,11 +2345,18 @@ def fuse_vo_and_anchors(
         for a in seg_a:
             fi = int(a.frame_idx)
             prev = dedup_a.get(fi)
-            if prev is None or (a.source == "fullmap_m" and prev.source != "fullmap_m") or (
-                a.source == prev.source and a.conf > prev.conf
+            if prev is None or (
+                a.source == "fullmap_m" and prev.source != "fullmap_m" and a.conf >= 0.65
+            ) or (
+                not (prev.source == "fullmap_m" and a.source != "fullmap_m" and prev.conf >= 0.65)
+                and a.conf > prev.conf
             ):
                 dedup_a[fi] = a
         ordered_a = sorted(dedup_a.values(), key=lambda a: int(a.frame_idx))
+        # 融合前执行单段一致度裁剪 拦截混入的离群低置信大地图锚点拉偏轨迹
+        if len(ordered_a) >= 3:
+            ordered_a = _prune_outlier_anchors(ordered_a, vo_steps, prior_norm_per_px96)
+            ordered_a.sort(key=lambda a: int(a.frame_idx))
 
         if not ordered_a:
             for i in idxs:
@@ -2684,7 +2695,7 @@ def identify_map_from_minimap(
 def infer_ring_windows_from_clock(
     t_secs: Sequence[float],
     ring_clock_secs: Sequence[int | None],
-    ring_closings: Sequence[bool],
+    ring_closings: Sequence[bool | None],
     *,
     ring_phases: Sequence[int | None] | None = None,
     min_round_duration_sec: float = 20.0,
@@ -2722,9 +2733,23 @@ def infer_ring_windows_from_clock(
     for i in range(n):
         t = float(t_secs[i])
         clk = ring_clock_secs[i]
-        closing = bool(ring_closings[i])
+        raw_cl = ring_closings[i]
         ph = ring_phases[i] if (ring_phases is not None and i < len(ring_phases)) else None
 
+        # 空值帧跳过连续计数 缩圈中段时钟持续递减时的短暂掉检不误拆轮次
+        if raw_cl is None:
+            if ph is not None and 1 <= int(ph) <= 6:
+                cur_phases.append(int(ph))
+            if clk is not None:
+                if in_closing:
+                    cur_max_close = max(cur_max_close, int(clk))
+                else:
+                    cur_max_wait = max(cur_max_wait, int(clk))
+                last_clk = int(clk)
+            last_valid_t = t
+            continue
+
+        closing = bool(raw_cl)
         if closing:
             close_streak += 1
             wait_streak = 0
@@ -2732,8 +2757,17 @@ def infer_ring_windows_from_clock(
             wait_streak += 1
             close_streak = 0
 
+        mid_shrink_flicker = (
+            in_closing
+            and (not closing)
+            and wait_streak < 6
+            and clk is not None
+            and last_clk is not None
+            and last_clk > 15
+            and int(clk) <= int(last_clk) + 2
+        )
         # 检测到缩圈态稳定切回等待态 或时钟大幅向上回跳时 开启新一轮安全区窗口
-        switched_after_close = in_closing and (not closing) and wait_streak >= 2
+        switched_after_close = in_closing and (not closing) and wait_streak >= 2 and (not mid_shrink_flicker)
         jumped_up_wait = (
             (not closing)
             and (not in_closing)

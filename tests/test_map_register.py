@@ -647,6 +647,64 @@ class TestMapRegister(unittest.TestCase):
         mid_errs = [math.hypot(p.minimap_xy[0] - gx, p.minimap_xy[1] - gy) for p, (gx, gy) in zip(trk_sim, gt_xy) if p.minimap_xy is not None]
         self.assertLess(max(mid_errs), 0.004)
 
+    def test_m6_field_outlier_fullmap_pruning_and_ring_closing_flicker_guard(self) -> None:
+        we_cal = resolve_map_calib(load_map_calibration(), "worlds_edge")
+        n = 12
+        ts = [float(i * 10.0) for i in range(n)]
+        s_px = 4096.0 * 96.0 / 830.0
+        gt_xy = [(0.30 + 0.015 * i, 0.45) for i in range(n)]
+        vo = [
+            VoStep(
+                t=ts[i],
+                segment_id=0,
+                dx_px=0.0,
+                dy_px=0.0,
+                cum_x_px=(gt_xy[i][0] - gt_xy[0][0]) * s_px,
+                cum_y_px=0.0,
+                confidence=0.95,
+                inliers=26,
+                psr=14.0,
+                dt=10.0,
+                method="lk_ransac",
+                state="locked",
+            )
+            for i in range(n)
+        ]
+        # 验证离群低置信大地图锚点在融合前被自动裁剪不拉偏轨迹
+        ancs = [
+            MapAnchor(t=ts[0], segment_id=0, xy=gt_xy[0], conf=0.82, source="minimap_global", frame_idx=0, sz4k=830.0),
+            MapAnchor(t=ts[3], segment_id=0, xy=gt_xy[3], conf=0.80, source="minimap_local", frame_idx=3, sz4k=830.0),
+            MapAnchor(t=ts[6], segment_id=0, xy=(0.92, 0.12), conf=0.45, source="fullmap_m", frame_idx=6, sz4k=None),
+            MapAnchor(t=ts[9], segment_id=0, xy=gt_xy[9], conf=0.81, source="minimap_local", frame_idx=9, sz4k=830.0),
+            MapAnchor(t=ts[11], segment_id=0, xy=gt_xy[11], conf=0.84, source="minimap_local", frame_idx=11, sz4k=830.0),
+        ]
+        trk = fuse_vo_and_anchors(vo, ancs, we_cal)
+        errs = [math.hypot(p.minimap_xy[0] - gx, p.minimap_xy[1] - gy) for p, (gx, gy) in zip(trk, gt_xy) if p.minimap_xy is not None]
+        self.assertLess(max(errs), 0.008)
+
+        # 验证缩圈中段两帧状态闪烁与空值帧不会把第一轮误拆成两轮
+        t_seq = [float(i) for i in range(120)]
+        clk_seq: list[int | None] = []
+        cl_seq: list[bool | None] = []
+        for i in range(120):
+            if i < 30:
+                clk_seq.append(30 - i)
+                cl_seq.append(False)
+            elif i < 90:
+                clk_seq.append(240 - (i - 30))
+                if i in (45, 46):
+                    cl_seq.append(False)
+                elif i in (55, 56):
+                    cl_seq.append(None)
+                else:
+                    cl_seq.append(True)
+            else:
+                clk_seq.append(120 - (i - 90))
+                cl_seq.append(False)
+        wins = infer_ring_windows_from_clock(t_seq, clk_seq, cl_seq, ring_phases=[1] * 90 + [2] * 30)
+        self.assertEqual([w.round_idx for w in wins], [1, 2])
+        self.assertGreaterEqual(wins[1].t_start, 89.0)
+
 
 if __name__ == "__main__":
     unittest.main()
