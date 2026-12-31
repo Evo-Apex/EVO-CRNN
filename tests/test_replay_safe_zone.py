@@ -9,7 +9,6 @@ import cv2
 import numpy as np
 
 from replay.atlas import (
-    MapAnchor,
     MapAtlasPyramid,
     MapTrackPoint,
     RingWindow,
@@ -17,7 +16,7 @@ from replay.atlas import (
     load_map_calibration,
     resolve_map_calib,
 )
-from replay.minimap_vo import VoStep, estimate_trajectory_odometry
+from replay.minimap_vo import VoStep
 from replay.safe_zone_solver import (
     attach_safe_zones_to_track,
     detect_minimap_guide_ray,
@@ -116,8 +115,6 @@ class TestReplaySafeZone(unittest.TestCase):
             )
             for t in t_secs
         ]
-        from preprocess.map_register import MapTrackPoint
-
         trk = [MapTrackPoint(t=t, segment_id=0, minimap_xy=xy, minimap_conf=0.9, minimap_state="locked") for t, xy in zip(t_secs, gt_xy)]
         wins = [RingWindow(round_idx=2, t_start=0.0, t_close=60.0, t_end=t_secs[-1])]
 

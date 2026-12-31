@@ -20,29 +20,19 @@ import numpy as np
 
 from model.infer_onnx import OnnxHudInferencer
 from preprocess.compass_reader import (
-    CompassReading,
     bridge_compass_sequence,
-    circular_diff_deg,
     detect_minimap_rotation_mode,
-    estimate_compass_strip_shift_px,
     read_compass_heading_frame,
 )
 from preprocess.inmatch_cropper import (
     COMPASS_ANCHOR,
-    COMPASS_HEADING_ROI,
-    COMPASS_STRIP_ROI,
     MINIMAP_ANCHOR,
     MINIMAP_ROI,
-    RING_CLOCK_CLOSE_ROI,
-    RING_CLOCK_WAIT_ROI,
-    RING_CLOSING_BAR_ROI,
     crop_inmatch_regions,
-    detect_ring_closing_bar,
     has_minimap_frame,
     resolve_bars,
-    unsqueeze_crop_to_base_aspect,
 )
-from preprocess.screen_cropper import ScreenMapping, crop_hud_top, parse_aspect
+from preprocess.screen_cropper import ScreenMapping, crop_hud_top
 
 
 def _imread_unicode(path: Path) -> np.ndarray | None:

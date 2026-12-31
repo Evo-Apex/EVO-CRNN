@@ -133,7 +133,6 @@ def stage_crop(
             else:
                 buckets.pop(idx % len(buckets))
 
-    crops_dir = out_dir / "crops"
     raw_rows: list[dict[str, Any]] = []
     stats = collections.Counter()
 

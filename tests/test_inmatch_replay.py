@@ -23,7 +23,6 @@ from preprocess.inmatch_cropper import (
     RING_CLOCK_CLOSE_ROI,
     RING_CLOCK_WAIT_ROI,
     RING_CLOSING_BAR_ROI,
-    RING_PHASE_BADGE_ROI,
     RingClockSample,
     _load_ring_phase_templates,
     crop_inmatch_regions,
@@ -134,7 +133,6 @@ class InMatchReplayTests(unittest.TestCase):
 
     def test_minimap_layout_json_matches_constants(self) -> None:
         import json
-        from pathlib import Path
 
         from replay.inmatch_hud import MINIMAP_LAYOUT_PATH
 

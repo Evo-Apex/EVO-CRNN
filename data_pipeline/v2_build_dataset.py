@@ -335,7 +335,6 @@ def stage_crop(
     else:
         summary_selected = summary_candidates
 
-    crops_dir = out_dir / "crops"
     raw_manifest_path = out_dir / "raw_crops.jsonl"
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_records: list[dict] = []

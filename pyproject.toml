@@ -1,16 +1,29 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tiny-ocr"
-version = "0.1.0"
-description = "Lightweight anchor-based HUD preprocessing and post-match replay engine for ConvCTCv2"
+name = "evo-crnn"
+version = "2.3.0"
+description = "Lightweight pure-4D ConvCTCv2 HUD OCR and zero-PyTorch post-match replay engine for Apex Legends"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.24",
   "opencv-python>=4.6",
 ]
+
+[project.optional-dependencies]
+ort = ["onnxruntime>=1.22"]
+train = ["torch>=2.2", "onnxruntime>=1.22"]
+tools = ["pillow>=10.0"]
+dev = ["ruff>=0.8"]
+
+[project.urls]
+Homepage = "https://github.com/Evo-Apex/EVO-CRNN"
+Repository = "https://github.com/Evo-Apex/EVO-CRNN"
 
 [project.scripts]
 hud-preprocess = "preprocess.cli:main"
@@ -27,3 +40,53 @@ include = ["preprocess*", "replay*", "data_pipeline*", "model*", "stream*"]
 [tool.setuptools.package-data]
 "preprocess" = ["assets/*.json", "assets/templates/*.png", "assets/summary_templates/*.png"]
 "replay" = ["assets/*.json", "assets/*.npz"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+src = ["preprocess", "replay", "model", "stream", "data_pipeline", "tests"]
+extend-exclude = [
+  ".venv",
+  ".venv-paddle",
+  "build",
+  "dist",
+  "out",
+  "runs",
+  "data",
+  "pool",
+  "evo-pool",
+  "files",
+  "weights",
+  "checkpoints",
+]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "F811", "F401", "F841", "E711", "E712"]
+
+[tool.ruff.lint.per-file-ignores]
+"preprocess/compass_reader.py" = ["F401"]
+"preprocess/inmatch_cropper.py" = ["F401"]
+"preprocess/inmatch_micro_hud.py" = ["F401"]
+"preprocess/map_register.py" = ["F401"]
+"preprocess/minimap_vo.py" = ["F401"]
+"tests/*.py" = ["E402"]
+
+[tool.pyright]
+extraPaths = ["."]
+pythonVersion = "3.12"
+include = ["preprocess", "replay", "model", "stream", "data_pipeline", "tests"]
+exclude = [
+  ".venv",
+  ".venv-paddle",
+  "build",
+  "dist",
+  "out",
+  "runs",
+  "data",
+  "pool",
+  "evo-pool",
+  "files",
+  "weights",
+  "checkpoints",
+]
+typeCheckingMode = "off"

@@ -348,7 +348,7 @@ class V2UnifiedTests(unittest.TestCase):
             self.assertEqual(float(batch["valid_labels"][0].item()), 0.0)
 
     def test_vectorized_decode_exact_algebraic_parity_and_width_bucketing(self) -> None:
-        from model.charset import CHARSET_V2, BLANK_INDEX
+        from model.charset import CHARSET_V2
         from model.decode_v2 import _build_mask, decode_batch_v2, field_kind_for_name
         from model.infer_onnx import select_width_bucket
 

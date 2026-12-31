@@ -13,7 +13,6 @@ from preprocess.summary_gate import has_foreground_signal
 from .inmatch_hud import (
     COMPASS_ANCHOR,
     COMPASS_HEADING_ROI,
-    COMPASS_STRIP_ROI,
     resolve_bars,
     unsqueeze_crop_to_base_aspect,
 )

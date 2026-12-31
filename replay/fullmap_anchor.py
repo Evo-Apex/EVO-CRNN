@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import cv2
 import numpy as np
@@ -160,13 +160,6 @@ def _score_view_cone(
     h, w = delta_gray.shape
     rad_steps = np.linspace(10.0, 26.0, 6)
     # 沿 12 个方向扇区采样差分亮度 玩家本人箭头的朝向前方存在显著白雾视锥
-    if heading_deg is not None:
-        # 指南针 0 度朝北即图像负 Y 轴 顺时针增加
-        ang_c = math.radians(float(heading_deg) - 90.0)
-        angles_test = [ang_c]
-    else:
-        angles_test = [k * (2.0 * math.pi / 12.0) for k in range(12)]
-
     sector_means: list[float] = []
     all_angles = [k * (2.0 * math.pi / 12.0) for k in range(12)]
     for base_a in all_angles:

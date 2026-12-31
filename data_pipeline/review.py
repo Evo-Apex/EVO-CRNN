@@ -9,7 +9,6 @@ import json
 import math
 import re
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -512,7 +511,6 @@ def main() -> int:
         for candidate in candidates:
             handle.write(json.dumps(candidate.to_dict(), ensure_ascii=False) + "\n")
 
-    counts = Counter((c.field, c.risk) for c in candidates)
     summary = {
         "total": len(candidates),
         "models": ["PP-OCRv6_medium_rec", "PP-OCRv5_server_rec"],

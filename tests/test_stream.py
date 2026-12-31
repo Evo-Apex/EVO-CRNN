@@ -50,7 +50,7 @@ class StreamingHudTests(unittest.TestCase):
         self.assertIn("damage.committed", [e.kind for e in ev2])
         self.assertEqual(tr.damage_committed, 120)
 
-        ev3 = tr.update(1.4, damage=165)
+        tr.update(1.4, damage=165)
         self.assertEqual(tr.damage_committed, 165)
 
         # Single-frame upward glitch: 165 -> 365 -> reverts to 165 (must NOT lock floor at 365!)

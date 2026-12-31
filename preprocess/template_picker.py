@@ -259,7 +259,6 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     config = load_layout_config()
     detector = HudDetector(config)
-    matcher = config.matcher
 
     class TemplatePickerApp:
         BG = "#202327"
@@ -550,8 +549,6 @@ def main(argv: Iterable[str] | None = None) -> int:
             if self.pil_source is None:
                 return
             self._clamp_view()
-            cw = max(1, self.canvas.winfo_width())
-            ch = max(1, self.canvas.winfo_height())
             iw, ih = self.pil_source.size
             dw = max(1, int(round(iw * self.zoom)))
             dh = max(1, int(round(ih * self.zoom)))
@@ -805,7 +802,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             self.root.destroy()
 
     root = tk.Tk()
-    app = TemplatePickerApp(root, tasks)
+    _app = TemplatePickerApp(root, tasks)
     root.mainloop()
     return 0
 
