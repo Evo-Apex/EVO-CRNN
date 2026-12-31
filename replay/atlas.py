@@ -73,6 +73,7 @@ class FullMapAnchor:
     zoomed: bool
     conf: float
     viewport_norm: tuple[float, float, float, float]
+    teammates_hues_deg: list[float] | None = None
 
     def to_replay_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +83,9 @@ class FullMapAnchor:
             if self.player_xy is not None
             else None,
             "teammates_xy": [[round(float(p[0]), 4), round(float(p[1]), 4)] for p in self.teammates_xy],
+            "teammates_hues_deg": [round(float(h) % 360.0, 1) for h in self.teammates_hues_deg]
+            if self.teammates_hues_deg is not None
+            else None,
             "safe_zone": {
                 "cx": round(float(self.safe_zone["cx"]), 4),
                 "cy": round(float(self.safe_zone["cy"]), 4),
@@ -213,7 +217,11 @@ class MapAtlasPyramid:
             if cache_key is not None and cache_key in _ATLAS_PYR_CACHE:
                 _ATLAS_PYR_CACHE.move_to_end(cache_key)
                 return _ATLAS_PYR_CACHE[cache_key]
-            img = cv2.imread(str(fp), cv2.IMREAD_UNCHANGED)
+            try:
+                raw_bytes = fp.read_bytes()
+            except OSError as exc:
+                raise FileNotFoundError(f"Failed to read map atlas image: {atlas_input}") from exc
+            img = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
             if img is None or img.size == 0:
                 raise FileNotFoundError(f"Failed to read map atlas image: {atlas_input}")
         else:
@@ -653,3 +661,61 @@ def _build_lost_time_prefix(vo_steps: Sequence[VoStep]) -> np.ndarray:
         else:
             pref[i] = pref[i - 1]
     return pref
+
+
+def sample_atlas_patch_96(
+    pyr: MapAtlasPyramid,
+    cx_n: float,
+    cy_n: float,
+    sz4k: float,
+    *,
+    need_bgr: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """按归一化坐标与视野尺度从底图采样正北对齐的九十六像素切片"""
+    half_1024 = (sz4k / 4096.0) * 1024.0 * 0.5
+    scale = (2.0 * half_1024) / 96.0
+    mat = np.array(
+        [[scale, 0.0, cx_n * 1024.0 - 47.5 * scale], [0.0, scale, cy_n * 1024.0 - 47.5 * scale]],
+        dtype=np.float32,
+    )
+    ag = cv2.warpAffine(
+        pyr.gray_1024,
+        mat,
+        (96, 96),
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    ab = (
+        cv2.warpAffine(
+            pyr.bgr_1024,
+            mat,
+            (96, 96),
+            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        if need_bgr
+        else None
+    )
+    return ag, ab
+
+
+def align_minimap_and_atlas_96(
+    mm_img_96: np.ndarray,
+    pyr: MapAtlasPyramid,
+    cx_n: float,
+    cy_n: float,
+    sz4k: float,
+    *,
+    is_rot: bool = False,
+    heading_deg: float | None = None,
+    need_bgr: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None]:
+    """将小地图反旋至正北并与对应视野尺度的九十六像素底图切片对齐"""
+    if mm_img_96 is None or mm_img_96.size == 0 or mm_img_96.shape[:2] != (96, 96):
+        return None, np.empty((0, 0), dtype=np.float32), None
+    if is_rot and heading_deg is None:
+        return None, np.empty((0, 0), dtype=np.float32), None
+    aligned_mm = _derotate_any_96(mm_img_96, float(heading_deg)) if is_rot else mm_img_96
+    ag, ab = sample_atlas_patch_96(pyr, cx_n, cy_n, sz4k, need_bgr=need_bgr)
+    return aligned_mm, ag, ab
+

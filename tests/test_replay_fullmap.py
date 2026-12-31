@@ -12,10 +12,12 @@ import numpy as np
 
 from replay.atlas import (
     MapAtlasPyramid,
+    align_minimap_and_atlas_96,
     get_known_ring_radii_norm,
     get_ring_radius_norm,
     load_map_calibration,
     resolve_map_calib,
+    sample_atlas_patch_96,
 )
 from replay.fullmap_anchor import crop_fullmap_512, extract_fullmap_anchor, is_fullmap_open
 from tests._replay_fixtures import _make_synthetic_atlas, _render_synthetic_minimap
@@ -262,6 +264,77 @@ class TestReplayFullmap(unittest.TestCase):
         for sz in (anc_auto.safe_zone, anc_ph.safe_zone):
             self.assertAlmostEqual(sz["r"], round(r2, 4), places=4)
             self.assertLess(math.hypot(sz["cx"] - gt_cx, sz["cy"] - gt_cy), 0.006)
+
+    def test_fullmap_teammates_hues_deg_and_public_atlas_patch_96(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        atlas = _make_synthetic_atlas(1024, seed=91)
+        # 校验中文目录路径通过字节解码稳定加载底图金字塔
+        with tempfile.TemporaryDirectory() as td:
+            cn_path = Path(td) / "测试地图" / "世界尽头.png"
+            cn_path.parent.mkdir(parents=True, exist_ok=True)
+            ok_enc, buf = cv2.imencode(".png", atlas)
+            self.assertTrue(ok_enc)
+            buf.tofile(str(cn_path))
+            pyr = MapAtlasPyramid.from_image(cn_path)
+            self.assertEqual(pyr.bgr_1024.shape, (1024, 1024, 3))
+
+        calib = resolve_map_calib(load_map_calibration(), "worlds_edge")
+        view = cv2.resize(atlas, (512, 512), interpolation=cv2.INTER_AREA).copy()
+        # 叠加本人绿箭头 青色队友约一百八十度 红色色盲队友约零度验证圆周色相不折返
+        gt_player = (0.35, 0.40)
+        ppx, ppy = int(round(gt_player[0] * 512)), int(round(gt_player[1] * 512))
+        cv2.fillConvexPoly(
+            view,
+            np.array([[ppx, ppy - 8], [ppx - 6, ppy + 7], [ppx, ppy + 3], [ppx + 6, ppy + 7]], dtype=np.int32),
+            (30, 235, 60),
+        )
+        m1x, m1y = 280, 200
+        cv2.fillConvexPoly(
+            view,
+            np.array([[m1x, m1y - 8], [m1x - 6, m1y + 7], [m1x, m1y + 3], [m1x + 6, m1y + 7]], dtype=np.int32),
+            (240, 235, 10),
+        )
+        m2x, m2y = 330, 260
+        cv2.fillConvexPoly(
+            view,
+            np.array([[m2x, m2y - 8], [m2x - 6, m2y + 7], [m2x, m2y + 3], [m2x + 6, m2y + 7]], dtype=np.int32),
+            (15, 20, 245),
+        )
+        nb_mm = _render_synthetic_minimap(atlas, gt_player[0], gt_player[1], 830.0 / 4096.0, rotate=False)
+        anc = extract_fullmap_anchor(view, 180.0, 0, pyr, calib, nearby_minimap_96=nb_mm)
+        self.assertIsNotNone(anc)
+        assert anc is not None
+        self.assertEqual(len(anc.teammates_xy), 2)
+        self.assertIsNotNone(anc.teammates_hues_deg)
+        assert anc.teammates_hues_deg is not None
+        self.assertEqual(len(anc.teammates_hues_deg), len(anc.teammates_xy))
+        # 验证青色约一百八十度与红色约零度或三百六十度均正确提取且完整序列化
+        has_cyan = any(abs(((h - 180.0 + 180.0) % 360.0) - 180.0) <= 15.0 for h in anc.teammates_hues_deg)
+        has_red = any(abs(((h - 0.0 + 180.0) % 360.0) - 180.0) <= 15.0 for h in anc.teammates_hues_deg)
+        self.assertTrue(has_cyan, anc.teammates_hues_deg)
+        self.assertTrue(has_red, anc.teammates_hues_deg)
+        rep = anc.to_replay_dict()
+        self.assertEqual(len(rep["teammates_hues_deg"]), 2)
+
+        # 验证公开九十六像素底图切片与旋转小地图正北反旋对齐接口
+        ag, ab = sample_atlas_patch_96(pyr, 0.5, 0.5, 830.0, need_bgr=True)
+        self.assertEqual(ag.shape, (96, 96))
+        self.assertIsNotNone(ab)
+        assert ab is not None
+        self.assertEqual(ab.shape, (96, 96, 3))
+        rot_mm = _render_synthetic_minimap(atlas, 0.5, 0.5, 830.0 / 4096.0, rotate=True, heading_deg=42.0)
+        al_mm, ag2, ab2 = align_minimap_and_atlas_96(
+            rot_mm, pyr, 0.5, 0.5, 830.0, is_rot=True, heading_deg=42.0, need_bgr=True
+        )
+        self.assertIsNotNone(al_mm)
+        self.assertIsNotNone(ab2)
+        assert al_mm is not None and ab2 is not None
+        # 反旋对齐后内圆中心区域与底图切片应高度一致
+        diff_in = float(np.mean(np.abs(al_mm[24:72, 24:72].astype(np.float32) - ab2[24:72, 24:72].astype(np.float32))))
+        self.assertLess(diff_in, 12.0)
+        self.assertEqual(ag2.shape, (96, 96))
 
 
 if __name__ == "__main__":

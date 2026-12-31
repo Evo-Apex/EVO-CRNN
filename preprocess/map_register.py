@@ -27,10 +27,12 @@ from replay.atlas import (
     _to_gray_slice,
     _to_sobel_mag_f32,
     _top_k_peaks,
+    align_minimap_and_atlas_96,
     get_known_ring_radii_norm,
     get_ring_radius_norm,
     load_map_calibration,
     resolve_map_calib,
+    sample_atlas_patch_96,
 )
 from replay.fullmap_anchor import (
     FULLMAP_FOOTER_Y,
@@ -74,6 +76,7 @@ __all__ = [
     "MapTrackPoint",
     "ReconstructedSafeZone",
     "RingWindow",
+    "align_minimap_and_atlas_96",
     "attach_safe_zones_to_track",
     "crop_fullmap_512",
     "detect_minimap_guide_ray",
@@ -89,4 +92,5 @@ __all__ = [
     "reconstruct_safe_zones_from_minimap",
     "register_vo_mosaic_to_map",
     "resolve_map_calib",
+    "sample_atlas_patch_96",
 ]

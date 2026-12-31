@@ -11,10 +11,12 @@ from .atlas import (
     MapTrackPoint,
     ReconstructedSafeZone,
     RingWindow,
+    align_minimap_and_atlas_96,
     get_known_ring_radii_norm,
     get_ring_radius_norm,
     load_map_calibration,
     resolve_map_calib,
+    sample_atlas_patch_96,
 )
 from .compass import (
     CompassReading,
@@ -139,6 +141,7 @@ __all__ = [
     "VO_CENTER",
     "VO_SIZE",
     "VoStep",
+    "align_minimap_and_atlas_96",
     "attach_safe_zones_to_track",
     "bridge_compass_sequence",
     "build_death_diagnosis_tags",
@@ -176,6 +179,7 @@ __all__ = [
     "register_vo_mosaic_to_map",
     "resolve_bars",
     "resolve_map_calib",
+    "sample_atlas_patch_96",
     "solve_ring_clock_timeline",
     "solve_teammate_spread_timeline",
     "solve_vitals_timeline",
