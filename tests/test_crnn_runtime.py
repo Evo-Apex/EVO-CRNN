@@ -146,8 +146,10 @@ class TestCrnnRuntime(unittest.TestCase):
 
     def test_hud_cropper_5x4_aspect_and_squads_locator(self):
         cropper = cr.CanonicalHudCropper()
-        self.assertGreaterEqual(cropper.max_aspect, 9.0)
+        self.assertGreaterEqual(cropper.max_aspect, 9.5)
         self.assertTrue(cropper.dynamic_remaining_squads)
+        rp_spec = next(f for f in cropper.cfg["fields"] if f["name"] == "rp_delta")
+        self.assertEqual(rp_spec["bbox"], [-52, 0, -3, 26])
         from replay_vision.squads_locator import locate_remaining_squads_bbox
         blank = np.zeros((120, 585, 3), dtype=np.uint8)
         # 空白画布无斜边信号时必须稳定回退默认相对框

@@ -1537,6 +1537,25 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertNotIn("C:\\Users", md_txt)
         self.assertNotIn("C:\\Users", html_txt)
 
+    def test_stationary_backpack_occlusion_never_marked_skydive(self):
+        # 开局跳伞保持 skydive 落地后原地开背包 7s 纠正为 estimated 跳塔长距离位移保留 skydive
+        pts = [
+            {"t": 0.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "skydive", "minimap_conf": None},
+            {"t": 10.0, "segment_id": 0, "minimap_xy": [0.40, 0.50], "minimap_state": "locked", "minimap_conf": 0.9},
+            {"t": 13.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "skydive", "minimap_conf": None},
+            {"t": 16.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "skydive", "minimap_conf": None},
+            {"t": 17.0, "segment_id": 0, "minimap_xy": [0.401, 0.501], "minimap_state": "locked", "minimap_conf": 0.9},
+            {"t": 22.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "skydive", "minimap_conf": None},
+            {"t": 28.0, "segment_id": 0, "minimap_xy": [0.49, 0.58], "minimap_state": "locked", "minimap_conf": 0.9},
+        ]
+        ra._bridge_gps_tunnel_estimates(pts)
+        self.assertEqual(pts[0]["minimap_state"], "skydive")
+        self.assertEqual(pts[2]["minimap_state"], "estimated")
+        self.assertEqual(pts[3]["minimap_state"], "estimated")
+        self.assertIsNotNone(pts[2]["minimap_xy"])
+        self.assertEqual(pts[5]["minimap_state"], "skydive")
+        self.assertIsNone(pts[5]["minimap_xy"])
+
 
 if __name__ == "__main__":
     unittest.main()

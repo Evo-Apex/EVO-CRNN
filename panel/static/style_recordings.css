@@ -639,15 +639,18 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
     position: sticky;
     top: 14px;
     max-height: calc(100vh - 28px);
+    overflow-x: hidden;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     overscroll-behavior: contain;
     scrollbar-width: thin;
+    scrollbar-color: var(--table-scroll-thumb) var(--table-scroll-track);
   }
   .rec-watch.is-combat-side .rlay-dock-edge {
     display: block;
     position: absolute;
-    inset: 8px auto 8px -6px;
-    inline-size: 12px;
+    inset: 8px auto 8px 0;
+    inline-size: 10px;
     cursor: ew-resize;
     z-index: 6;
     touch-action: none;
@@ -655,7 +658,7 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
   .rec-watch.is-combat-side .rlay-dock-edge::after {
     content: "";
     position: absolute;
-    inset: 0 auto 0 5px;
+    inset: 0 auto 0 2px;
     inline-size: 2px;
     border-radius: 2px;
     background: transparent;
@@ -687,10 +690,36 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
 .rec-combat-fights-pane { display: flex; flex-direction: column; gap: 0; min-width: 0; }
 .rec-combat-fights-pane .rec-combat-fights {
   max-block-size: var(--rwatch-fights-h, 340px);
+  overflow-x: hidden;
   overflow-y: auto;
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--table-scroll-thumb) var(--table-scroll-track);
   padding-inline-end: 2px;
+}
+html:not(.in-app):has(.rec-watch),
+html:not(.in-app):has(.rpage) {
+  scrollbar-gutter: stable;
+}
+@supports not (scrollbar-color: auto) {
+  .rec-watch.is-combat-side .rec-combat,
+  .rec-combat-fights-pane .rec-combat-fights {
+    scrollbar-width: auto;
+  }
+  .rec-watch.is-combat-side .rec-combat::-webkit-scrollbar,
+  .rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar {
+    width: 8px;
+  }
+  .rec-watch.is-combat-side .rec-combat::-webkit-scrollbar-thumb,
+  .rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar-thumb {
+    background: var(--table-scroll-thumb);
+    border-radius: 999px;
+  }
+  .rec-watch.is-combat-side .rec-combat::-webkit-scrollbar-track,
+  .rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar-track {
+    background: var(--table-scroll-track);
+  }
 }
 .rec-combat-press-empty { margin: 8px 0 0; font-size: 12.5px; }
 .rec-combat-press-empty[hidden] { display: none; }

@@ -1708,8 +1708,10 @@ def _bridge_gps_tunnel_estimates(
     *,
     max_gap_sec: float = 15.0,
     max_speed_norm_per_sec: float = 0.018,
+    stationary_occlusion_max_dist: float = 0.016,
+    stationary_occlusion_max_sec: float = 25.0,
 ) -> list[dict[str, Any]]:
-    """GPS 过隧道式短空洞估算：同存活段内两个有效点之间 <= 15s 且移速合理的短断档平滑插值并诚实标为 estimated。"""
+    """同存活段短断档估算 并纠偏落地后站桩开背包或舔盒被误标跳伞的片段"""
     n = len(track_points)
     if n < 3:
         return track_points
@@ -1730,19 +1732,22 @@ def _bridge_gps_tunnel_estimates(
         for a, b in zip(valid_idxs, valid_idxs[1:]):
             if b <= a + 1:
                 continue
-            # 若区间内含明确长跳伞段则不强行插值
-            if any(track_points[k].get("minimap_state") == "skydive" for k in range(a + 1, b)):
-                continue
             ta = float(track_points[a]["t"])
             tb = float(track_points[b]["t"])
             dt = tb - ta
-            if dt <= 0.0 or dt > max_gap_sec:
+            if dt <= 0.0:
                 continue
             xa, ya = float(track_points[a]["minimap_xy"][0]), float(track_points[a]["minimap_xy"][1])
             xb, yb = float(track_points[b]["minimap_xy"][0]), float(track_points[b]["minimap_xy"][1])
             dist = math.hypot(xb - xa, yb - ya)
-            if dist / max(dt, 0.25) > max_speed_norm_per_sec:
-                continue
+            has_skydive = any(track_points[k].get("minimap_state") == "skydive" for k in range(a + 1, b))
+            if has_skydive:
+                # 落地后中途无小地图且前后几乎原地未动 判定为开背包或舔盒遮挡 否则保留真实跳塔跳伞
+                if dt > stationary_occlusion_max_sec or dist > stationary_occlusion_max_dist:
+                    continue
+            else:
+                if dt > max_gap_sec or dist / max(dt, 0.25) > max_speed_norm_per_sec:
+                    continue
             for k in range(a + 1, b):
                 tk = float(track_points[k]["t"])
                 u = max(0.0, min(1.0, (tk - ta) / dt))

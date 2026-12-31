@@ -1018,7 +1018,7 @@ class CanonicalHudCropper:
         self.width = int(canvas["width"])
         self.height = int(canvas["height"])
         self.min_aspect = float(canvas.get("min_aspect_ratio", 4.0))
-        self.max_aspect = float(canvas.get("max_aspect_ratio", 9.0))
+        self.max_aspect = float(canvas.get("max_aspect_ratio", 9.5))
         self.dynamic_remaining_squads = bool(dynamic_remaining_squads)
         matcher = self.cfg["matcher"]
         self.blur_ksize = int(matcher.get("blur_ksize", 7))
