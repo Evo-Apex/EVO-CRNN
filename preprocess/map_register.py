@@ -44,6 +44,41 @@ _GUIDE_RS = np.arange(10, 39, dtype=np.float32)
 _GUIDE_XS_POL = np.rint(47.5 + _GUIDE_RS[None, :] * np.sin(_GUIDE_ANGLES_RAD)[:, None]).astype(np.int32)
 _GUIDE_YS_POL = np.rint(47.5 - _GUIDE_RS[None, :] * np.cos(_GUIDE_ANGLES_RAD)[:, None]).astype(np.int32)
 
+_STEADY_YY, _STEADY_XX = np.ogrid[:96, :96]
+_STEADY_RR = np.hypot(_STEADY_XX - 47.5, _STEADY_YY - 47.5)
+_STEADY_RING_MASK = (_STEADY_RR >= 14.0) & (_STEADY_RR <= 38.0)
+
+
+def is_minimap_steady_96(
+    prev_gray_96: np.ndarray | None,
+    curr_gray_96: np.ndarray | None,
+    *,
+    max_mad: float = 6.5,
+) -> tuple[bool, float]:
+    """Check whether consecutive 96x96 grayscale minimaps are visually steady (~0.008 ms).
+
+    Designed for Evo hot-path [6.5s, 10.0s] steady-frame BGR keyframe capture so
+    rotating-minimap players avoid capturing motion-blurred mid-flick BGR frames.
+    """
+    if prev_gray_96 is None or curr_gray_96 is None:
+        return True, 0.0
+    a = cv2.cvtColor(prev_gray_96, cv2.COLOR_BGR2GRAY) if prev_gray_96.ndim == 3 else prev_gray_96
+    b = cv2.cvtColor(curr_gray_96, cv2.COLOR_BGR2GRAY) if curr_gray_96.ndim == 3 else curr_gray_96
+    if a.shape != (96, 96) or b.shape != (96, 96):
+        return True, 0.0
+    mad = float(np.abs(a[_STEADY_RING_MASK].astype(np.int16) - b[_STEADY_RING_MASK].astype(np.int16)).mean())
+    return bool(mad <= max_mad), round(mad, 3)
+
+
+def _to_sobel_mag_f32(img: np.ndarray) -> np.ndarray:
+    """Compute contrast-normalized Sobel gradient magnitude for illumination-invariant matching."""
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32) if img.ndim == 3 else img.astype(np.float32)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy)
+    scale = 255.0 / max(float(np.percentile(mag, 99)), 1.0)
+    return np.clip(mag * scale, 0.0, 255.0).astype(np.float32)
+
 
 @dataclass(frozen=True)
 class RingWindow:
@@ -167,18 +202,41 @@ class MapAtlasPyramid:
         self.gray_512 = gray_512
         self.gray_1024 = gray_1024
         self._bgr_256_f32 = tuple(bgr_256[:, :, ch].astype(np.float32) for ch in range(3))
-        self._var256_cache: dict[tuple[bool, int, bool], tuple[tuple[np.ndarray, ...], float]] = {}
+        self._grad_256: np.ndarray | None = None
+        self._grad_512: np.ndarray | None = None
+        self._var256_cache: dict[tuple[str, int, bool], tuple[tuple[np.ndarray, ...], float]] = {}
 
-    def get_inv_std_256(self, is_bgr: bool, sz: int, circular_outer: bool) -> tuple[tuple[np.ndarray, ...], float]:
+    @property
+    def grad_256(self) -> np.ndarray:
+        if self._grad_256 is None:
+            self._grad_256 = _to_sobel_mag_f32(self.gray_256)
+        return self._grad_256
+
+    @property
+    def grad_512(self) -> np.ndarray:
+        if self._grad_512 is None:
+            self._grad_512 = _to_sobel_mag_f32(self.gray_512)
+        return self._grad_512
+
+    def get_inv_std_256(self, is_bgr: bool | str, sz: int, circular_outer: bool) -> tuple[tuple[np.ndarray, ...], float]:
         """Lazily precompute 1 / std(atlas_256) under static geometric mask for 0.33 ms coarse NCC."""
-        key = (bool(is_bgr), int(sz), bool(circular_outer))
+        if isinstance(is_bgr, str):
+            mode = is_bgr
+        else:
+            mode = "bgr" if is_bgr else "gray"
+        key = (mode, int(sz), bool(circular_outer))
         hit = self._var256_cache.get(key)
         if hit is not None:
             return hit
         m_u8 = _static_geom_mask(sz, circular_outer=circular_outer)
         m = m_u8.astype(np.float32)
         m_area = max(float(m.sum()), 1.0)
-        channels = self._bgr_256_f32 if is_bgr else (self.gray_256,)
+        if mode == "bgr":
+            channels = self._bgr_256_f32
+        elif mode == "grad":
+            channels = (self.grad_256,)
+        else:
+            channels = (self.gray_256,)
         inv_stds: list[np.ndarray] = []
         for im in channels:
             i_sum = cv2.matchTemplate(im, m, cv2.TM_CCORR)
@@ -616,6 +674,7 @@ def _fast_cached_ncc_256(
     *,
     is_bgr: bool,
     circular_outer: bool,
+    use_grad: bool = False,
 ) -> np.ndarray | None:
     """Single-CCORR per channel coarse NCC on 256x256 atlas using cached local energy (~0.33 ms)."""
     sz = int(tpl_arr.shape[0])
@@ -625,15 +684,21 @@ def _fast_cached_ncc_256(
     msum = float(m.sum())
     if msum < 24.0:
         return None
-    inv_stds, geom_area = pyr.get_inv_std_256(is_bgr, sz, circular_outer)
+    mode = "grad" if use_grad else ("bgr" if is_bgr else "gray")
+    inv_stds, geom_area = pyr.get_inv_std_256(mode, sz, circular_outer)
     area_ratio = float(np.clip(msum / max(geom_area, 1.0), 0.25, 1.0))
     scale_corr = 1.0 / math.sqrt(area_ratio)
 
-    channels_im = pyr._bgr_256_f32 if is_bgr else (pyr.gray_256,)
+    if mode == "bgr":
+        channels_im = pyr._bgr_256_f32
+    elif mode == "grad":
+        channels_im = (pyr.grad_256,)
+    else:
+        channels_im = (pyr.gray_256,)
     acc = None
     used = 0
     for ch, im in enumerate(channels_im):
-        tp = tpl_arr[:, :, ch].astype(np.float32) if is_bgr else tpl_arr.astype(np.float32)
+        tp = tpl_arr[:, :, ch].astype(np.float32) if mode == "bgr" else tpl_arr.astype(np.float32)
         t_mean = float((tp * m).sum() / msum)
         t_zm = (tp - t_mean) * m
         t_norm = float(np.sqrt((t_zm * t_zm).sum()))
@@ -1356,6 +1421,7 @@ def _match_minimap_global_256(
     top_k: int = 3,
     heading_deg: float | None = None,
     angle_offsets: Sequence[float] = (0.0,),
+    use_grad: bool = False,
 ) -> list[tuple[float, float, float, int, float]]:
     """Fast 256x256 cached-energy global search returning top-k (ncc, cx512, cy512, sz512, best_hdg)."""
     all_cands: list[tuple[float, float, float, int, float]] = []
@@ -1367,13 +1433,24 @@ def _match_minimap_global_256(
             hdg_use = 0.0
             work_mm = mm_96
 
-        # 在原生 96x96 先建清晰界面遮挡掩码 再同步降采样到 256 杜绝图标与水印混叠污染
-        m_nat = _build_terrain_mask(work_mm, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
+        # 梯度回退模式面对雪地反白不屏蔽高亮灰度 仅使用几何中心与边框掩码
+        if use_grad:
+            m_nat = _static_geom_mask(work_mm.shape[0], circular_outer=circular_outer)
+        else:
+            m_nat = _build_terrain_mask(work_mm, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
+        src_mm = _to_sobel_mag_f32(work_mm) if use_grad else work_mm
         for sz2 in sz256_cands:
             if sz2 < 20 or sz2 > 110:
                 continue
-            mm_r, mask = _resize_with_native_mask(work_mm, m_nat, sz2, sz2)
-            ncc_map = _fast_cached_ncc_256(pyr, mm_r, mask, is_bgr=is_bgr, circular_outer=circular_outer)
+            mm_r, mask = _resize_with_native_mask(src_mm, m_nat, sz2, sz2)
+            ncc_map = _fast_cached_ncc_256(
+                pyr,
+                mm_r,
+                mask,
+                is_bgr=is_bgr,
+                circular_outer=circular_outer,
+                use_grad=use_grad,
+            )
             if ncc_map is None:
                 continue
             for val, cx2, cy2 in _top_k_peaks(ncc_map, sz2, sz2, k=top_k, min_sep=11):
@@ -1400,14 +1477,19 @@ def _refine_minimap_512(
     pad_512: int = 18,
     sweep_scale: bool = False,
     circular_outer: bool = False,
+    use_grad: bool = False,
 ) -> tuple[float, float, float, float]:
     """Fast sub-pixel minimap refinement on 512x512 atlas (~0.52 ms gray / 1.57 ms BGR)."""
-    atlas_ref = pyr.bgr_512 if is_bgr else pyr.gray_512
+    atlas_ref = pyr.grad_512 if use_grad else (pyr.bgr_512 if is_bgr else pyr.gray_512)
     sz5_c = int(round(sz512_est))
     sz_list = [max(32, sz5_c - 4), sz5_c, min(160, sz5_c + 4)] if sweep_scale else [sz5_c]
     best = (0.0, cx512 / 512.0, cy512 / 512.0, float(sz5_c * 8))
 
-    m_nat = _build_terrain_mask(mm_96, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
+    if use_grad:
+        m_nat = _static_geom_mask(mm_96.shape[0], circular_outer=circular_outer)
+    else:
+        m_nat = _build_terrain_mask(mm_96, mask_center_frac=0.14, border_frac=0.05, circular_outer=circular_outer)
+    src_mm = _to_sobel_mag_f32(mm_96) if use_grad else mm_96
     for sz5 in sz_list:
         x0 = max(0, int(round(cx512 - sz5 / 2.0 - pad_512)))
         y0 = max(0, int(round(cy512 - sz5 / 2.0 - pad_512)))
@@ -1416,7 +1498,7 @@ def _refine_minimap_512(
         roi = atlas_ref[y0:y1, x0:x1]
         if roi.shape[0] <= sz5 + 2 or roi.shape[1] <= sz5 + 2:
             continue
-        mm_r, mask = _resize_with_native_mask(mm_96, m_nat, sz5, sz5)
+        mm_r, mask = _resize_with_native_mask(src_mm, m_nat, sz5, sz5)
         ncc_map = _masked_ncc_map(roi, mm_r, mask)
         if ncc_map is None:
             continue
@@ -1833,6 +1915,100 @@ def register_vo_mosaic_to_map(
                             sz4k=round(sz4k, 1),
                         )
 
+        if not accepted_global or (
+            len(accepted_global) < 3
+            and float(np.mean([a.conf for a in accepted_global.values()])) < 0.44
+        ):
+            # 遇冬季雪地或夜间变体底图缺失导致原始亮度链失锁时 自动回退至梯度幅值几何匹配
+            grad_cands: list[tuple[int, np.ndarray, bool, list[tuple[float, float, float, int, float]]]] = []
+            for idx in kf_idxs:
+                mm, is_bgr = _decode_minimap_keep_mode(frames_96[idx])
+                if mm is None:
+                    continue
+                hdg_i = eff_headings[idx] if use_rot else None
+                if use_rot and hdg_i is None:
+                    continue
+                gc = _match_minimap_global_256(
+                    mm,
+                    False,
+                    pyr,
+                    primary_sz256,
+                    circular_outer=use_rot,
+                    top_k=3,
+                    heading_deg=hdg_i,
+                    angle_offsets=rot_angles_global,
+                    use_grad=True,
+                )
+                if gc and gc[0][0] >= 0.30:
+                    grad_cands.append((idx, mm, False, gc))
+            if grad_cands:
+                g_nodes: list[tuple[int, tuple[float, float, float, int, float], np.ndarray]] = []
+                for idx, mm, _, clist in grad_cands:
+                    for cand in clist:
+                        if cand[0] >= 0.30:
+                            g_nodes.append((idx, cand, mm))
+                if g_nodes:
+                    gm = len(g_nodes)
+                    g_dp = [nd[1][0] for nd in g_nodes]
+                    g_par = [-1] * gm
+                    for j in range(gm):
+                        ij, cb, _ = g_nodes[j]
+                        vb = vo_steps[ij]
+                        for i in range(j):
+                            ii, ca, _ = g_nodes[i]
+                            if ii >= ij:
+                                continue
+                            va = vo_steps[ii]
+                            dt_ij = vb.t - va.t
+                            if dt_ij <= 0.5 or dt_ij > 260.0 or cb[3] > ca[3] + 12:
+                                continue
+                            s_mid = 0.5 * (ca[3] + cb[3]) / 96.0
+                            dvx = vb.cum_x_px - va.cum_x_px
+                            dvy = vb.cum_y_px - va.cum_y_px
+                            dvo_mag = math.hypot(dvx, dvy) * s_mid
+                            dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
+                            err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
+                            tol = min(72.0, max(16.0, 0.34 * dvo_mag + 1.8 * dt_lost + 0.04 * dt_ij))
+                            if err > tol:
+                                continue
+                            cand_sc = g_dp[i] + cb[0] * (1.0 - 0.30 * (err / tol))
+                            if cand_sc > g_dp[j]:
+                                g_dp[j] = cand_sc
+                                g_par[j] = i
+                    g_chain: list[tuple[int, tuple[float, float, float, int, float], np.ndarray]] = []
+                    cur_g = int(np.argmax(g_dp))
+                    while cur_g >= 0:
+                        g_chain.append(g_nodes[cur_g])
+                        cur_g = g_par[cur_g]
+                    g_chain.reverse()
+                    if len(g_chain) >= max(2, len(accepted_global) + 1):
+                        for idx, cand, mm in sorted(g_chain, key=lambda r: r[0]):
+                            if idx in accepted_global and accepted_global[idx].source == "fullmap_m":
+                                continue
+                            mm_ref = _derotate_any_96(mm, cand[4]) if use_rot else mm
+                            conf, nx, ny, sz4k = _refine_minimap_512(
+                                mm_ref,
+                                False,
+                                pyr,
+                                cand[1],
+                                cand[2],
+                                cand[3],
+                                pad_512=18,
+                                sweep_scale=True,
+                                circular_outer=use_rot,
+                                use_grad=True,
+                            )
+                            if conf >= 0.34:
+                                accepted_global[idx] = MapAnchor(
+                                    t=float(vo_steps[idx].t),
+                                    segment_id=seg_id,
+                                    xy=(round(nx, 5), round(ny, 5)),
+                                    conf=round(conf, 4),
+                                    source="minimap_grad",
+                                    frame_idx=idx,
+                                    sz4k=round(sz4k, 1),
+                                )
+
         if not accepted_global:
             continue
 
@@ -1841,6 +2017,100 @@ def register_vo_mosaic_to_map(
         norm_per_px96 = (med_sz4k / 96.0) / 4096.0
         pruned_glob = _prune_outlier_anchors(list(accepted_global.values()), vo_steps, norm_per_px96, lost_time_pref=lost_pref)
         accepted_global = {int(a.frame_idx): a for a in pruned_glob if a.frame_idx is not None}
+        if not accepted_global or (
+            len(accepted_global) < 3
+            and float(np.mean([a.conf for a in accepted_global.values()])) < 0.44
+        ):
+            # 遇冬季雪地或夜间变体底图缺失导致原始亮度链失锁时 自动回退至梯度幅值几何匹配
+            grad_cands: list[tuple[int, np.ndarray, bool, list[tuple[float, float, float, int, float]]]] = []
+            for idx in kf_idxs:
+                mm, is_bgr = _decode_minimap_keep_mode(frames_96[idx])
+                if mm is None:
+                    continue
+                hdg_i = eff_headings[idx] if use_rot else None
+                if use_rot and hdg_i is None:
+                    continue
+                gc = _match_minimap_global_256(
+                    mm,
+                    False,
+                    pyr,
+                    primary_sz256,
+                    circular_outer=use_rot,
+                    top_k=3,
+                    heading_deg=hdg_i,
+                    angle_offsets=rot_angles_global,
+                    use_grad=True,
+                )
+                if gc and gc[0][0] >= 0.30:
+                    grad_cands.append((idx, mm, False, gc))
+            if grad_cands:
+                g_nodes: list[tuple[int, tuple[float, float, float, int, float], np.ndarray]] = []
+                for idx, mm, _, clist in grad_cands:
+                    for cand in clist:
+                        if cand[0] >= 0.30:
+                            g_nodes.append((idx, cand, mm))
+                if g_nodes:
+                    gm = len(g_nodes)
+                    g_dp = [nd[1][0] for nd in g_nodes]
+                    g_par = [-1] * gm
+                    for j in range(gm):
+                        ij, cb, _ = g_nodes[j]
+                        vb = vo_steps[ij]
+                        for i in range(j):
+                            ii, ca, _ = g_nodes[i]
+                            if ii >= ij:
+                                continue
+                            va = vo_steps[ii]
+                            dt_ij = vb.t - va.t
+                            if dt_ij <= 0.5 or dt_ij > 260.0 or cb[3] > ca[3] + 12:
+                                continue
+                            s_mid = 0.5 * (ca[3] + cb[3]) / 96.0
+                            dvx = vb.cum_x_px - va.cum_x_px
+                            dvy = vb.cum_y_px - va.cum_y_px
+                            dvo_mag = math.hypot(dvx, dvy) * s_mid
+                            dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
+                            err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
+                            tol = min(72.0, max(16.0, 0.34 * dvo_mag + 1.8 * dt_lost + 0.04 * dt_ij))
+                            if err > tol:
+                                continue
+                            cand_sc = g_dp[i] + cb[0] * (1.0 - 0.30 * (err / tol))
+                            if cand_sc > g_dp[j]:
+                                g_dp[j] = cand_sc
+                                g_par[j] = i
+                    g_chain: list[tuple[int, tuple[float, float, float, int, float], np.ndarray]] = []
+                    cur_g = int(np.argmax(g_dp))
+                    while cur_g >= 0:
+                        g_chain.append(g_nodes[cur_g])
+                        cur_g = g_par[cur_g]
+                    g_chain.reverse()
+                    if len(g_chain) >= max(2, len(accepted_global) + 1):
+                        for idx, cand, mm in sorted(g_chain, key=lambda r: r[0]):
+                            if idx in accepted_global and accepted_global[idx].source == "fullmap_m":
+                                continue
+                            mm_ref = _derotate_any_96(mm, cand[4]) if use_rot else mm
+                            conf, nx, ny, sz4k = _refine_minimap_512(
+                                mm_ref,
+                                False,
+                                pyr,
+                                cand[1],
+                                cand[2],
+                                cand[3],
+                                pad_512=18,
+                                sweep_scale=True,
+                                circular_outer=use_rot,
+                                use_grad=True,
+                            )
+                            if conf >= 0.34:
+                                accepted_global[idx] = MapAnchor(
+                                    t=float(vo_steps[idx].t),
+                                    segment_id=seg_id,
+                                    xy=(round(nx, 5), round(ny, 5)),
+                                    conf=round(conf, 4),
+                                    source="minimap_grad",
+                                    frame_idx=idx,
+                                    sz4k=round(sz4k, 1),
+                                )
+
         if not accepted_global:
             continue
 
@@ -2153,12 +2423,40 @@ def fuse_vo_and_anchors(
             err_y = a1.xy[1] - fwd_y1
             closure_err = math.hypot(err_x, err_y)
 
+            # 对无失锁连续跨度施加有界二维相似微调 削平旋转模式两锚点间的系统性角偏弧形漂移
+            ca_s, sa_s, sc_s = 1.0, 0.0, loc_scale
+            dt_span = float(a1.t - a0.t)
+            has_lost_inside = any(vo_steps[idxs[k0 + dk]].state == "lost" for dk in range(1, k1 - k0 + 1))
+            if (not has_lost_inside) and dt_span >= 8.0 and d_vo >= 12.0 and d_map >= 0.012:
+                dvx_s = vo_steps[i1].cum_x_px - vo_steps[i0].cum_x_px
+                dvy_s = vo_steps[i1].cum_y_px - vo_steps[i0].cum_y_px
+                dmx_s = a1.xy[0] - a0.xy[0]
+                dmy_s = a1.xy[1] - a0.xy[1]
+                d_ang = math.atan2(
+                    math.sin(math.atan2(dmy_s, dmx_s) - math.atan2(dvy_s, dvx_s)),
+                    math.cos(math.atan2(dmy_s, dmx_s) - math.atan2(dvy_s, dvx_s)),
+                )
+                max_rad = math.radians(4.5)
+                d_ang_c = max(-max_rad, min(max_rad, d_ang))
+                sc_ratio = float(np.clip(d_map / max(d_vo * loc_scale, 1e-6), 0.85, 1.15))
+                cand_sc = loc_scale * sc_ratio
+                cand_ca, cand_sa = math.cos(d_ang_c), math.sin(d_ang_c)
+                sim_end_x = a0.xy[0] + (cand_ca * dvx_s - cand_sa * dvy_s) * cand_sc
+                sim_end_y = a0.xy[1] + (cand_sa * dvx_s + cand_ca * dvy_s) * cand_sc
+                sim_err_x = a1.xy[0] - sim_end_x
+                sim_err_y = a1.xy[1] - sim_end_y
+                if math.hypot(sim_err_x, sim_err_y) < closure_err * 0.92:
+                    ca_s, sa_s, sc_s = cand_ca, cand_sa, cand_sc
+                    err_x, err_y = sim_err_x, sim_err_y
+
             for dk in range(0, k1 - k0 + 1):
                 k = k0 + dk
                 gi = idxs[k]
                 w_frac = float(cum_u[dk] / tot_u)
-                px = a0.xy[0] + (vo_steps[gi].cum_x_px - vo_steps[i0].cum_x_px) * loc_scale + w_frac * err_x
-                py = a0.xy[1] + (vo_steps[gi].cum_y_px - vo_steps[i0].cum_y_px) * loc_scale + w_frac * err_y
+                vx_k = vo_steps[gi].cum_x_px - vo_steps[i0].cum_x_px
+                vy_k = vo_steps[gi].cum_y_px - vo_steps[i0].cum_y_px
+                px = a0.xy[0] + (ca_s * vx_k - sa_s * vy_k) * sc_s + w_frac * err_x
+                py = a0.xy[1] + (sa_s * vx_k + ca_s * vy_k) * sc_s + w_frac * err_y
                 est_xy[k] = (float(np.clip(px, 0.0, 1.0)), float(np.clip(py, 0.0, 1.0)))
 
                 dt_near = min(abs(vo_steps[gi].t - a0.t), abs(vo_steps[gi].t - a1.t))
@@ -2229,6 +2527,158 @@ def fuse_vo_and_anchors(
             )
 
     return [p for p in out if p is not None]
+
+
+def identify_map_from_minimap(
+    frames_96: Sequence[np.ndarray | bytes | bytearray | memoryview | None],
+    vo_steps: Sequence[VoStep],
+    atlas_candidates: dict[str, np.ndarray | str | Path | MapAtlasPyramid],
+    map_calib: dict[str, Any] | None = None,
+    *,
+    headings_deg: Sequence[float | None] | None = None,
+    minimap_rotate: bool | None = None,
+    max_keyframes: int = 8,
+    min_chain_score: float = 0.26,
+    min_margin: float = 0.055,
+    is_variant_check: bool = False,
+) -> tuple[str | None, float]:
+    """Identify unknown match map or seasonal/night variant via fast VO-consistent 256 chain scoring.
+
+    Uses 6-8 well-spaced steady keyframes on cached 256 energy pyramids (~40-75 ms across 6 maps,
+    ~15 ms across 2 variants) and requires both chain coherence and runner-up margin so wrong maps
+    are never guessed under missing evidence.
+    """
+    n = min(len(frames_96), len(vo_steps))
+    if n < 3 or not atlas_candidates:
+        return None, 0.0
+
+    if minimap_rotate is None:
+        inferred_rot = next((s.minimap_rotate for s in vo_steps[:n] if s.minimap_rotate is not None), False)
+        use_rot = bool(inferred_rot)
+    else:
+        use_rot = bool(minimap_rotate)
+
+    eff_headings: list[float | None] = []
+    for i in range(n):
+        h_ext = headings_deg[i] if (headings_deg is not None and i < len(headings_deg)) else None
+        h_vo = vo_steps[i].heading_deg
+        eff_headings.append(float(h_ext) if h_ext is not None else (float(h_vo) if h_vo is not None else None))
+
+    # 仅选最长活跃段前五百秒内的平稳高质帧 避开后期缩圈小视野档干扰
+    by_seg: dict[int, list[int]] = {}
+    for i in range(n):
+        by_seg.setdefault(int(vo_steps[i].segment_id), []).append(i)
+    main_seg_idxs = max(by_seg.values(), key=len)
+    t0 = float(vo_steps[main_seg_idxs[0]].t)
+
+    valid_all = [
+        i
+        for i in main_seg_idxs
+        if frames_96[i] is not None
+        and vo_steps[i].state in ("locked", "init")
+        and (not use_rot or eff_headings[i] is not None)
+    ]
+    if len(valid_all) < 3:
+        valid_all = [i for i in main_seg_idxs if frames_96[i] is not None and (not use_rot or eff_headings[i] is not None)]
+    if len(valid_all) < 2:
+        return None, 0.0
+
+    early_pool = [i for i in valid_all if float(vo_steps[i].t) - t0 <= 520.0]
+    pool = early_pool if len(early_pool) >= max(4, max_keyframes) else valid_all
+    bgr_pool = [i for i in pool if _is_color_frame_fast(frames_96[i])]
+    if len(bgr_pool) >= max(4, max_keyframes // 2):
+        pool = bgr_pool
+    if use_rot and len(pool) > max_keyframes:
+        steady = [
+            i
+            for i in pool
+            if i > main_seg_idxs[0]
+            and eff_headings[i] is not None
+            and eff_headings[i - 1] is not None
+            and abs(circular_diff_deg(eff_headings[i], eff_headings[i - 1])) <= 5.5
+        ]
+        if len(steady) >= max(4, max_keyframes // 2):
+            pool = steady
+
+    k_pick = min(max(3, int(max_keyframes)), len(pool))
+    picks = sorted({pool[int(p)] for p in np.linspace(0, len(pool) - 1, k_pick, dtype=int)})
+    decoded_picks: list[tuple[int, np.ndarray, bool, float | None]] = []
+    for idx in picks:
+        mm, is_bgr = _decode_minimap_keep_mode(frames_96[idx])
+        if mm is not None:
+            decoded_picks.append((idx, mm, is_bgr, eff_headings[idx] if use_rot else None))
+    if len(decoded_picks) < 2:
+        return None, 0.0
+
+    lost_pref = _build_lost_time_prefix(vo_steps[:n])
+    ang_offs = (-5.0, 0.0, 5.0) if use_rot else (0.0,)
+    scores: list[tuple[float, int, str]] = []
+
+    for slug, atlas_in in atlas_candidates.items():
+        pyr = MapAtlasPyramid.from_image(atlas_in)
+        entry = resolve_map_calib(map_calib, slug)
+        tiers = list(entry.get("minimap_sz4k_tiers") or [664, 830])
+        sz256 = [max(20, int(round((tiers[1] if len(tiers) >= 2 else tiers[0]) / 16.0)))]
+
+        nodes: list[tuple[int, tuple[float, float, float, int, float]]] = []
+        for idx, mm, is_bgr, hdg in decoded_picks:
+            cands = _match_minimap_global_256(
+                mm,
+                is_bgr,
+                pyr,
+                sz256,
+                circular_outer=use_rot,
+                top_k=3,
+                heading_deg=hdg,
+                angle_offsets=ang_offs,
+            )
+            for c in cands:
+                if c[0] >= 0.34:
+                    nodes.append((idx, c))
+
+        if not nodes:
+            scores.append((0.0, 0, slug))
+            continue
+
+        m_n = len(nodes)
+        dp = [nd[1][0] for nd in nodes]
+        ln = [1] * m_n
+        for j in range(m_n):
+            ij, cb = nodes[j]
+            vb = vo_steps[ij]
+            for i in range(j):
+                ii, ca = nodes[i]
+                if ii >= ij:
+                    continue
+                va = vo_steps[ii]
+                dt_ij = vb.t - va.t
+                if dt_ij <= 0.5 or dt_ij > 300.0:
+                    continue
+                s_mid = 0.5 * (ca[3] + cb[3]) / 96.0
+                dvx = vb.cum_x_px - va.cum_x_px
+                dvy = vb.cum_y_px - va.cum_y_px
+                dvo_mag = math.hypot(dvx, dvy) * s_mid
+                dt_lost = max(0.0, float(lost_pref[ij] - lost_pref[ii]))
+                err = math.hypot((cb[1] - ca[1]) - dvx * s_mid, (cb[2] - ca[2]) - dvy * s_mid)
+                tol = min(80.0, max(18.0, 0.36 * dvo_mag + 1.8 * dt_lost + 0.05 * dt_ij))
+                if err > tol:
+                    continue
+                cand_sc = dp[i] + cb[0] * (1.0 - 0.28 * (err / tol))
+                if cand_sc > dp[j]:
+                    dp[j] = cand_sc
+                    ln[j] = ln[i] + 1
+
+        bj = int(np.argmax(dp))
+        norm_sc = float(dp[bj]) / float(len(decoded_picks))
+        scores.append((norm_sc, int(ln[bj]), slug))
+
+    scores.sort(key=lambda r: (-r[0], -r[1]))
+    best_sc, best_len, best_slug = scores[0]
+    second_sc = scores[1][0] if len(scores) > 1 else 0.0
+    eff_margin = min(min_margin, 0.035) if is_variant_check else min_margin
+    if best_len >= 2 and best_sc >= min_chain_score and (len(scores) == 1 or (best_sc - second_sc) >= eff_margin):
+        return best_slug, round(float(best_sc), 4)
+    return None, round(float(best_sc), 4)
 
 
 def infer_ring_windows_from_clock(

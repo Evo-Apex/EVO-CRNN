@@ -22,8 +22,10 @@ from preprocess.map_register import (
     fuse_vo_and_anchors,
     get_known_ring_radii_norm,
     get_ring_radius_norm,
+    identify_map_from_minimap,
     infer_ring_windows_from_clock,
     is_fullmap_open,
+    is_minimap_steady_96,
     load_map_calibration,
     reconstruct_safe_zones_from_minimap,
     register_vo_mosaic_to_map,
@@ -566,6 +568,84 @@ class TestMapRegister(unittest.TestCase):
         self.assertGreater(sc, 80.0)
         self.assertGreater(ratio, 2.0)
         self.assertLess(ang_err, 5.0)
+
+    def test_p11_steady_check_auto_map_id_grad_fallback_and_similarity_closure(self) -> None:
+        # 验证极轻量平稳帧差检测
+        g1 = np.full((96, 96), 60, dtype=np.uint8)
+        g2 = g1.copy()
+        g2[30:50, 30:50] = 63
+        g3 = np.full((96, 96), 140, dtype=np.uint8)
+        ok_s, mad_s = is_minimap_steady_96(g1, g2)
+        ok_m, mad_m = is_minimap_steady_96(g1, g3)
+        self.assertTrue(ok_s)
+        self.assertLess(mad_s, 3.0)
+        self.assertFalse(ok_m)
+        self.assertGreater(mad_m, 40.0)
+
+        # 验证三张不同合成底图上的盲认地图 VO 链判别与亮度反相雪地梯度回退
+        atlas_a = _make_synthetic_atlas(1024, seed=101)
+        atlas_b = _make_synthetic_atlas(1024, seed=202)
+        atlas_c = _make_synthetic_atlas(1024, seed=303)
+        cands = {
+            "worlds_edge": MapAtlasPyramid.from_image(atlas_a),
+            "olympus": MapAtlasPyramid.from_image(atlas_b),
+            "storm_point": MapAtlasPyramid.from_image(atlas_c),
+        }
+        calib_doc = load_map_calibration()
+        we_cal = resolve_map_calib(calib_doc, "worlds_edge")
+        span_norm = 830.0 / 4096.0
+        n = 14
+        ts = [float(i * 4.0) for i in range(n)]
+        gt_xy = [(0.30 + 0.28 * (i / float(n - 1)), 0.40 + 0.14 * math.sin(i * 0.35)) for i in range(n)]
+        frames = [_render_synthetic_minimap(atlas_a, nx, ny, span_norm, rotate=False) for nx, ny in gt_xy]
+        vo = estimate_trajectory_odometry(frames, ts, [0] * n, minimap_rotate=False)
+        pred_slug, pred_sc = identify_map_from_minimap(frames, vo, cands, calib_doc, max_keyframes=6)
+        self.assertEqual(pred_slug, "worlds_edge")
+        self.assertGreater(pred_sc, 0.50)
+
+        # 模拟冬季雪地极端亮度反相 原始彩色亮度链必然失效但梯度幅值回退应准确锁定原图
+        inv_frames = [(255 - f).astype(np.uint8) for f in frames]
+        vo_inv = estimate_trajectory_odometry(inv_frames, ts, [0] * n, minimap_rotate=False)
+        anc_inv = register_vo_mosaic_to_map(inv_frames, vo_inv, cands["worlds_edge"], we_cal, max_anchors=8)
+        self.assertGreaterEqual(len(anc_inv), 2)
+        self.assertTrue(any(a.source == "minimap_grad" for a in anc_inv))
+        trk_inv = fuse_vo_and_anchors(vo_inv, anc_inv, we_cal)
+        errs_inv = [math.hypot(p.minimap_xy[0] - gx, p.minimap_xy[1] - gy) for p, (gx, gy) in zip(trk_inv, gt_xy) if p.minimap_xy is not None]
+        self.assertLess(float(np.median(errs_inv)), 0.015)
+
+        # 验证有界二维相似闭合能削平带系统性角偏的弧形漂移
+        ang_bias = math.radians(3.5)
+        cb, sb = math.cos(ang_bias), math.sin(ang_bias)
+        s_px = 4096.0 * 96.0 / 830.0
+        vo_biased: list[VoStep] = []
+        for i, (nx, ny) in enumerate(gt_xy):
+            dx_true = (nx - gt_xy[0][0]) * s_px
+            dy_true = (ny - gt_xy[0][1]) * s_px
+            cx_b = cb * dx_true - sb * dy_true
+            cy_b = sb * dx_true + cb * dy_true
+            vo_biased.append(
+                VoStep(
+                    t=ts[i],
+                    segment_id=0,
+                    dx_px=0.0,
+                    dy_px=0.0,
+                    cum_x_px=cx_b,
+                    cum_y_px=cy_b,
+                    confidence=0.95,
+                    inliers=28,
+                    psr=15.0,
+                    dt=4.0,
+                    method="lk_rigid",
+                    state="locked",
+                )
+            )
+        end_ancs = [
+            MapAnchor(t=ts[0], segment_id=0, xy=gt_xy[0], conf=0.95, source="fullmap_m", frame_idx=0, sz4k=830.0),
+            MapAnchor(t=ts[-1], segment_id=0, xy=gt_xy[-1], conf=0.95, source="fullmap_m", frame_idx=n - 1, sz4k=830.0),
+        ]
+        trk_sim = fuse_vo_and_anchors(vo_biased, end_ancs, we_cal)
+        mid_errs = [math.hypot(p.minimap_xy[0] - gx, p.minimap_xy[1] - gy) for p, (gx, gy) in zip(trk_sim, gt_xy) if p.minimap_xy is not None]
+        self.assertLess(max(mid_errs), 0.004)
 
 
 if __name__ == "__main__":
