@@ -641,10 +641,11 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
     max-height: calc(100vh - 28px);
     overflow-x: hidden;
     overflow-y: auto;
-    scrollbar-gutter: stable;
     overscroll-behavior: contain;
-    scrollbar-width: thin;
-    scrollbar-color: var(--table-scroll-thumb) var(--table-scroll-track);
+    scrollbar-width: none;
+  }
+  .rec-watch.is-combat-side .rec-combat::-webkit-scrollbar {
+    display: none;
   }
   .rec-watch.is-combat-side .rlay-dock-edge {
     display: block;
@@ -692,34 +693,15 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
   max-block-size: var(--rwatch-fights-h, 340px);
   overflow-x: hidden;
   overflow-y: auto;
-  scrollbar-gutter: stable;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--table-scroll-thumb) var(--table-scroll-track);
-  padding-inline-end: 2px;
+  scrollbar-width: none;
+}
+.rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar {
+  display: none;
 }
 html:not(.in-app):has(.rec-watch),
 html:not(.in-app):has(.rpage) {
   scrollbar-gutter: stable;
-}
-@supports not (scrollbar-color: auto) {
-  .rec-watch.is-combat-side .rec-combat,
-  .rec-combat-fights-pane .rec-combat-fights {
-    scrollbar-width: auto;
-  }
-  .rec-watch.is-combat-side .rec-combat::-webkit-scrollbar,
-  .rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar {
-    width: 8px;
-  }
-  .rec-watch.is-combat-side .rec-combat::-webkit-scrollbar-thumb,
-  .rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar-thumb {
-    background: var(--table-scroll-thumb);
-    border-radius: 999px;
-  }
-  .rec-watch.is-combat-side .rec-combat::-webkit-scrollbar-track,
-  .rec-combat-fights-pane .rec-combat-fights::-webkit-scrollbar-track {
-    background: var(--table-scroll-track);
-  }
 }
 .rec-combat-press-empty { margin: 8px 0 0; font-size: 12.5px; }
 .rec-combat-press-empty[hidden] { display: none; }
