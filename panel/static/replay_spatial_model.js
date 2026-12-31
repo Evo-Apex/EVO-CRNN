@@ -290,9 +290,11 @@
     var ringDecisions = Array.isArray(replay.ring_decisions) ? replay.ring_decisions : [];
     var rawSpectate = Array.isArray(replay.spectate_tracks) ? replay.spectate_tracks : [];
     var pregamePhases = (replay.pregame_phases && typeof replay.pregame_phases === "object") ? replay.pregame_phases : null;
-    var spreadPts = (replay.squad_spread && Array.isArray(replay.squad_spread.points))
-      ? replay.squad_spread.points.slice().sort(function (a, b) { return (Number(a.t) || 0) - (Number(b.t) || 0); })
+    var spreadObj = (replay.squad_spread && typeof replay.squad_spread === "object") ? replay.squad_spread : null;
+    var spreadPts = (spreadObj && Array.isArray(spreadObj.points))
+      ? spreadObj.points.slice().sort(function (a, b) { return (Number(a.t) || 0) - (Number(b.t) || 0); })
       : [];
+    var slotHuesDeg = (spreadObj && Array.isArray(spreadObj.slot_hues_deg)) ? spreadObj.slot_hues_deg : [];
     var mapSpanMeters = Number(replay.map_span_meters);
     if (!Number.isFinite(mapSpanMeters) || mapSpanMeters <= 0) mapSpanMeters = null;
 
@@ -679,6 +681,7 @@
       ringsByRound: ringsByRound,
       roundWindows: roundWindows,
       spreadPts: spreadPts,
+      slotHuesDeg: slotHuesDeg,
       mapSpanMeters: mapSpanMeters,
       fights: fightZones,
       events: mappedEvents,
@@ -794,40 +797,282 @@
     return best;
   }
 
+  // 按槽位提取单点队友坐标与状态 兼容旧版数组
+  function extractPointMateMap(pt) {
+    var map = {};
+    if (!pt) return { map: map, hasStructured: false };
+    if (Array.isArray(pt.mates)) {
+      for (var i = 0; i < pt.mates.length; i++) {
+        var m = pt.mates[i];
+        if (!m || !validXY(m.xy)) continue;
+        var slot = Number.isFinite(Number(m.slot)) ? Number(m.slot) : i;
+        var st = (m.state === "knocked" || m.state === "estimated") ? m.state : "live";
+        var distM = (m.dist_m != null && Number.isFinite(Number(m.dist_m))) ? Number(m.dist_m) : null;
+        map[slot] = {
+          slot: slot,
+          xy: [Number(m.xy[0]), Number(m.xy[1])],
+          dist_m: distM,
+          state: st,
+          source: m.source || "minimap"
+        };
+      }
+      return { map: map, hasStructured: true };
+    }
+    if (Array.isArray(pt.mates_xy) && pt.mates_xy.length) {
+      for (var j = 0; j < pt.mates_xy.length; j++) {
+        var lxy = pt.mates_xy[j];
+        if (!validXY(lxy)) continue;
+        map[j] = {
+          slot: j,
+          xy: [Number(lxy[0]), Number(lxy[1])],
+          dist_m: null,
+          state: "live",
+          source: "minimap"
+        };
+      }
+    }
+    return { map: map, hasStructured: false };
+  }
+
+  // 合并相邻插值端点的队友状态
+  function mergeMateState(sa, sb) {
+    if (sa === "knocked" || sb === "knocked") return "knocked";
+    if (sa === "estimated" || sb === "estimated") return "estimated";
+    return "live";
+  }
+
+  // 按槽位进行队友轨迹插值 兼容旧版数组并提取视野外槽位与近距记录
+  function interpolateTeammatesAt(sp, t, segId) {
+    var allAnchors = (sp && (sp.allAnchors || sp.anchors)) || [];
+    var spreadPts = (sp && Array.isArray(sp.spreadPts)) ? sp.spreadPts : [];
+    var spreadInfo = findSpreadAt(spreadPts, t, segId);
+    var mateNearRecently = false;
+    var recentNearSlots = { 0: false, 1: false };
+    var teammateSlots = [];
+    var tmSource = "fullmap";
+    var oorSlots = [];
+
+    if (spreadPts.length) {
+      // 二分查找当前时间两侧的同段扩散点
+      var n = spreadPts.length;
+      var lo = 0, hi = n;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if ((Number(spreadPts[mid].t) || 0) < t) lo = mid + 1;
+        else hi = mid;
+      }
+
+      // 统计邻近时间窗内的近距槽位与旧版近距标记
+      for (var bl = lo - 1; bl >= 0; bl--) {
+        var mpL = spreadPts[bl];
+        var dtL = t - (Number(mpL.t) || 0);
+        if (dtL > 6.0) break;
+        if (segId != null && mpL.segment_id != null && Number(mpL.segment_id) !== Number(segId)) continue;
+        if (mpL.nearest_mate_m != null && Number(mpL.nearest_mate_m) <= 40.0) mateNearRecently = true;
+        if (Array.isArray(mpL.mates)) {
+          for (var ml = 0; ml < mpL.mates.length; ml++) {
+            var mmL = mpL.mates[ml];
+            if (mmL && Number.isFinite(Number(mmL.slot)) && mmL.dist_m != null && Number.isFinite(Number(mmL.dist_m)) && Number(mmL.dist_m) <= 35.0) {
+              recentNearSlots[Number(mmL.slot)] = true;
+            }
+          }
+        }
+      }
+      for (var br = lo; br < n; br++) {
+        var mpR = spreadPts[br];
+        var dtR = (Number(mpR.t) || 0) - t;
+        if (dtR > 6.0) break;
+        if (segId != null && mpR.segment_id != null && Number(mpR.segment_id) !== Number(segId)) continue;
+        if (mpR.nearest_mate_m != null && Number(mpR.nearest_mate_m) <= 40.0) mateNearRecently = true;
+        if (Array.isArray(mpR.mates)) {
+          for (var mr = 0; mr < mpR.mates.length; mr++) {
+            var mmR = mpR.mates[mr];
+            if (mmR && Number.isFinite(Number(mmR.slot)) && mmR.dist_m != null && Number.isFinite(Number(mmR.dist_m)) && Number(mmR.dist_m) <= 35.0) {
+              recentNearSlots[Number(mmR.slot)] = true;
+            }
+          }
+        }
+      }
+
+      var leftPt = null;
+      for (var li = lo - 1; li >= 0; li--) {
+        var lp = spreadPts[li];
+        if (t - (Number(lp.t) || 0) > 4.0) break;
+        if (segId != null && lp.segment_id != null && Number(lp.segment_id) !== Number(segId)) continue;
+        leftPt = lp;
+        break;
+      }
+      var rightPt = null;
+      for (var ri = lo; ri < n; ri++) {
+        var rp = spreadPts[ri];
+        if ((Number(rp.t) || 0) - t > 4.0) break;
+        if (segId != null && rp.segment_id != null && Number(rp.segment_id) !== Number(segId)) continue;
+        rightPt = rp;
+        break;
+      }
+
+      var leftDt = leftPt ? (t - (Number(leftPt.t) || 0)) : Infinity;
+      var rightDt = rightPt ? ((Number(rightPt.t) || 0) - t) : Infinity;
+      var nearestPt = (leftDt <= rightDt) ? leftPt : rightPt;
+      var nearestDt = Math.min(leftDt, rightDt);
+      var infoA = extractPointMateMap(leftPt);
+      var infoB = extractPointMateMap(rightPt);
+
+      if (rightPt && rightDt <= 1e-6) {
+        var exactKeys = Object.keys(infoB.map).map(Number).sort(function (x, y) { return x - y; });
+        for (var ei = 0; ei < exactKeys.length; ei++) {
+          var em = infoB.map[exactKeys[ei]];
+          teammateSlots.push({
+            slot: em.slot,
+            xy: [em.xy[0], em.xy[1]],
+            dist_m: em.dist_m,
+            state: em.state,
+            source: em.source
+          });
+        }
+      } else if (infoA.hasStructured || infoB.hasStructured) {
+        // 优先按槽位在相邻同段点间线性插值
+        var sameSeg = Boolean(leftPt && rightPt && (leftPt.segment_id == null || rightPt.segment_id == null || Number(leftPt.segment_id) === Number(rightPt.segment_id)));
+        var span = (leftPt && rightPt) ? ((Number(rightPt.t) || 0) - (Number(leftPt.t) || 0)) : Infinity;
+        var canInterp = Boolean(sameSeg && leftPt !== rightPt && span > 1e-6 && span <= 4.0);
+        var slotSet = {};
+        var keysA = Object.keys(infoA.map);
+        var keysB = Object.keys(infoB.map);
+        for (var ka = 0; ka < keysA.length; ka++) slotSet[keysA[ka]] = true;
+        for (var kb = 0; kb < keysB.length; kb++) slotSet[keysB[kb]] = true;
+        var sortedSlots = Object.keys(slotSet).map(Number).sort(function (x, y) { return x - y; });
+        for (var si = 0; si < sortedSlots.length; si++) {
+          var s = sortedSlots[si];
+          var ma = infoA.map[s] || null;
+          var mb = infoB.map[s] || null;
+          if (canInterp && infoA.hasStructured && infoB.hasStructured && ma && mb) {
+            var u = clamp((t - (Number(leftPt.t) || 0)) / Math.max(1e-6, span), 0, 1);
+            var dInterp = (ma.dist_m != null && mb.dist_m != null)
+              ? (ma.dist_m + (mb.dist_m - ma.dist_m) * u)
+              : (u <= 0.5 ? ma.dist_m : mb.dist_m);
+            teammateSlots.push({
+              slot: s,
+              xy: [ma.xy[0] + (mb.xy[0] - ma.xy[0]) * u, ma.xy[1] + (mb.xy[1] - ma.xy[1]) * u],
+              dist_m: dInterp,
+              state: mergeMateState(ma.state, mb.state),
+              source: u <= 0.5 ? ma.source : mb.source
+            });
+          } else {
+            var useA = Boolean(ma && leftDt <= 2.5);
+            var useB = Boolean(mb && rightDt <= 2.5);
+            var chosen = (useA && useB) ? (leftDt <= rightDt ? ma : mb) : (useA ? ma : (useB ? mb : null));
+            if (chosen) {
+              teammateSlots.push({
+                slot: s,
+                xy: [chosen.xy[0], chosen.xy[1]],
+                dist_m: chosen.dist_m,
+                state: chosen.state,
+                source: chosen.source
+              });
+            }
+          }
+        }
+      } else if (nearestPt && nearestDt <= 2.5) {
+        // 旧版无结构化队友字段时按最近单点取值
+        var nInfo = (nearestPt === rightPt) ? infoB : infoA;
+        var nKeys = Object.keys(nInfo.map).map(Number).sort(function (x, y) { return x - y; });
+        for (var ni = 0; ni < nKeys.length; ni++) {
+          var nm = nInfo.map[nKeys[ni]];
+          teammateSlots.push({
+            slot: nm.slot,
+            xy: [nm.xy[0], nm.xy[1]],
+            dist_m: nm.dist_m,
+            state: nm.state,
+            source: nm.source
+          });
+        }
+      }
+
+      if (teammateSlots.length) {
+        tmSource = "minimap";
+      }
+
+      // 从最近扩散点提取视野外槽位并排除已定位槽位
+      var oorRef = (nearestPt && nearestDt <= 3.0) ? nearestPt : null;
+      if (oorRef && Array.isArray(oorRef.oor_slots)) {
+        var present = {};
+        for (var pi = 0; pi < teammateSlots.length; pi++) present[teammateSlots[pi].slot] = true;
+        for (var oi = 0; oi < oorRef.oor_slots.length; oi++) {
+          var oItem = oorRef.oor_slots[oi];
+          if (!oItem || !Number.isFinite(Number(oItem.slot))) continue;
+          var oSlot = Number(oItem.slot);
+          if (present[oSlot]) continue;
+          var bDeg = (oItem.bearing_deg != null && Number.isFinite(Number(oItem.bearing_deg))) ? Number(oItem.bearing_deg) : null;
+          oorSlots.push({ slot: oSlot, bearing_deg: bDeg });
+        }
+      }
+    }
+
+    if (!teammateSlots.length) {
+      // 兜底读取大地图锚点队友位置
+      var anchorTm = null;
+      for (var ai = 0; ai < allAnchors.length; ai++) {
+        var at = Number(allAnchors[ai].t) || 0;
+        if (at > t) break;
+        if (t - at <= 130.0 && Array.isArray(allAnchors[ai].teammates_xy) && allAnchors[ai].teammates_xy.length) {
+          anchorTm = allAnchors[ai].teammates_xy;
+        }
+      }
+      if (anchorTm) {
+        tmSource = "fullmap";
+        for (var ati = 0; ati < anchorTm.length; ati++) {
+          if (!validXY(anchorTm[ati])) continue;
+          teammateSlots.push({
+            slot: ati,
+            xy: [Number(anchorTm[ati][0]), Number(anchorTm[ati][1])],
+            dist_m: null,
+            state: "live",
+            source: "fullmap"
+          });
+        }
+      }
+    }
+
+    if (oorSlots.length && tmSource === "fullmap" && teammateSlots.length) {
+      var fullPresent = {};
+      for (var fpi = 0; fpi < teammateSlots.length; fpi++) fullPresent[teammateSlots[fpi].slot] = true;
+      oorSlots = oorSlots.filter(function (item) { return !fullPresent[item.slot]; });
+    }
+
+    return {
+      teammateSlots: teammateSlots,
+      teammates: teammateSlots.map(function (item) { return item.xy; }),
+      teammateSource: tmSource,
+      oorSlots: oorSlots,
+      recentNearSlots: recentNearSlots,
+      mateNearRecently: mateNearRecently,
+      spreadInfo: spreadInfo
+    };
+  }
+
   function interpolateRings(sp, t, pose) {
-    var allAnchors = sp.allAnchors || sp.anchors || [];
     var rings = sp.distinctRings || [];
     var observedRings = sp.observedRings || [];
     var ringsByRound = sp.ringsByRound || {};
     var roundWindows = sp.roundWindows || {};
     var segId = pose ? pose.segment_id : null;
 
-    var spreadInfo = findSpreadAt(sp.spreadPts, t, segId);
-    var mateNearRecently = false;
-    for (var mk = 0; sp.spreadPts && mk < sp.spreadPts.length; mk++) {
-      var mp = sp.spreadPts[mk];
-      if (segId != null && mp.segment_id != null && Number(mp.segment_id) !== Number(segId)) continue;
-      if (Math.abs((Number(mp.t) || 0) - t) <= 6.0 && mp.nearest_mate_m != null && Number(mp.nearest_mate_m) <= 40.0) {
-        mateNearRecently = true;
-        break;
-      }
-    }
-    var tm = [], tmSource = "fullmap";
-    if (spreadInfo && Array.isArray(spreadInfo.mates_xy) && spreadInfo.mates_xy.length) {
-      tm = spreadInfo.mates_xy;
-      tmSource = "minimap";
-    } else {
-      for (var ai = 0; ai < allAnchors.length; ai++) {
-        var at = Number(allAnchors[ai].t) || 0;
-        if (at > t) break;
-        if (t - at <= 130.0 && Array.isArray(allAnchors[ai].teammates_xy) && allAnchors[ai].teammates_xy.length) {
-          tm = allAnchors[ai].teammates_xy;
-        }
-      }
-    }
+    var tmInfo = interpolateTeammatesAt(sp, t, segId);
     function pack(cur, nxt, az, round, closing, prog) {
-      var out = { current: cur, next: nxt, activeZone: az, activeRound: round, teammates: tm, teammateSource: tmSource, spreadInfo: spreadInfo };
-      if (closing !== undefined) { out.isClosing = closing; out.closeProgress = prog; out.mateNearRecently = mateNearRecently; }
+      var out = {
+        current: cur,
+        next: nxt,
+        activeZone: az,
+        activeRound: round,
+        teammates: tmInfo.teammates,
+        teammateSlots: tmInfo.teammateSlots,
+        teammateSource: tmInfo.teammateSource,
+        oorSlots: tmInfo.oorSlots,
+        recentNearSlots: tmInfo.recentNearSlots,
+        mateNearRecently: tmInfo.mateNearRecently,
+        spreadInfo: tmInfo.spreadInfo
+      };
+      if (closing !== undefined) { out.isClosing = closing; out.closeProgress = prog; }
       return out;
     }
 
@@ -943,6 +1188,7 @@
     evalRingClockAt: evalRingClockAt,
     interpolatePose: interpolatePose,
     findSpreadAt: findSpreadAt,
+    interpolateTeammatesAt: interpolateTeammatesAt,
     interpolateRings: interpolateRings
   };
 })();

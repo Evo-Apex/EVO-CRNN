@@ -529,26 +529,89 @@
         ctx.restore();
       }
 
-      // 6. 实时队友位置 + 阵型连线/三角几何 + 7. 当前玩家播放头
+      // 按槽位解析队友元数据与双主题配色
       var entities = [];
       var matchMeta = (state.replay && state.replay.match) || {};
-      var tmLegends = Array.isArray(matchMeta.teammates_legend_zh) && matchMeta.teammates_legend_zh.length
-        ? matchMeta.teammates_legend_zh
-        : (Array.isArray(matchMeta.teammates_legend) ? matchMeta.teammates_legend : []);
+      var tmMetaList = Array.isArray(matchMeta.teammates) ? matchMeta.teammates : [];
+      var tmLegendsZh = Array.isArray(matchMeta.teammates_legend_zh) ? matchMeta.teammates_legend_zh : [];
+      var tmLegendsEn = Array.isArray(matchMeta.teammates_legend) ? matchMeta.teammates_legend : [];
+      var tmPalette = [
+        {
+          fill: "#38BDF8",
+          stroke: isLight ? "#0284C7" : "#0B0E14",
+          line: isLight ? "rgba(2, 132, 199, 0.58)" : "rgba(56, 189, 248, 0.55)",
+          halo: isLight ? "rgba(2, 132, 199, 0.22)" : "rgba(56, 189, 248, 0.25)",
+          pill: isLight ? "#0369A1" : "#7DD3FC"
+        },
+        {
+          fill: "#F59E0B",
+          stroke: isLight ? "#D97706" : "#0B0E14",
+          line: isLight ? "rgba(217, 119, 6, 0.58)" : "rgba(245, 158, 11, 0.55)",
+          halo: isLight ? "rgba(217, 119, 6, 0.22)" : "rgba(245, 158, 11, 0.25)",
+          pill: isLight ? "#B45309" : "#FCD34D"
+        }
+      ];
+      function slotMeta(slotIdx) {
+        var s = Number.isFinite(Number(slotIdx)) ? Number(slotIdx) : 0;
+        var entry = null;
+        for (var mi = 0; mi < tmMetaList.length; mi++) {
+          var cand = tmMetaList[mi];
+          if (cand && Number.isFinite(Number(cand.slot)) && Number(cand.slot) === s + 1) {
+            entry = cand;
+            break;
+          }
+        }
+        if (!entry && s >= 0 && s < tmMetaList.length && tmMetaList[s]) {
+          entry = tmMetaList[s];
+        }
+        var legendZh = (entry && entry.legend_zh) ? String(entry.legend_zh) : (tmLegendsZh[s] ? String(tmLegendsZh[s]) : "");
+        var legendRaw = (entry && (entry.legend_zh || entry.legend)) ? String(entry.legend_zh || entry.legend) : (tmLegendsZh[s] || tmLegendsEn[s] || "");
+        var name = (entry && entry.name) ? String(entry.name) : "";
+        return {
+          legendZh: legendZh,
+          legendRaw: legendRaw,
+          name: name,
+          label: legendZh || ("队友 #" + (s + 1))
+        };
+      }
       var playerLegendRaw = matchMeta.legend_zh || matchMeta.legend || matchMeta.legend_en ||
         (state.replay && state.replay.model_meta && state.replay.model_meta.legend) || "";
 
       var validTmPts = [];
-      if (rings.teammates && rings.teammates.length) {
-        for (var ti0 = 0; ti0 < rings.teammates.length; ti0++) {
-          var txy0 = rings.teammates[ti0];
-          if (!validXY(txy0)) continue;
-          var tp0 = worldToScreen(Number(txy0[0]), Number(txy0[1]), cssSize);
-          validTmPts.push({ idx: ti0, xy: [Number(txy0[0]), Number(txy0[1])], px: tp0 });
+      if (Array.isArray(rings.teammateSlots) && rings.teammateSlots.length) {
+        for (var ti0 = 0; ti0 < rings.teammateSlots.length; ti0++) {
+          var ts0 = rings.teammateSlots[ti0];
+          if (!ts0 || !validXY(ts0.xy)) continue;
+          var tSlot0 = Number.isFinite(Number(ts0.slot)) ? Number(ts0.slot) : ti0;
+          var txy0 = [Number(ts0.xy[0]), Number(ts0.xy[1])];
+          validTmPts.push({
+            slot: tSlot0,
+            xy: txy0,
+            px: worldToScreen(txy0[0], txy0[1], cssSize),
+            state: ts0.state || "live",
+            source: ts0.source || rings.teammateSource || "minimap",
+            color: tmPalette[Math.abs(tSlot0) % tmPalette.length],
+            meta: slotMeta(tSlot0)
+          });
+        }
+      } else if (Array.isArray(rings.teammates) && rings.teammates.length) {
+        for (var ti1 = 0; ti1 < rings.teammates.length; ti1++) {
+          var txy1 = rings.teammates[ti1];
+          if (!validXY(txy1)) continue;
+          var txy1Num = [Number(txy1[0]), Number(txy1[1])];
+          validTmPts.push({
+            slot: ti1,
+            xy: txy1Num,
+            px: worldToScreen(txy1Num[0], txy1Num[1], cssSize),
+            state: "live",
+            source: rings.teammateSource || "minimap",
+            color: tmPalette[ti1 % tmPalette.length],
+            meta: slotMeta(ti1)
+          });
         }
       }
 
-      // 当本人与至少 1 名队友坐标可见时，绘制轻量化阵型几何连线（2 名队友时叠加半透明阵型三角区）
+      // 绘制本人与队友阵型连线 双队友叠加半透明阵型三角
       var showSelfPlayhead = Boolean(pose && pose.xy && !spectatePose && !inPregamePreDrop);
       if (showSelfPlayhead && validTmPts.length) {
         var ppForm = worldToScreen(pose.xy[0], pose.xy[1], cssSize);
@@ -559,14 +622,14 @@
           ctx.lineTo(validTmPts[0].px[0], validTmPts[0].px[1]);
           ctx.lineTo(validTmPts[1].px[0], validTmPts[1].px[1]);
           ctx.closePath();
-          ctx.fillStyle = isLight ? "rgba(14, 116, 144, 0.10)" : "rgba(56, 189, 248, 0.11)";
+          ctx.fillStyle = isLight ? "rgba(14, 116, 144, 0.08)" : "rgba(56, 189, 248, 0.09)";
           ctx.fill();
         }
         ctx.setLineDash([4, 4]);
-        ctx.strokeStyle = isLight ? "rgba(14, 116, 144, 0.55)" : "rgba(56, 189, 248, 0.52)";
         ctx.lineWidth = 1.25;
         for (var fi2 = 0; fi2 < validTmPts.length; fi2++) {
           var tObj = validTmPts[fi2];
+          ctx.strokeStyle = tObj.color.line;
           ctx.beginPath();
           ctx.moveTo(ppForm[0], ppForm[1]);
           ctx.lineTo(tObj.px[0], tObj.px[1]);
@@ -582,7 +645,7 @@
             var mTw = ctx.measureText(mTxt).width;
             ctx.fillStyle = isLight ? "rgba(255,255,255,0.84)" : "rgba(11,14,20,0.78)";
             ctx.fillRect(midX - mTw * 0.5 - 3, midY - 6.5, mTw + 6, 12);
-            ctx.fillStyle = isLight ? "#0E7490" : "#7DD3FC";
+            ctx.fillStyle = tObj.color.pill;
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.fillText(mTxt, midX, midY);
@@ -594,34 +657,57 @@
         ctx.restore();
       }
 
+      // 绘制队友圆点与倒地估算状态样式
       for (var ti = 0; ti < validTmPts.length; ti++) {
         var tItem = validTmPts[ti];
         var tp = tItem.px;
-        var tKey = "tm-" + tItem.idx;
+        var tKey = "tm-" + tItem.slot;
         var tHovered = state.hoverKey === tKey;
-        var tRad = tHovered ? 6.5 : 4.4;
+        var tRad = tHovered ? 6.6 : 4.6;
         var distSub = (pose && pose.xy && sp.mapSpanMeters)
           ? (" · 距本人 " + Math.round(Math.hypot(tItem.xy[0] - pose.xy[0], tItem.xy[1] - pose.xy[1]) * sp.mapSpanMeters) + "m")
           : "";
+        var stateLabel = tItem.state === "knocked"
+          ? "倒地位置"
+          : (tItem.state === "estimated"
+            ? "短时估算"
+            : (tItem.source === "fullmap" ? "大地图位置" : "小地图定位"));
+        var subPrefix = tItem.meta.name ? (tItem.meta.name + " · ") : "";
         entities.push({
           key: tKey,
           kind: "teammate",
           x: tp[0],
           y: tp[1],
           hitR: 16,
-          legendRaw: tmLegends[tItem.idx] || "",
-          title: "队友 #" + (tItem.idx + 1),
-          sub: (rings.teammateSource === "minimap" ? "小地图估算" : "大地图位置") + distSub
+          legendRaw: tItem.meta.legendRaw,
+          title: tItem.meta.label,
+          sub: subPrefix + stateLabel + distSub
         });
         ctx.save();
         if (tHovered) {
           ctx.beginPath();
           ctx.arc(tp[0], tp[1], 11, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(56, 189, 248, 0.25)";
+          ctx.fillStyle = tItem.color.halo;
           ctx.fill();
         }
-        ctx.fillStyle = "#38BDF8";
-        ctx.strokeStyle = isLight ? "#FFFFFF" : "#0B0E14";
+        if (tItem.state === "knocked") {
+          ctx.beginPath();
+          ctx.arc(tp[0], tp[1], tRad + 3.2, 0, Math.PI * 2);
+          ctx.strokeStyle = "#F87171";
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+        } else if (tItem.state === "estimated") {
+          ctx.globalAlpha = 0.68;
+          ctx.beginPath();
+          ctx.arc(tp[0], tp[1], tRad + 2.8, 0, Math.PI * 2);
+          ctx.strokeStyle = tItem.color.fill;
+          ctx.lineWidth = 1.3;
+          ctx.setLineDash([2.5, 2.5]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.fillStyle = tItem.color.fill;
+        ctx.strokeStyle = tItem.color.stroke;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.arc(tp[0], tp[1], tRad, 0, Math.PI * 2);
@@ -854,22 +940,51 @@
                 blParts.push(edgeNorm >= 0 ? '<span class="rmap-bl-in">' + rPrefix + "安全区内</span>" : '<span class="rmap-bl-out">' + rPrefix + "圈外</span>");
               }
             }
-            // 实时最近队友距离 队友与自己重合时结合邻近窗避免误报视野外
-            if (rings.spreadInfo && rings.spreadInfo.nearest_mate_m != null) {
+            // 底部状态栏显示可见队友距离与视野外方位
+            if (validTmPts.length === 1) {
+              var oneTmM = null;
+              if (pose.xy && sp.mapSpanMeters) {
+                oneTmM = Math.round(Math.hypot(validTmPts[0].xy[0] - pose.xy[0], validTmPts[0].xy[1] - pose.xy[1]) * sp.mapSpanMeters);
+              } else if (rings.spreadInfo && rings.spreadInfo.nearest_mate_m != null) {
+                oneTmM = Math.round(Number(rings.spreadInfo.nearest_mate_m));
+              }
+              if (oneTmM != null && Number.isFinite(oneTmM)) {
+                blParts.push("<span>" + escapeHtml(validTmPts[0].meta.label) + " " + oneTmM + "m</span>");
+              }
+            } else if (validTmPts.length >= 2) {
+              var minTmM = Infinity;
+              if (pose.xy && sp.mapSpanMeters) {
+                for (var dm = 0; dm < validTmPts.length; dm++) {
+                  var distM = Math.hypot(validTmPts[dm].xy[0] - pose.xy[0], validTmPts[dm].xy[1] - pose.xy[1]) * sp.mapSpanMeters;
+                  if (distM < minTmM) minTmM = distM;
+                }
+              } else if (rings.spreadInfo && rings.spreadInfo.nearest_mate_m != null) {
+                minTmM = Number(rings.spreadInfo.nearest_mate_m);
+              }
+              if (Number.isFinite(minTmM)) blParts.push("<span>队友 " + Math.round(minTmM) + "m</span>");
+            } else if (rings.spreadInfo && rings.spreadInfo.nearest_mate_m != null) {
               blParts.push("<span>队友 " + Math.round(Number(rings.spreadInfo.nearest_mate_m)) + "m</span>");
-            } else if (rings.spreadInfo && rings.spreadInfo.out_of_range_count > 0) {
+            }
+            if (Array.isArray(rings.oorSlots) && rings.oorSlots.length) {
+              var oorLim = Math.min(2, rings.oorSlots.length);
+              for (var oi = 0; oi < oorLim; oi++) {
+                var oItem = rings.oorSlots[oi];
+                var oMeta = slotMeta(oItem.slot);
+                if (rings.recentNearSlots && rings.recentNearSlots[oItem.slot]) {
+                  blParts.push("<span>" + escapeHtml(oMeta.label) + "在附近</span>");
+                } else if (oItem.bearing_deg != null && Number.isFinite(Number(oItem.bearing_deg))) {
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(oMeta.label) + "在" + compassDir(Number(oItem.bearing_deg)) + "方向 · 视野外</span>");
+                } else {
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(oMeta.label) + "在视野外</span>");
+                }
+              }
+            } else if (!validTmPts.length && rings.spreadInfo && rings.spreadInfo.out_of_range_count > 0 && rings.spreadInfo.nearest_mate_m == null) {
+              // 旧版无分槽位视野外字段时保持原有状态文案
               if (rings.mateNearRecently) {
                 blParts.push("<span>队友在附近</span>");
               } else {
                 blParts.push('<span class="rmap-bl-out">队友在视野外</span>');
               }
-            } else if (pose.xy && validTmPts.length && sp.mapSpanMeters) {
-              var minTmM = Infinity;
-              for (var dm = 0; dm < validTmPts.length; dm++) {
-                var distM = Math.hypot(validTmPts[dm].xy[0] - pose.xy[0], validTmPts[dm].xy[1] - pose.xy[1]) * sp.mapSpanMeters;
-                if (distM < minTmM) minTmM = distM;
-              }
-              if (Number.isFinite(minTmM)) blParts.push("<span>队友 " + Math.round(minTmM) + "m</span>");
             }
             if (pose.heading_deg != null) {
               blParts.push("<span>朝向 " + Math.round(pose.heading_deg) + "° " + compassDir(pose.heading_deg) + "</span>");

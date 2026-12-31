@@ -530,9 +530,11 @@ def _scan_video_map_channel(
                     ring_closing = False
                     ring_phase: int | None = None
                     mm_blobs: list[Any] = []
+                    mm_bgr_96: np.ndarray | None = None
                     if has_mm:
                         mm_bgr = extract_minimap_96_bgr(frame, game_ratio=game_ratio)
                         if mm_bgr is not None:
+                            mm_bgr_96 = mm_bgr
                             if mh is not None:
                                 mm_blobs = mh.extract_minimap_teammate_blobs_96(mm_bgr, is_rot=bool(minimap_rotate))
                             mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
@@ -579,6 +581,7 @@ def _scan_video_map_channel(
                             "t": round(t_sec, 3),
                             "segment_id": seg_cur,
                             "frame_96": mm_frame,
+                            "mm_bgr_96": mm_bgr_96,
                             "has_minimap": bool(has_mm and mm_frame is not None),
                             "compass_bgr": cmp_bgr,
                             "clock_bgr": clock_bgr,
@@ -613,6 +616,7 @@ def _finalize_map_slots(
         return {
             "mm_slots": [],
             "frames_96": [],
+            "frames_bgr_96": [],
             "vo_steps": [],
             "headings_deg": [],
             "skydive_mask": [],
@@ -675,6 +679,7 @@ def _finalize_map_slots(
 
     aligned_steps: list[minimap_vo.VoStep] = []
     aligned_frames: list[np.ndarray] = []
+    aligned_bgr_96: list[np.ndarray | None] = []
     aligned_headings: list[float | None] = []
     aligned_clocks_raw: list[tuple[float, int | None, bool | None]] = []
     aligned_phases: list[int | None] = []
@@ -692,6 +697,7 @@ def _finalize_map_slots(
             last_cum_x, last_cum_y = float(st.cum_x_px), float(st.cum_y_px)
             aligned_steps.append(st)
             aligned_frames.append(slot["frame_96"])
+            aligned_bgr_96.append(slot.get("mm_bgr_96"))
             aligned_headings.append(hdg if hdg is not None else st.heading_deg)
             aligned_clocks_raw.append((float(slot["t"]), ck, slot.get("ring_closing")))
             aligned_phases.append(slot.get("ring_phase"))
@@ -714,6 +720,7 @@ def _finalize_map_slots(
                 )
             )
             aligned_frames.append(zero_frame)
+            aligned_bgr_96.append(None)
             aligned_headings.append(None)
             aligned_clocks_raw.append((float(slot["t"]), None, None))
             aligned_phases.append(None)
@@ -727,6 +734,7 @@ def _finalize_map_slots(
     return {
         "mm_slots": mm_slots,
         "frames_96": aligned_frames,
+        "frames_bgr_96": aligned_bgr_96,
         "vo_steps": aligned_steps,
         "headings_deg": aligned_headings,
         "skydive_mask": skydive_mask,
@@ -1295,7 +1303,12 @@ def analyze_video_to_replay(
                 decode_meta["high_freq_windows"] = int(hf_res.get("windows_count") or 0)
                 decode_meta["micro_samples_count"] = len(micro_samples)
 
-        if with_map_track and (merged_vitals or scan_out.get("blobs_per_frame") or reg_meta.get("fused_objs")):
+        if with_map_track and (
+            merged_vitals
+            or scan_out.get("blobs_per_frame")
+            or scan_out.get("frames_bgr_96")
+            or reg_meta.get("fused_objs")
+        ):
             micro = synthesize_micro_hud_analytics(
                 vitals_ticks=merged_vitals,
                 blobs_per_frame=scan_out.get("blobs_per_frame") or (),
@@ -1303,11 +1316,13 @@ def analyze_video_to_replay(
                 fused_objs=reg_meta.get("fused_objs") or (),
                 vo_steps=scan_out.get("vo_steps") or (),
                 anchors_objs=reg_meta.get("anchors_objs") or (),
+                fullmap_anchors=fullmap_anchors,
                 atlas_ref=reg_meta.get("atlas_ref"),
                 map_calib=reg_meta.get("map_calib"),
                 headings_deg=scan_out.get("headings_deg"),
                 minimap_rotate=priors_all.get("detected_minimap_rotate"),
                 events=payload.get("events") or (),
+                frames_bgr_96=scan_out.get("frames_bgr_96") or (),
             )
             fv_map = micro.get("fight_vitals_by_id") or {}
             for fw in payload.get("fights") or ():

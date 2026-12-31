@@ -51,6 +51,9 @@ def _serialize_anchor(anchor: Any) -> dict[str, Any] | None:
     teammates = _obj_field(anchor, "teammates_xy")
     if isinstance(teammates, (list, tuple)) and teammates:
         out["teammates_xy"] = [[round(float(p[0]), 5), round(float(p[1]), 5)] for p in teammates if p is not None and len(p) >= 2]
+    teammates_hues = _obj_field(anchor, "teammates_hues_deg")
+    if isinstance(teammates_hues, (list, tuple)) and teammates_hues:
+        out["teammates_hues_deg"] = [round(float(h) % 360.0, 1) for h in teammates_hues if h is not None]
     zoomed = _obj_field(anchor, "zoomed")
     if zoomed is not None:
         out["zoomed"] = bool(zoomed)

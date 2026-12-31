@@ -21,6 +21,7 @@ from .atlas import (
     _is_color_frame_fast,
     get_known_ring_radii_norm,
     resolve_map_calib,
+    sample_atlas_patch_96,
 )
 from .minimap_vo import VoStep
 
@@ -182,40 +183,8 @@ def infer_ring_windows_from_clock(
     return out_w
 
 
-def _sample_atlas_patch_96(
-    pyr: MapAtlasPyramid,
-    cx_n: float,
-    cy_n: float,
-    sz4k: float,
-    *,
-    need_bgr: bool,
-) -> tuple[np.ndarray, np.ndarray | None]:
-    """按归一化坐标与视野尺度从底图采样对齐的九十六像素切片"""
-    half_1024 = (sz4k / 4096.0) * 1024.0 * 0.5
-    scale = (2.0 * half_1024) / 96.0
-    mat = np.array(
-        [[scale, 0.0, cx_n * 1024.0 - 47.5 * scale], [0.0, scale, cy_n * 1024.0 - 47.5 * scale]],
-        dtype=np.float32,
-    )
-    ag = cv2.warpAffine(
-        pyr.gray_1024,
-        mat,
-        (96, 96),
-        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
-    ab = (
-        cv2.warpAffine(
-            pyr.bgr_1024,
-            mat,
-            (96, 96),
-            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        if need_bgr
-        else None
-    )
-    return ag, ab
+# 保留历史私有别名 统一复用底图模块公开的九十六像素对齐采样接口
+_sample_atlas_patch_96 = sample_atlas_patch_96
 
 
 def detect_minimap_guide_ray(

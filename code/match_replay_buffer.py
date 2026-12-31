@@ -63,6 +63,26 @@ from replay_analysis import (
 )
 
 _UNSET = object()
+_ENCODE_CRCB_FN: Any = _UNSET
+
+
+def _encode_minimap_crcb_48(mm_bgr: np.ndarray) -> np.ndarray | None:
+    """惰性加载队友模块 压缩小地图色度缓冲"""
+    global _ENCODE_CRCB_FN
+    if _ENCODE_CRCB_FN is _UNSET:
+        try:
+            import replay_teammates
+
+            _ENCODE_CRCB_FN = getattr(replay_teammates, "encode_minimap_crcb_48", None)
+        except Exception:
+            _ENCODE_CRCB_FN = None
+    fn = _ENCODE_CRCB_FN
+    if fn is None:
+        return None
+    try:
+        return fn(mm_bgr)
+    except Exception:
+        return None
 
 # 严禁包含 alive / knocked / spectating / alt_tab 等任何非终局理由
 SEAL_ALLOWED_REASONS = frozenset(
@@ -279,9 +299,11 @@ class SealedMatchBuffer:
                 mh = try_load_micro_hud()
                 has_mm = has_minimap_frame(frame, game_ratio=self._game_ratio)
                 mm_blobs: list[Any] = []
+                mm_crcb_48: np.ndarray | None = None
                 if has_mm:
                     mm_bgr = extract_minimap_96_bgr(frame, game_ratio=self._game_ratio)
                     if mm_bgr is not None:
+                        mm_crcb_48 = _encode_minimap_crcb_48(mm_bgr)
                         if mh is not None:
                             mm_blobs = mh.extract_minimap_teammate_blobs_96(mm_bgr, is_rot=False)
                         mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
@@ -323,6 +345,7 @@ class SealedMatchBuffer:
                         "t": t_rel,
                         "segment_id": seg_id,
                         "frame_96": mm_frame,
+                        "mm_crcb_48": mm_crcb_48,
                         "has_minimap": bool(has_mm and mm_frame is not None),
                         "compass_bgr": compass_bgr if has_mm else None,
                         "blobs": mm_blobs,
@@ -519,6 +542,8 @@ class SealedMatchBuffer:
         # 终局在锁外执行零 PyTorch 双路里程计（LK + 2D FFT）与 map_register 全局配准
         reg_meta: dict[str, Any] = {}
         aligned_steps: list[minimap_vo.VoStep] = []
+        aligned_frames: list[np.ndarray] = []
+        aligned_crcb_48: list[np.ndarray | None] = []
         aligned_headings: list[float | None] = []
         blobs_per_frame: list[list[Any]] = []
         match_meta_eff = dict(match_meta or {})
@@ -559,7 +584,6 @@ class SealedMatchBuffer:
                 else []
             )
             vo_by_idx = {slot_i: (st, hdg) for slot_i, st, hdg in zip(valid_idx, vo_valid, mm_headings)}
-            aligned_frames: list[np.ndarray] = []
             skydive_mask: list[bool] = []
             zero_frame = np.zeros((minimap_vo.VO_SIZE, minimap_vo.VO_SIZE), dtype=np.uint8)
             last_cum_x, last_cum_y = 0.0, 0.0
@@ -576,6 +600,7 @@ class SealedMatchBuffer:
                     f96 = mf.get("frame_96") if mf.get("frame_96") is not None else mf.get("gray_96")
                     aligned_steps.append(st_i)
                     aligned_frames.append(f96)
+                    aligned_crcb_48.append(mf.get("mm_crcb_48"))
                     aligned_headings.append(hdg_i if hdg_i is not None else st_i.heading_deg)
                     skydive_mask.append(False)
                 else:
@@ -596,6 +621,7 @@ class SealedMatchBuffer:
                         )
                     )
                     aligned_frames.append(zero_frame)
+                    aligned_crcb_48.append(None)
                     aligned_headings.append(None)
                     skydive_mask.append(True)
 
@@ -678,7 +704,7 @@ class SealedMatchBuffer:
             ended_at=now_iso,
             source="live_sealed",
         )
-        if vitals_ticks or blobs_per_frame or reg_meta.get("fused_objs"):
+        if vitals_ticks or blobs_per_frame or any(c is not None for c in aligned_crcb_48) or reg_meta.get("fused_objs"):
             micro = synthesize_micro_hud_analytics(
                 vitals_ticks=vitals_ticks,
                 blobs_per_frame=blobs_per_frame,
@@ -686,11 +712,14 @@ class SealedMatchBuffer:
                 fused_objs=reg_meta.get("fused_objs") or (),
                 vo_steps=aligned_steps,
                 anchors_objs=reg_meta.get("anchors_objs") or (),
+                fullmap_anchors=anchors,
                 atlas_ref=reg_meta.get("atlas_ref"),
                 map_calib=reg_meta.get("map_calib"),
                 headings_deg=aligned_headings or None,
                 minimap_rotate=priors_all.get("minimap_rotate"),
                 events=payload.get("events") or (),
+                frames_96=aligned_frames,
+                frames_crcb_48=aligned_crcb_48,
             )
             fv_map = micro.get("fight_vitals_by_id") or {}
             for fw in payload.get("fights") or ():

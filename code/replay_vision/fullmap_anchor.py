@@ -34,6 +34,16 @@ from .minimap_register import _refine_minimap_1024
 FULLMAP_FOOTER_Y = 0.935
 
 
+def _circular_hue_median_deg(hues_deg: Sequence[float]) -> float | None:
+    """计算抗零度环绕折返的圆周色相中位角"""
+    if not hues_deg:
+        return None
+    rad = np.deg2rad(np.asarray(hues_deg, dtype=np.float64))
+    mean_ang = math.degrees(math.atan2(float(np.median(np.sin(rad))), float(np.median(np.cos(rad))))) % 360.0
+    offsets = ((np.asarray(hues_deg, dtype=np.float64) - mean_ang + 180.0) % 360.0) - 180.0
+    return float((mean_ang + float(np.median(offsets))) % 360.0)
+
+
 def is_fullmap_open(
     frame_bgr: np.ndarray,
     *,
@@ -207,14 +217,14 @@ def _detect_fullmap_arrows(
     nearby_heading_deg: float | None = None,
     minimap_rotate: bool = False,
     map_calib: dict[str, Any] | None = None,
-) -> tuple[tuple[float, float] | None, list[tuple[float, float]]]:
-    """结合底图差分与紧邻小地图自定位提取本人及队友归一化坐标"""
+) -> tuple[tuple[float, float] | None, list[tuple[float, float]], list[float]]:
+    """结合底图差分与紧邻小地图自定位提取本人及队友归一化坐标与色相"""
     h, w = map_bgr.shape[:2]
     ax0, ay0, ax1, ay1 = viewport_norm
     view_span_x = ax1 - ax0
     view_span_y = ay1 - ay0
     if view_span_x <= 0.05 or view_span_y <= 0.05:
-        return None, []
+        return None, [], []
 
     # 用参考底图对应视口做三维 BGR 色差 兼容原色全部三色队标及所有色盲模式
     cx0 = int(round(np.clip(ax0, 0.0, 1.0) * 512.0))
@@ -267,9 +277,17 @@ def _detect_fullmap_arrows(
         sub_s = ss[yb : yb + int(bh), xb : xb + int(bw)]
         sub_v = vv[yb : yb + int(bh), xb : xb + int(bw)]
         sub_m = fg_mask[yb : yb + int(bh), xb : xb + int(bw)]
-        med_h = float(np.median(sub_h[sub_m])) if sub_m.any() else 0.0
+        hue_deg_opt = (
+            _circular_hue_median_deg((sub_h[sub_m].astype(np.float32) * 2.0).tolist())
+            if sub_m.any()
+            else None
+        )
+        hue_deg = float(hue_deg_opt) % 360.0 if hue_deg_opt is not None else 0.0
+        med_h = hue_deg * 0.5
         peak_v = float(sub_v[sub_m].max()) if sub_m.any() else 0.0
         med_s = float(np.median(sub_s[sub_m])) if sub_m.any() else 0.0
+        sub_diff = diff_bgr[yb : yb + int(bh), xb : xb + int(bw)]
+        med_diff = float(np.median(sub_diff[sub_m])) if sub_m.any() else 0.0
         # 区分常见原色与色盲队标色相 排除深红毒区标志与紫红死亡箱干扰
         is_squad_hue = (10.0 <= med_h <= 115.0) or (med_s >= 140.0 and peak_v >= 185.0)
         if not is_squad_hue:
@@ -281,7 +299,10 @@ def _detect_fullmap_arrows(
                 "px": (cx_px, cy_px),
                 "area": area,
                 "peak_v": peak_v,
+                "med_s": med_s,
+                "med_diff": med_diff,
                 "med_h": med_h,
+                "hue_deg": round(hue_deg, 1),
                 "cone_sc": cone_sc,
                 "mm_ncc": 0.0,
             }
@@ -348,16 +369,27 @@ def _detect_fullmap_arrows(
             player_xy = cands[0]["xy"]
 
     if player_xy is None:
-        return None, []
+        return None, [], []
 
+    # 按队标高亮对比度与色相优先级排序 避免按扫描线顺序误取顶部地图信标而截断真实队友
+    mate_cands = [
+        c for c in cands if math.hypot(c["xy"][0] - player_xy[0], c["xy"][1] - player_xy[1]) >= 0.008
+    ]
+    mate_cands.sort(
+        key=lambda c: (
+            c["peak_v"] >= 230.0,
+            c["peak_v"] + 0.6 * c["med_diff"] + 0.4 * c["med_s"],
+        ),
+        reverse=True,
+    )
     teammates: list[tuple[float, float]] = []
-    for c in cands:
-        if math.hypot(c["xy"][0] - player_xy[0], c["xy"][1] - player_xy[1]) < 0.004:
-            continue
+    teammates_hues: list[float] = []
+    for c in mate_cands:
         teammates.append(c["xy"])
+        teammates_hues.append(round(float(c["hue_deg"]) % 360.0, 1))
         if len(teammates) >= 2:
             break
-    return player_xy, teammates
+    return player_xy, teammates, teammates_hues
 
 
 def _refine_circle_center_fixed_r(
@@ -742,7 +774,7 @@ def extract_fullmap_anchor(
     if zoomed and conf < max(min_reg_ncc, 0.52):
         return None
 
-    player_xy, teammates_xy = _detect_fullmap_arrows(
+    player_xy, teammates_xy, teammates_hues_deg = _detect_fullmap_arrows(
         map_sq,
         viewport,
         pyr,
@@ -769,4 +801,5 @@ def extract_fullmap_anchor(
         zoomed=zoomed,
         conf=round(float(conf), 4),
         viewport_norm=(round(ax0, 5), round(ay0, 5), round(ax1, 5), round(ay1, 5)),
+        teammates_hues_deg=teammates_hues_deg,
     )

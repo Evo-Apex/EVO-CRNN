@@ -22,7 +22,7 @@ def _obj_field(obj: Any, name: str, default: Any = None) -> Any:
         return obj.get(name, default)
     return getattr(obj, name, default)
 
-ANALYSIS_REVISION = 5
+ANALYSIS_REVISION = 6
 CRNN_INFER_WIDTH = 128
 
 _WEAPONS_CFG_PATH = CONFIG_DIR / "weapons.json"
@@ -1046,6 +1046,10 @@ def synthesize_micro_hud_analytics(
     headings_deg: Sequence[float | None] | None = None,
     minimap_rotate: bool | None = None,
     events: Sequence[dict[str, Any]] = (),
+    frames_bgr_96: Sequence[Any] = (),
+    frames_96: Sequence[Any] = (),
+    frames_crcb_48: Sequence[Any] = (),
+    fullmap_anchors: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """赛后汇总 M7-2 血甲换血、M7-3 队友阵型距离与 M7-4 三秒客观死因速诊标签（零猜测，无观测返回 None/[]）。"""
     mh = try_load_micro_hud()
@@ -1081,30 +1085,64 @@ def synthesize_micro_hud_analytics(
         }
 
     spread_objs: list[Any] = []
+    slot_hues_deg: list[float | None] = []
     squad_spread: dict[str, Any] | None = None
-    if blobs_per_frame and fused_objs and vo_steps and hasattr(fused_objs[0], "minimap_xy"):
-        try:
-            spread_objs = list(
-                mh.solve_teammate_spread_timeline(
-                    blobs_per_frame,
+    has_track_ctx = bool(fused_objs and vo_steps and hasattr(fused_objs[0], "minimap_xy"))
+    has_bgr_frames = any(f is not None for f in frames_bgr_96)
+    has_crcb_frames = bool(frames_96) and any(c is not None for c in frames_crcb_48)
+    if has_track_ctx:
+        # 优先走图集队友定位 失败时回退旧版扩散统计
+        if atlas_ref is not None and (has_bgr_frames or has_crcb_frames):
+            try:
+                import replay_teammates
+
+                src_frames = frames_bgr_96 if has_bgr_frames else frames_96
+                src_crcb = None if has_bgr_frames else frames_crcb_48
+                solved_pts, solved_hues = replay_teammates.solve_teammate_tracks_atlas(
+                    src_frames,
                     fused_objs,
                     vo_steps,
                     map_calib,
+                    map_atlas_bgr=atlas_ref,
                     vitals_ticks=vitals_ticks if valid_vitals else None,
                     anchors=anchors_objs or None,
-                    map_atlas_bgr=atlas_ref,
+                    fullmap_anchors=fullmap_anchors or None,
                     headings_deg=headings_deg,
                     minimap_rotate=minimap_rotate,
+                    frames_crcb_48=src_crcb,
                 )
-                or []
-            )
-        except Exception:
-            spread_objs = []
+                spread_objs = list(solved_pts or [])
+                slot_hues_deg = list(solved_hues or [])
+            except Exception:
+                spread_objs = []
+                slot_hues_deg = []
+        if not spread_objs and blobs_per_frame:
+            slot_hues_deg = []
+            try:
+                spread_objs = list(
+                    mh.solve_teammate_spread_timeline(
+                        blobs_per_frame,
+                        fused_objs,
+                        vo_steps,
+                        map_calib,
+                        vitals_ticks=vitals_ticks if valid_vitals else None,
+                        anchors=anchors_objs or None,
+                        map_atlas_bgr=atlas_ref,
+                        headings_deg=headings_deg,
+                        minimap_rotate=minimap_rotate,
+                    )
+                    or []
+                )
+            except Exception:
+                spread_objs = []
         if spread_objs:
             near_ds = [float(p.nearest_mate_m) for p in spread_objs if p.nearest_mate_m is not None]
             oor_n = sum(1 for p in spread_objs if p.out_of_range_count > 0 and p.tracked_mates == 0)
-            pts_compact = [
-                {
+            pts_compact: list[dict[str, Any]] = []
+            for p in spread_objs:
+                if not (p.tracked_mates > 0 or p.out_of_range_count > 0):
+                    continue
+                row_p: dict[str, Any] = {
                     "t": round(float(p.t), 2),
                     "segment_id": int(p.segment_id),
                     "nearest_mate_m": p.nearest_mate_m,
@@ -1113,9 +1151,28 @@ def synthesize_micro_hud_analytics(
                     "out_of_range_count": int(p.out_of_range_count),
                     "mates_xy": [[round(float(x), 5), round(float(y), 5)] for x, y in p.mates_xy],
                 }
-                for p in spread_objs
-                if p.tracked_mates > 0 or p.out_of_range_count > 0
-            ]
+                mates_detail = getattr(p, "mates", None)
+                if mates_detail:
+                    row_p["mates"] = [
+                        {
+                            "slot": int(m.slot),
+                            "xy": [round(float(m.xy[0]), 5), round(float(m.xy[1]), 5)],
+                            "dist_m": (round(float(m.dist_m), 1) if m.dist_m is not None else None),
+                            "state": str(m.state),
+                            "source": str(m.source),
+                        }
+                        for m in mates_detail
+                    ]
+                oor_detail = getattr(p, "oor_slots", None)
+                if oor_detail:
+                    row_p["oor_slots"] = [
+                        {
+                            "slot": int(o.slot),
+                            "bearing_deg": round(float(o.bearing_deg), 1),
+                        }
+                        for o in oor_detail
+                    ]
+                pts_compact.append(row_p)
             if near_ds or oor_n > 0:
                 squad_spread = {
                     "tracked_frames": len(near_ds),
@@ -1124,6 +1181,10 @@ def synthesize_micro_hud_analytics(
                     "out_of_range_frames": int(oor_n),
                     "points": pts_compact,
                 }
+                if any(h is not None for h in slot_hues_deg):
+                    squad_spread["slot_hues_deg"] = [
+                        round(float(h), 1) if h is not None else None for h in slot_hues_deg
+                    ]
 
     # 确定倒地/成盒时间点供 3 秒死因速诊胶囊精准锚定跳转时刻
     death_t: float | None = None

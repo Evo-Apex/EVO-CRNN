@@ -11,6 +11,7 @@ from replay_vision import (
     MapTrackPoint,
     ReconstructedSafeZone,
     RingWindow,
+    align_minimap_and_atlas_96,
     attach_safe_zones_to_track,
     crop_fullmap_512,
     detect_minimap_guide_ray,
@@ -24,6 +25,7 @@ from replay_vision import (
     reconstruct_safe_zones_from_minimap,
     register_vo_mosaic_to_map,
     resolve_map_calib,
+    sample_atlas_patch_96,
 )
 from replay_vision.inmatch_hud import has_minimap_frame, resolve_bars
 
@@ -36,6 +38,7 @@ __all__ = [
     "MapTrackPoint",
     "ReconstructedSafeZone",
     "RingWindow",
+    "align_minimap_and_atlas_96",
     "attach_safe_zones_to_track",
     "crop_fullmap_512",
     "detect_minimap_guide_ray",
@@ -51,4 +54,5 @@ __all__ = [
     "register_vo_mosaic_to_map",
     "resolve_bars",
     "resolve_map_calib",
+    "sample_atlas_patch_96",
 ]

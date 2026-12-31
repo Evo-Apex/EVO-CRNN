@@ -2225,6 +2225,447 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertTrue(all(p.out_of_range_count == 0 for p in spread_dead))
         self.assertTrue(all(p.out_of_range_count == 1 for p in spread_alive))
 
+    def test_replay_teammates_crcb_roundtrip(self):
+        """校验四十八像素色度编码与九十六像素亮度还原色相误差"""
+        import cv2
+        import replay_teammates as rt
+        from inmatch_micro_hud import _hue_dist_deg
+
+        # 构造含亮绿与橙色色标的九十六像素彩色小地图
+        mm = np.full((96, 96, 3), 40, dtype=np.uint8)
+        mm[20:26, 20:26] = (0, 255, 0)
+        mm[60:66, 60:66] = (0, 165, 255)
+        crcb = rt.encode_minimap_crcb_48(mm)
+        self.assertIsNotNone(crcb)
+        assert crcb is not None
+        self.assertEqual(crcb.shape, (48, 48, 2))
+        self.assertEqual(crcb.dtype, np.uint8)
+        self.assertEqual(crcb.nbytes, 4608)
+
+        # 仅保留九十六像素灰度亮度通道并结合色度缓存还原
+        y_96 = cv2.cvtColor(mm, cv2.COLOR_BGR2YCrCb)[:, :, 0]
+        rec = rt.reconstruct_bgr_96_from_y_crcb(y_96, crcb)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.shape, (96, 96, 3))
+        self.assertEqual(rec.dtype, np.uint8)
+
+        hsv_orig = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)[:, :, 0].astype(np.float32) * 2.0
+        hsv_rec = cv2.cvtColor(rec, cv2.COLOR_BGR2HSV)[:, :, 0].astype(np.float32) * 2.0
+        orig_green = float(np.median(hsv_orig[22:24, 22:24]))
+        rec_green = float(np.median(hsv_rec[22:24, 22:24]))
+        orig_orange = float(np.median(hsv_orig[62:64, 62:64]))
+        rec_orange = float(np.median(hsv_rec[62:64, 62:64]))
+        self.assertLessEqual(_hue_dist_deg(orig_green, rec_green), 8.0)
+        self.assertLessEqual(_hue_dist_deg(orig_orange, rec_orange), 8.0)
+
+    def test_replay_teammates_dual_filter_rejects_terrain_storm_beacon_keeps_close(self):
+        """校验双差分过滤三类干扰物并保留近距离队友箭头"""
+        import replay_teammates as rt
+
+        atlas = np.full((96, 96, 3), 38, dtype=np.uint8)
+        # 静态高亮霓虹地形在底图与小地图保持一致
+        atlas[14:20, 14:20] = (0, 255, 180)
+        mm = atlas.copy()
+        # 大面积橙色毒雾区域面积超过六百像素
+        mm[50:95, 50:95] = (0, 140, 255)
+        # 七乘七绿色重生信标镂空后面积恰好三十六像素
+        beacon = np.ones((7, 7), dtype=bool)
+        beacon[0, 0] = False
+        beacon[0, 6] = False
+        beacon[6, 0] = False
+        beacon[6, 6] = False
+        beacon[0, 1] = False
+        beacon[0, 5] = False
+        beacon[1, 0] = False
+        beacon[1, 6] = False
+        beacon[5, 0] = False
+        beacon[5, 6] = False
+        beacon[6, 1] = False
+        beacon[6, 5] = False
+        beacon[3, 3] = False
+        self.assertEqual(int(beacon.sum()), 36)
+        mm[12:19, 65:72][beacon] = (0, 255, 0)
+        # 近距离紧凑队友箭头中心位于负一点五与负二点五偏移
+        mm[44:47, 45:48] = (0, 255, 0)
+
+        interior, clamped = rt.extract_teammate_candidates_atlas_96(
+            mm,
+            atlas,
+            eff_hues=[120.0],
+            eff_hue_origins=[0],
+            is_rot=False,
+        )
+        self.assertEqual(len(clamped), 0)
+        self.assertEqual(len(interior), 1)
+        cand = interior[0]
+        self.assertEqual(cand["slot"], 0)
+        self.assertAlmostEqual(cand["dx"], -1.5, delta=1.0)
+        self.assertAlmostEqual(cand["dy"], -2.5, delta=1.0)
+
+    def test_replay_teammates_kalman_slot_identity_occlusion_knocked_dead(self):
+        """校验双槽位身份保持 遮挡预测 倒地冻结与阵亡剔除"""
+        import inmatch_micro_hud as imh
+        import minimap_vo as mvo
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+
+        atlas = np.full((512, 512, 3), 36, dtype=np.uint8)
+        map_calib = {"span_meters": 2288.84, "minimap_sz4k_tiers": [664, 830]}
+        n_frames = 17
+        frames: list[np.ndarray] = []
+        track_pts: list[MapTrackPoint] = []
+        vo_steps: list[mvo.VoStep] = []
+        vitals_ticks: list[imh.SquadVitalsTick] = []
+
+        for i in range(n_frames):
+            t_val = float(i)
+            mm = np.full((96, 96, 3), 36, dtype=np.uint8)
+            s0_state = "alive"
+            s1_state = "alive"
+
+            # 槽位零前五帧平滑移动 中间遮挡六帧 后段倒地保持
+            if i <= 4:
+                x0 = 37 + i
+                y0 = 37
+                mm[y0 - 1 : y0 + 2, x0 - 1 : x0 + 2] = (0, 255, 0)
+            elif 11 <= i <= 14:
+                x0 = 42
+                y0 = 37
+                mm[y0 - 1 : y0 + 2, x0 - 1 : x0 + 2] = (0, 255, 0)
+                if i >= 13:
+                    s0_state = "knocked"
+            elif i >= 15:
+                s0_state = "knocked"
+
+            # 槽位一前十一帧移动 第十一帧起阵亡并放置边缘琥珀色干扰
+            if i <= 10:
+                x1 = 60
+                y1 = 36 + i
+                mm[y1 - 1 : y1 + 2, x1 - 1 : x1 + 2] = (0, 128, 255)
+            else:
+                s1_state = "dead"
+                mm[36:39, 89:92] = (0, 128, 255)
+
+            frames.append(mm)
+            track_pts.append(
+                MapTrackPoint(
+                    t=t_val,
+                    segment_id=0,
+                    minimap_xy=(0.5, 0.5),
+                    minimap_conf=0.95,
+                    minimap_state="ok",
+                )
+            )
+            vo_steps.append(
+                mvo.VoStep(
+                    t=t_val,
+                    segment_id=0,
+                    dx_px=0.0,
+                    dy_px=0.0,
+                    cum_x_px=0.0,
+                    cum_y_px=0.0,
+                    method="lk",
+                    state="ok",
+                    confidence=0.95,
+                    inliers=20,
+                    psr=10.0,
+                    dt=1.0,
+                    heading_deg=0.0,
+                    minimap_rotate=False,
+                )
+            )
+            vitals_ticks.append(
+                imh.SquadVitalsTick(
+                    t=t_val,
+                    segment_id=0,
+                    self_hp=100,
+                    self_shield=50,
+                    shield_tier=2,
+                    mate1_hue=120.0,
+                    mate2_hue=30.0,
+                    mate1_state=s0_state,
+                    mate2_state=s1_state,
+                )
+            )
+
+        pts, slot_hues = rt.solve_teammate_tracks_atlas(
+            frames,
+            track_pts,
+            vo_steps,
+            map_calib,
+            map_atlas_bgr=atlas,
+            vitals_ticks=vitals_ticks,
+            minimap_rotate=False,
+        )
+        self.assertEqual(len(pts), n_frames)
+        self.assertIsNotNone(slot_hues[0])
+        self.assertIsNotNone(slot_hues[1])
+
+        # 双队友同时可见时保持独立槽位编号
+        for i in range(5):
+            slots_map = {m.slot: m for m in pts[i].mates}
+            self.assertEqual(set(slots_map.keys()), {0, 1})
+            self.assertEqual(slots_map[0].state, "live")
+            self.assertEqual(slots_map[1].state, "live")
+
+        # 四秒内遮挡使用卡尔曼外推 超过四秒后立即丢弃
+        for i in (5, 6, 7, 8):
+            slots_map = {m.slot: m for m in pts[i].mates}
+            self.assertIn(0, slots_map)
+            self.assertEqual(slots_map[0].state, "estimated")
+            self.assertEqual(slots_map[0].source, "kalman")
+        for i in (9, 10):
+            self.assertNotIn(0, {m.slot for m in pts[i].mates})
+
+        # 槽位零倒地遮挡期间冻结在最后位置且状态为倒地
+        s0_14 = {m.slot: m for m in pts[14].mates}[0]
+        s0_15 = {m.slot: m for m in pts[15].mates}[0]
+        s0_16 = {m.slot: m for m in pts[16].mates}[0]
+        self.assertEqual(s0_15.state, "knocked")
+        self.assertEqual(s0_16.state, "knocked")
+        self.assertEqual(s0_15.xy, s0_16.xy)
+        self.assertAlmostEqual(s0_15.xy[0], s0_14.xy[0], delta=0.002)
+        self.assertAlmostEqual(s0_15.xy[1], s0_14.xy[1], delta=0.002)
+
+        # 槽位一阵亡后不得出现在存活列表与超距方位列表中
+        for i in range(11, n_frames):
+            self.assertNotIn(1, {m.slot for m in pts[i].mates})
+            self.assertNotIn(1, {o.slot for o in pts[i].oor_slots})
+
+    def test_replay_teammates_oor_bearing_and_static_border_rejection(self):
+        """校验东北边缘超距方位角解算与屏幕静态伪影剔除"""
+        import inmatch_micro_hud as imh
+        import minimap_vo as mvo
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+
+        atlas = np.full((512, 512, 3), 36, dtype=np.uint8)
+        map_calib = {"span_meters": 2288.84, "minimap_sz4k_tiers": [664, 830]}
+        n_frames = 5
+        frames: list[np.ndarray] = []
+        vo_steps: list[mvo.VoStep] = []
+        vitals_ticks: list[imh.SquadVitalsTick] = []
+        pts_static: list[MapTrackPoint] = []
+        pts_moving: list[MapTrackPoint] = []
+
+        for i in range(n_frames):
+            t_val = float(i)
+            mm = np.full((96, 96, 3), 36, dtype=np.uint8)
+            # 东北角边缘放置三乘三亮绿钳制箭头 方位角约四十五度
+            mm[4:7, 89:92] = (0, 255, 0)
+            frames.append(mm)
+            vo_steps.append(
+                mvo.VoStep(
+                    t=t_val,
+                    segment_id=0,
+                    dx_px=0.0,
+                    dy_px=0.0,
+                    cum_x_px=0.0,
+                    cum_y_px=0.0,
+                    method="lk",
+                    state="ok",
+                    confidence=0.95,
+                    inliers=20,
+                    psr=10.0,
+                    dt=1.0,
+                    heading_deg=0.0,
+                    minimap_rotate=False,
+                )
+            )
+            vitals_ticks.append(
+                imh.SquadVitalsTick(
+                    t=t_val,
+                    segment_id=0,
+                    self_hp=100,
+                    self_shield=50,
+                    shield_tier=2,
+                    mate1_hue=120.0,
+                    mate1_state="alive",
+                )
+            )
+            pts_static.append(
+                MapTrackPoint(
+                    t=t_val,
+                    segment_id=0,
+                    minimap_xy=(0.5, 0.5),
+                    minimap_conf=0.95,
+                    minimap_state="ok",
+                )
+            )
+            pts_moving.append(
+                MapTrackPoint(
+                    t=t_val,
+                    segment_id=0,
+                    minimap_xy=(0.5 + i * 0.004, 0.5),
+                    minimap_conf=0.95,
+                    minimap_state="ok",
+                )
+            )
+
+        res_valid, _ = rt.solve_teammate_tracks_atlas(
+            frames,
+            pts_static,
+            vo_steps,
+            map_calib,
+            map_atlas_bgr=atlas,
+            vitals_ticks=vitals_ticks,
+            minimap_rotate=False,
+        )
+        self.assertTrue(len(res_valid) == n_frames)
+        self.assertTrue(all(len(p.oor_slots) == 1 for p in res_valid))
+        for p in res_valid:
+            oor = p.oor_slots[0]
+            self.assertEqual(oor.slot, 0)
+            self.assertAlmostEqual(oor.bearing_deg, 45.0, delta=3.0)
+
+        # 玩家位移超过二十五米且边缘像素纹丝不动时判定为静态伪影
+        res_rejected, _ = rt.solve_teammate_tracks_atlas(
+            frames,
+            pts_moving,
+            vo_steps,
+            map_calib,
+            map_atlas_bgr=atlas,
+            vitals_ticks=vitals_ticks,
+            minimap_rotate=False,
+        )
+        self.assertTrue(all(len(p.oor_slots) == 0 for p in res_rejected))
+
+    def test_replay_teammates_fullmap_calibration_and_telemetry_schema(self):
+        """校验大地图校准 色度回退与遥测版本号字段结构"""
+        import cv2
+        import inmatch_micro_hud as imh
+        import minimap_vo as mvo
+        import replay_io as rio
+        import replay_teammates as rt
+        import replay_telemetry as rtel
+        from replay_vision.atlas import MapTrackPoint
+
+        self.assertEqual(rio.ANALYSIS_REVISION, 6)
+        self.assertEqual(rtel.ANALYSIS_REVISION, 6)
+
+        atlas = np.full((512, 512, 3), 36, dtype=np.uint8)
+        map_calib = {"span_meters": 2288.84, "minimap_sz4k_tiers": [664, 830]}
+        npp = (830.0 / 4096.0) / 96.0
+        n_frames = 6
+        frames_bgr: list[np.ndarray] = []
+        frames_y: list[np.ndarray] = []
+        frames_crcb: list[np.ndarray] = []
+        track_pts: list[MapTrackPoint] = []
+        vo_steps: list[mvo.VoStep] = []
+        vitals_ticks: list[imh.SquadVitalsTick] = []
+
+        for i in range(n_frames):
+            t_val = float(i)
+            mm = np.full((96, 96, 3), 36, dtype=np.uint8)
+            x0 = 37 + i
+            y0 = 37
+            mm[y0 - 1 : y0 + 2, x0 - 1 : x0 + 2] = (0, 255, 0)
+            # 东北边缘放置琥珀色超距队友箭头用于校验方位字段
+            mm[4:7, 89:92] = (0, 128, 255)
+            frames_bgr.append(mm)
+            frames_y.append(cv2.cvtColor(mm, cv2.COLOR_BGR2YCrCb)[:, :, 0])
+            crcb = rt.encode_minimap_crcb_48(mm)
+            assert crcb is not None
+            frames_crcb.append(crcb)
+            track_pts.append(
+                MapTrackPoint(
+                    t=t_val,
+                    segment_id=0,
+                    minimap_xy=(0.5, 0.5),
+                    minimap_conf=0.95,
+                    minimap_state="ok",
+                )
+            )
+            vo_steps.append(
+                mvo.VoStep(
+                    t=t_val,
+                    segment_id=0,
+                    dx_px=0.0,
+                    dy_px=0.0,
+                    cum_x_px=0.0,
+                    cum_y_px=0.0,
+                    method="lk",
+                    state="ok",
+                    confidence=0.95,
+                    inliers=20,
+                    psr=10.0,
+                    dt=1.0,
+                    heading_deg=0.0,
+                    minimap_rotate=False,
+                )
+            )
+            vitals_ticks.append(
+                imh.SquadVitalsTick(
+                    t=t_val,
+                    segment_id=0,
+                    self_hp=100,
+                    self_shield=50,
+                    shield_tier=2,
+                    mate1_hue=120.0,
+                    mate2_hue=30.0,
+                    mate1_state="alive",
+                    mate2_state="alive",
+                    valid=True,
+                )
+            )
+
+        fm_wx = 0.5 + (39.0 - 47.5) * npp
+        fm_wy = 0.5 + (37.0 - 47.5) * npp
+        fullmap_anchors = [{
+            "t": 2.0,
+            "segment_id": 0,
+            "is_spectating": False,
+            "teammates_xy": [(fm_wx, fm_wy)],
+            "teammates_hues_deg": [120.0],
+        }]
+
+        res_bgr = rtel.synthesize_micro_hud_analytics(
+            vitals_ticks=vitals_ticks,
+            fused_objs=track_pts,
+            vo_steps=vo_steps,
+            atlas_ref=atlas,
+            map_calib=map_calib,
+            minimap_rotate=False,
+            frames_bgr_96=frames_bgr,
+            fullmap_anchors=fullmap_anchors,
+        )
+        sp_bgr = res_bgr["squad_spread"]
+        self.assertIsInstance(sp_bgr, dict)
+        self.assertIn("slot_hues_deg", sp_bgr)
+        self.assertAlmostEqual(sp_bgr["slot_hues_deg"][0], 120.0, delta=5.0)
+        pts_bgr = sp_bgr["points"]
+        self.assertTrue(len(pts_bgr) == n_frames)
+        for p in pts_bgr:
+            self.assertIn("mates", p)
+            self.assertIn("oor_slots", p)
+            self.assertIn("mates_xy", p)
+            self.assertEqual(len(p["mates_xy"]), len(p["mates"]))
+            self.assertEqual(p["oor_slots"][0]["slot"], 1)
+        pt_t2 = next(p for p in pts_bgr if p["t"] == 2.0)
+        self.assertEqual(pt_t2["mates"][0]["source"], "fullmap")
+
+        # 仅传入灰度亮度与四十八像素色度缓存时输出结构一致
+        res_crcb = rtel.synthesize_micro_hud_analytics(
+            vitals_ticks=vitals_ticks,
+            fused_objs=track_pts,
+            vo_steps=vo_steps,
+            atlas_ref=atlas,
+            map_calib=map_calib,
+            minimap_rotate=False,
+            frames_96=frames_y,
+            frames_crcb_48=frames_crcb,
+            fullmap_anchors=fullmap_anchors,
+        )
+        sp_crcb = res_crcb["squad_spread"]
+        self.assertIsInstance(sp_crcb, dict)
+        self.assertIn("slot_hues_deg", sp_crcb)
+        self.assertTrue(len(sp_crcb["points"]) == n_frames)
+        for p in sp_crcb["points"]:
+            self.assertIn("mates", p)
+            self.assertIn("oor_slots", p)
+            self.assertIn("mates_xy", p)
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPostMatchReplay)
