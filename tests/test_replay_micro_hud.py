@@ -26,40 +26,79 @@ def _render_synthetic_hud_frame(
     hp_pct: int,
     shield_val: int,
     shield_bgr: tuple[int, int, int] = (230, 175, 45),
-    mate1_hp: int = 100,
-    mate2_hp: int = 80,
+    mate1_hp: int | None = 100,
+    mate2_hp: int | None = 80,
+    mate1_shield: int = 75,
+    mate2_shield: int = 50,
+    mate1_shield_bgr: tuple[int, int, int] = (230, 175, 45),
+    mate2_shield_bgr: tuple[int, int, int] = (235, 235, 235),
+    mate1_state: str = "alive",
+    mate2_state: str = "alive",
     mate1_swatch_bgr: tuple[int, int, int] = (155, 165, 55),
     mate2_swatch_bgr: tuple[int, int, int] = (75, 155, 195),
+    bg_bgr: tuple[int, int, int] = (34, 38, 42),
+    self_ref_bgr: tuple[int, int, int] = (28, 30, 34),
+    self_white_val: int = 238,
+    self_knocked: bool = False,
     red_flash: bool = False,
 ) -> np.ndarray:
-    """渲染含左下角五槽护甲血条与队友色标的合成测试帧"""
-    frame = np.full((1080, 1920, 3), (34, 38, 42), dtype=np.uint8)
-    # 自带暗衬底行
-    frame[986:1022, 172:420] = (28, 30, 34)
-    # 绘制五槽固定宽度进化护甲条 每槽二十五盾
-    rem = max(0, min(125, int(shield_val)))
-    for k in range(5):
-        sx0 = 177 + int(round(k * 46.5))
-        fill = min(25, rem)
-        rem -= fill
-        if fill > 0:
-            fw = max(1, int(round((fill / 25.0) * 42.0)))
-            frame[996:1004, sx0 : sx0 + fw] = shield_bgr
-    # 绘制纯白血条
-    hp_w = int(round((max(0, min(100, int(hp_pct))) / 100.0) * 237.0))
-    if hp_w > 0:
-        frame[1009:1018, 177 : 177 + hp_w] = (242, 242, 242)
-    if red_flash:
-        frame[1008:1019, 175:415] = (35, 35, 225)
-    # 绘制两位队友血条与左侧边框色标
-    m1_w = int(round((max(0, min(100, int(mate1_hp))) / 100.0) * 177.0))
-    m2_w = int(round((max(0, min(100, int(mate2_hp))) / 100.0) * 177.0))
-    if m1_w > 0:
-        frame[819:826, 123 : 123 + m1_w] = (240, 240, 240)
-    if m2_w > 0:
-        frame[885:892, 123 : 123 + m2_w] = (240, 240, 240)
-    frame[795:840, 56:66] = mate1_swatch_bgr
-    frame[860:905, 56:66] = mate2_swatch_bgr
+    """渲染含左下角五槽护甲血条 队友护盾状态与色标的合成测试帧"""
+    frame = np.full((1080, 1920, 3), bg_bgr, dtype=np.uint8)
+    # 自身暗衬底行与五槽进化甲
+    frame[986:1022, 172:420] = self_ref_bgr
+    if self_knocked:
+        # 渲染自身倒地红字 红底边与黄红流血条
+        frame[970:984, 180:330] = (20, 20, 210)
+        frame[1025:1032, 176:400] = (20, 20, 210)
+        frame[1009:1018, 177:380] = (32, 128, 165)
+    else:
+        rem = max(0, min(125, int(shield_val)))
+        for k in range(5):
+            sx0 = 177 + int(round(k * 46.5))
+            fill = min(25, rem)
+            rem -= fill
+            if fill > 0:
+                fw = max(1, int(round((fill / 25.0) * 42.0)))
+                frame[996:1004, sx0 : sx0 + fw] = shield_bgr
+        hp_w = int(round((max(0, min(100, int(hp_pct))) / 100.0) * 237.0))
+        if hp_w > 0:
+            frame[1009:1018, 177 : 177 + hp_w] = (self_white_val, self_white_val, self_white_val)
+        if red_flash:
+            frame[1008:1019, 175:415] = (15, 35, 225)
+            frame[1009:1018, 177:195] = (180, 180, 210)
+
+    # 渲染两位队友卡片 护甲条 血条 倒地红三角与阵亡绿卡
+    mate_specs = [
+        (820, mate1_hp, mate1_shield, mate1_shield_bgr, mate1_state, mate1_swatch_bgr, 795),
+        (886, mate2_hp, mate2_shield, mate2_shield_bgr, mate2_state, mate2_swatch_bgr, 860),
+    ]
+    for y_hp0, m_hp, m_sh, m_sh_bgr, m_st, sw_bgr, y_sw in mate_specs:
+        if m_st == "empty" or m_hp is None:
+            continue
+        frame[y_hp0 - 30 : y_hp0 + 12, 85:312] = (36, 38, 42)
+        frame[y_sw : y_sw + 45, 56:66] = sw_bgr
+        if m_st == "alive":
+            rem_m = max(0, min(125, int(m_sh)))
+            for k in range(5):
+                mx0 = 139 + int(round(k * 31.4))
+                fill = min(25, rem_m)
+                rem_m -= fill
+                if fill > 0:
+                    fw = max(1, int(round((fill / 25.0) * 28.0)))
+                    frame[y_hp0 - 8 : y_hp0 - 2, mx0 : mx0 + fw] = m_sh_bgr
+            mw = int(round((max(0, min(100, int(m_hp))) / 100.0) * 157.0))
+            if mw > 0:
+                frame[y_hp0 : y_hp0 + 7, 139 : 139 + mw] = (232, 232, 232)
+        elif m_st == "knocked":
+            frame[y_hp0 - 24 : y_hp0 - 12, 110:290] = (20, 22, 185)
+            frame[y_hp0 : y_hp0 + 6, 139:265] = (28, 128, 170)
+            frame[y_hp0 - 22 : y_hp0 + 8, 318:362] = (12, 12, 14)
+            frame[y_hp0 - 18 : y_hp0 - 12, 324:356] = (20, 20, 215)
+            frame[y_hp0 - 12 : y_hp0 + 2, 336:344] = (20, 20, 215)
+        elif m_st == "dead":
+            frame[y_hp0 - 10 : y_hp0 + 4, 145:265] = (35, 185, 55)
+            frame[y_hp0 - 22 : y_hp0 + 8, 318:362] = (12, 16, 12)
+            frame[y_hp0 - 16 : y_hp0 - 2, 326:354] = (35, 195, 65)
     return frame
 
 
@@ -85,18 +124,32 @@ class TestInMatchMicroHud(unittest.TestCase):
             (60, 0, (230, 175, 45), 0),
         ]
         for gt_hp, gt_sh, bgr, gt_tier in cases:
-            fr = _render_synthetic_hud_frame(hp_pct=gt_hp, shield_val=gt_sh, shield_bgr=bgr, mate1_hp=90, mate2_hp=45)
+            fr = _render_synthetic_hud_frame(
+                hp_pct=gt_hp,
+                shield_val=gt_sh,
+                shield_bgr=bgr,
+                mate1_hp=90,
+                mate2_hp=45,
+                mate1_shield=75,
+                mate2_shield=50,
+            )
             tk = extract_squad_vitals_1d(fr, t_sec=120.0, aspect="16:9", bars=None, read_teammates=True, sample_swatches=True)
             self.assertTrue(tk.valid)
+            self.assertEqual(tk.self_state, "alive")
             assert tk.self_hp is not None and tk.self_shield is not None
             self.assertLessEqual(abs(tk.self_hp - gt_hp), 3, msg=f"hp={tk.self_hp} vs {gt_hp}")
             self.assertLessEqual(abs(tk.self_shield - gt_sh), 4, msg=f"sh={tk.self_shield} vs {gt_sh}")
             self.assertEqual(tk.shield_tier, gt_tier)
             self.assertIsNotNone(tk.mate1_hp)
             self.assertIsNotNone(tk.mate2_hp)
+            self.assertEqual(tk.mate1_state, "alive")
+            self.assertEqual(tk.mate2_state, "alive")
             assert tk.mate1_hp is not None and tk.mate2_hp is not None
+            assert tk.mate1_shield is not None and tk.mate2_shield is not None
             self.assertLessEqual(abs(tk.mate1_hp - 90), 5)
             self.assertLessEqual(abs(tk.mate2_hp - 45), 5)
+            self.assertLessEqual(abs(tk.mate1_shield - 75), 5)
+            self.assertLessEqual(abs(tk.mate2_shield - 50), 5)
             self.assertIsNotNone(tk.mate1_hue)
             self.assertIsNotNone(tk.mate2_hue)
 
@@ -106,22 +159,99 @@ class TestInMatchMicroHud(unittest.TestCase):
         fr_white = np.full((1080, 1920, 3), 235, dtype=np.uint8)
         self.assertFalse(extract_squad_vitals_1d(fr_white, aspect="16:9", bars=None).valid)
 
+    def test_m7_white_armor_bright_bg_occlusion_and_3p_states(self) -> None:
+        # 亮背景低对比一级白甲必须稳锁五十且不被后方亮橘墙干扰
+        fr_bright_w = _render_synthetic_hud_frame(
+            hp_pct=100,
+            shield_val=50,
+            shield_bgr=(172, 172, 172),
+            self_ref_bgr=(112, 112, 112),
+            self_white_val=200,
+            mate1_hp=100,
+            mate1_shield=50,
+            mate1_shield_bgr=(172, 172, 172),
+            mate2_hp=100,
+            mate2_shield=100,
+            mate2_shield_bgr=(210, 100, 225),
+        )
+        tk_bw = extract_squad_vitals_1d(fr_bright_w, aspect="16:9", bars=None, read_teammates=True)
+        self.assertTrue(tk_bw.valid)
+        self.assertEqual(tk_bw.self_state, "alive")
+        assert tk_bw.self_shield is not None and tk_bw.mate1_shield is not None and tk_bw.mate2_shield is not None
+        self.assertLessEqual(abs(tk_bw.self_shield - 50), 3)
+        self.assertLessEqual(abs(tk_bw.mate1_shield - 50), 4)
+        self.assertLessEqual(abs(tk_bw.mate2_shield - 100), 5)
+
+        # 背包暗幕与半透明灰白遮挡全零帧必须拒识为 invalid
+        fr_inv_dark = np.full((1080, 1920, 3), (68, 70, 72), dtype=np.uint8)
+        self.assertFalse(extract_squad_vitals_1d(fr_inv_dark, aspect="16:9", bars=None).valid)
+        fr_inv_gray = np.full((1080, 1920, 3), (132, 132, 132), dtype=np.uint8)
+        self.assertFalse(extract_squad_vitals_1d(fr_inv_gray, aspect="16:9", bars=None).valid)
+
+        # 自身真实倒地配合队友一倒地与队友二阵亡必须准确识别全队三态
+        fr_down = _render_synthetic_hud_frame(
+            hp_pct=0,
+            shield_val=0,
+            self_ref_bgr=(12, 12, 12),
+            self_knocked=True,
+            mate1_hp=0,
+            mate1_state="knocked",
+            mate2_hp=0,
+            mate2_state="dead",
+        )
+        tk_dn = extract_squad_vitals_1d(fr_down, aspect="16:9", bars=None, read_teammates=True)
+        self.assertTrue(tk_dn.valid)
+        self.assertEqual(tk_dn.self_state, "knocked")
+        self.assertEqual(tk_dn.self_hp, 0)
+        self.assertEqual(tk_dn.self_shield, 0)
+        self.assertEqual(tk_dn.mate1_state, "knocked")
+        self.assertEqual(tk_dn.mate1_shield, 0)
+        self.assertEqual(tk_dn.mate2_state, "dead")
+        self.assertEqual(tk_dn.mate2_shield, 0)
+
+        # 双排或单排空槽即使背景为红棕色墙体也必须严格置空绝不误报倒地
+        fr_duo = _render_synthetic_hud_frame(
+            hp_pct=100,
+            shield_val=75,
+            bg_bgr=(45, 55, 135),
+            mate1_hp=None,
+            mate1_state="empty",
+            mate2_hp=100,
+            mate2_shield=125,
+            mate2_shield_bgr=(55, 65, 230),
+            mate2_state="alive",
+        )
+        tk_duo = extract_squad_vitals_1d(fr_duo, aspect="16:9", bars=None, read_teammates=True)
+        self.assertTrue(tk_duo.valid)
+        self.assertIsNone(tk_duo.mate1_hp)
+        self.assertIsNone(tk_duo.mate1_shield)
+        self.assertIsNone(tk_duo.mate1_state)
+        self.assertEqual(tk_duo.mate2_state, "alive")
+        assert tk_duo.mate2_shield is not None
+        self.assertLessEqual(abs(tk_duo.mate2_shield - 125), 5)
+
     def test_solve_vitals_timeline_filters_glitches_and_scores_trade_ratio(self) -> None:
-        # 构造一波 10 秒交火 中间夹杂 1 帧打药白条闪跳与 1 次自身碎甲
+        # 构造一波 10 秒交火 中间夹杂 1 帧打药白条闪跳 1 次瞬时全队遮挡骤降与 1 次自身碎甲
         raw_seq = [
-            (100.0, 100, 75, True),
-            (101.0, 100, 75, True),
-            (102.0, 100, 100, True),  # 单帧误闪必须被三点中值滤波剥离
-            (103.0, 100, 50, True),
-            (104.0, 100, 25, True),
-            (105.0, 92, 0, True),
-            (106.0, 65, 0, True),
-            (107.0, 65, 0, True),
+            SquadVitalsTick(t=99.0, segment_id=0, self_hp=100, self_shield=75, shield_tier=3, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=75, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
+            SquadVitalsTick(t=100.0, segment_id=0, self_hp=100, self_shield=75, shield_tier=3, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=75, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
+            # 模拟半透明菜单瞬时遮挡全队骤降 随后三点五秒内弹回 须自动剥离
+            SquadVitalsTick(t=100.5, segment_id=0, self_hp=10, self_shield=75, shield_tier=3, mate1_hp=0, mate2_hp=0, valid=True, self_state="alive", mate1_shield=0, mate2_shield=0, mate1_state=None, mate2_state=None),
+            SquadVitalsTick(t=101.0, segment_id=0, self_hp=100, self_shield=75, shield_tier=3, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=75, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
+            SquadVitalsTick(t=102.0, segment_id=0, self_hp=100, self_shield=100, shield_tier=4, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=0, mate2_shield=50, mate1_state="knocked", mate2_state="alive"),
+            SquadVitalsTick(t=103.0, segment_id=0, self_hp=100, self_shield=50, shield_tier=2, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=75, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
+            SquadVitalsTick(t=104.0, segment_id=0, self_hp=100, self_shield=25, shield_tier=1, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=75, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
+            SquadVitalsTick(t=105.0, segment_id=0, self_hp=92, self_shield=0, shield_tier=0, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=50, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
+            SquadVitalsTick(t=106.0, segment_id=0, self_hp=65, self_shield=0, shield_tier=0, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=50, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
+            SquadVitalsTick(t=107.0, segment_id=0, self_hp=65, self_shield=0, shield_tier=0, mate1_hp=100, mate2_hp=100, valid=True, self_state="alive", mate1_shield=50, mate2_shield=50, mate1_state="alive", mate2_state="alive"),
         ]
-        ticks = [SquadVitalsTick(t=t, segment_id=0, self_hp=hp, self_shield=sh, shield_tier=3 if sh else 0, valid=v) for t, hp, sh, v in raw_seq]
         fights = [{"fight_id": 1, "segment_id": 0, "t_start": 100.5, "t_last": 106.5, "total_damage": 165}]
-        solved, breaks, f_sums = solve_vitals_timeline(ticks, fights)
-        self.assertEqual(len(solved), len(ticks))
+        solved, breaks, f_sums = solve_vitals_timeline(raw_seq, fights)
+        self.assertEqual(len(solved), len(raw_seq))
+        # 半遮挡瞬时骤降帧已被剔除置空 单帧队友误倒地已被三点多数决纠回存活
+        self.assertIsNone(solved[2].self_hp)
+        self.assertEqual(solved[4].mate1_state, "alive")
+        self.assertEqual(solved[4].mate1_shield, 75)
         self.assertEqual(len(breaks), 1)
         self.assertAlmostEqual(breaks[0], 105.0, delta=1.1)
         self.assertEqual(len(f_sums), 1)
