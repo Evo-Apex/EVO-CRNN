@@ -2666,6 +2666,684 @@ class TestPostMatchReplay(unittest.TestCase):
             self.assertIn("oor_slots", p)
             self.assertIn("mates_xy", p)
 
+    def test_replay_teammates_static_scr_exempts_close_range(self):
+        """校验外圈静态水印剔除且豁免近身跟跑观测"""
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+
+        span_m = 2288.84
+        n_frames = 10
+        track_pts: list[MapTrackPoint] = []
+        per_frame_obs: list[list[dict[str, object]]] = []
+
+        # 构造玩家位移超过六十米的十帧近身与外圈水印序列
+        for i in range(n_frames):
+            px = 0.30 + 0.004 * i
+            py = 0.50
+            track_pts.append(
+                MapTrackPoint(
+                    t=float(i),
+                    segment_id=0,
+                    minimap_xy=(px, py),
+                    minimap_conf=0.95,
+                    minimap_state="ok",
+                )
+            )
+            per_frame_obs.append(
+                [
+                    {
+                        "slot": 0,
+                        "dx": 4.0,
+                        "dy": -3.0,
+                        "r_px": 5.0,
+                        "fi": i,
+                        "t": float(i),
+                    },
+                    {
+                        "slot": 0,
+                        "dx": 30.0,
+                        "dy": -30.0,
+                        "r_px": 42.426,
+                        "fi": i,
+                        "t": float(i),
+                    },
+                ]
+            )
+
+        rt._filter_static_screen_watermarks(per_frame_obs, track_pts, span_m)
+
+        # 全部近身观测保留且外圈重复水印被清除
+        for obs in per_frame_obs:
+            self.assertEqual(len(obs), 1)
+            self.assertEqual(float(obs[0]["dx"]), 4.0)
+            self.assertEqual(float(obs[0]["dy"]), -3.0)
+            self.assertLess(float(obs[0]["r_px"]), 14.0)
+
+    def test_replay_teammates_p2_hysteresis_center_guard_and_coast(self):
+        """校验热图中心守卫 双帧滞回 续接滑行与缺失回退"""
+        import inmatch_micro_hud as imh
+        import minimap_vo as mvo
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+        from replay_vision.teammate_heatmap import TeammateHeatmapInferencer
+
+        # 构造轻量模拟推理器按时间戳返回预设候选峰值
+        class _MockHeatmapInferencer(TeammateHeatmapInferencer):
+            def __init__(self, script: list[dict[int, list[dict[str, float]]]]) -> None:
+                self._script = script
+                self._idx = 0
+                self._thresholds = {
+                    "t_birth": 0.42,
+                    "t_birth_2f": 0.32,
+                    "t_keep": 0.18,
+                    "ctr_birth_margin": 0.20,
+                }
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            def predict_frame(
+                self,
+                mm_bgr_96,
+                atlas_bgr_96,
+                mate1_hue_deg,
+                mate2_hue_deg,
+                *,
+                is_rot=False,
+                min_prob=None,
+                dead_slots=(),
+                max_k=3,
+            ):
+                cur = self._script[self._idx]
+                self._idx += 1
+                return cur
+
+        times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.5]
+        script: list[dict[int, list[dict[str, float]]]] = [
+            {0: [{"slot": 0, "dx": 4.0, "dy": 0.0, "r_px": 4.0, "prob": 0.50}]},
+            {0: [{"slot": 0, "dx": 4.0, "dy": 0.0, "r_px": 4.0, "prob": 0.50}]},
+            {0: [{"slot": 0, "dx": 7.5, "dy": 0.0, "r_px": 7.5, "prob": 0.35}]},
+            {0: [{"slot": 0, "dx": 7.5, "dy": 0.0, "r_px": 7.5, "prob": 0.35}]},
+            {0: [{"slot": 0, "dx": 7.5, "dy": 0.0, "r_px": 7.5, "prob": 0.55}]},
+            {0: [{"slot": 0, "dx": 7.5, "dy": 0.0, "r_px": 7.5, "prob": 0.55}]},
+            {0: [{"slot": 0, "dx": 5.0, "dy": 0.0, "r_px": 5.0, "prob": 0.22}]},
+            {},
+            {},
+        ]
+
+        atlas = np.full((512, 512, 3), 36, dtype=np.uint8)
+        map_calib = {"span_meters": 2288.84, "minimap_sz4k_tiers": [664, 830]}
+        frames_bgr: list[np.ndarray] = []
+        track_pts: list[MapTrackPoint] = []
+        vo_steps: list[mvo.VoStep] = []
+        vitals_ticks: list[imh.SquadVitalsTick] = []
+
+        for t_val in times:
+            frames_bgr.append(np.full((96, 96, 3), 36, dtype=np.uint8))
+            track_pts.append(
+                MapTrackPoint(
+                    t=t_val,
+                    segment_id=0,
+                    minimap_xy=(0.5, 0.5),
+                    minimap_conf=0.95,
+                    minimap_state="ok",
+                )
+            )
+            vo_steps.append(
+                mvo.VoStep(
+                    t=t_val,
+                    segment_id=0,
+                    dx_px=0.0,
+                    dy_px=0.0,
+                    cum_x_px=0.0,
+                    cum_y_px=0.0,
+                    method="lk",
+                    state="ok",
+                    confidence=0.95,
+                    inliers=20,
+                    psr=10.0,
+                    dt=1.0,
+                    heading_deg=0.0,
+                    minimap_rotate=False,
+                )
+            )
+            vitals_ticks.append(
+                imh.SquadVitalsTick(
+                    t=t_val,
+                    segment_id=0,
+                    self_hp=100,
+                    self_shield=50,
+                    shield_tier=2,
+                    mate1_hue=120.0,
+                    mate2_hue=30.0,
+                    mate1_state="alive",
+                    mate2_state="alive",
+                    valid=True,
+                )
+            )
+
+        out_pts, _ = rt.solve_teammate_tracks_atlas(
+            frames_bgr,
+            track_pts,
+            vo_steps,
+            map_calib,
+            map_atlas_bgr=atlas,
+            vitals_ticks=vitals_ticks,
+            minimap_rotate=False,
+            heatmap_inferencer=_MockHeatmapInferencer(script),
+        )
+        by_t = {p.t: p for p in out_pts}
+
+        # 中心区半置信峰值连续两帧均被守卫拒绝
+        self.assertEqual(by_t[0.0].tracked_mates, 0)
+        self.assertEqual(by_t[1.0].tracked_mates, 0)
+
+        # 外圈连续两帧触发双帧诞生并锁定热图轨迹
+        self.assertEqual(by_t[2.0].tracked_mates, 0)
+        self.assertEqual(by_t[3.0].tracked_mates, 1)
+        self.assertEqual(by_t[3.0].mates[0].source, "heatmap_p2")
+        self.assertEqual(by_t[3.0].mates[0].state, "live")
+        self.assertEqual(by_t[4.0].mates[0].source, "heatmap_p2")
+        self.assertEqual(by_t[5.0].mates[0].source, "heatmap_p2")
+
+        # 稳定锁定后低置信近身峰平滑续接轨迹
+        self.assertEqual(by_t[6.0].tracked_mates, 1)
+        self.assertEqual(by_t[6.0].mates[0].source, "heatmap_p2")
+        self.assertEqual(by_t[6.0].mates[0].state, "live")
+
+        # 短时遮挡滑行估测 超二点二秒后停止滑行
+        self.assertEqual(by_t[7.0].tracked_mates, 1)
+        self.assertEqual(by_t[7.0].mates[0].state, "estimated")
+        self.assertEqual(by_t[7.0].mates[0].source, "kalman")
+        self.assertEqual(by_t[8.5].tracked_mates, 0)
+
+        # 缺失权重推理器不可用并无缝回退纯视觉解算
+        missing_inf = TeammateHeatmapInferencer(model_path="nonexistent_file.onnx", strict=False)
+        self.assertIs(missing_inf.available, False)
+        out_fallback, _ = rt.solve_teammate_tracks_atlas(
+            frames_bgr,
+            track_pts,
+            vo_steps,
+            map_calib,
+            map_atlas_bgr=atlas,
+            vitals_ticks=vitals_ticks,
+            minimap_rotate=False,
+            heatmap_inferencer=missing_inf,
+        )
+        self.assertEqual(len(out_fallback), len(times))
+        self.assertTrue(all(m.source != "heatmap_p2" for p in out_fallback for m in p.mates))
+
+    def test_replay_teammates_static_world_icon_purge_and_gps_tunnel(self):
+        """校验世界静态图标剔除与队友短时缺失双向隧道平滑桥接"""
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+
+        span_m = 2288.84
+        n_frames = 12
+        track_pts = [
+            MapTrackPoint(
+                t=float(i * 2.0),
+                segment_id=0,
+                minimap_xy=(0.20 + i * 0.002, 0.54),
+                minimap_conf=0.95,
+                minimap_state="locked",
+            )
+            for i in range(n_frames)
+        ]
+        mate_states = [("alive", "alive")] * n_frames
+        # 构造连续二十二秒冻结在同一世界坐标的静态进化收割机与持续移动的真实队友
+        raw_obs = []
+        for i in range(n_frames):
+            t_val = float(i * 2.0)
+            raw_obs.append(
+                [
+                    {
+                        "slot": 0,
+                        "dx": -16.0,
+                        "dy": 16.0,
+                        "wx": 0.179 + (0.0005 if i % 2 else -0.0005),
+                        "wy": 0.587,
+                        "dist_m": 110.0,
+                        "fi": i,
+                        "t": t_val,
+                        "prob": 0.65,
+                    },
+                    {
+                        "slot": 0,
+                        "dx": 14.0,
+                        "dy": -4.0,
+                        "wx": 0.240 + i * 0.003,
+                        "wy": 0.525,
+                        "dist_m": 70.0,
+                        "fi": i,
+                        "t": t_val,
+                        "prob": 0.55,
+                    },
+                ]
+            )
+        rt._filter_static_world_icons(raw_obs, track_pts, mate_states, [], span_m)
+        for i in range(n_frames):
+            self.assertEqual(len(raw_obs[i]), 1)
+            self.assertGreater(raw_obs[i][0]["wx"], 0.23)
+
+        # 校验同段六秒遮挡通过双向隧道平滑插值且不越界或跨阵亡桥接
+        out_pts = []
+        for i in range(6):
+            t_val = float(i * 2.0)
+            if i in (0, 3):
+                xy = (0.25, 0.52) if i == 0 else (0.265, 0.52)
+                mates = [rt.TeammateSlotFix(slot=0, xy=xy, dist_m=40.0, state="live", source="heatmap_p2")]
+            else:
+                mates = []
+            out_pts.append(
+                rt.TeammateTrackPoint(
+                    t=t_val,
+                    segment_id=0,
+                    nearest_mate_m=40.0 if mates else None,
+                    max_mate_m=40.0 if mates else None,
+                    tracked_mates=len(mates),
+                    out_of_range_count=0,
+                    mates_xy=[m.xy for m in mates],
+                    mates=mates,
+                    oor_slots=[],
+                )
+            )
+        bridged = rt._bridge_teammate_gps_tunnels(out_pts, track_pts[:6], mate_states[:6], span_m)
+        self.assertEqual(bridged[1].tracked_mates, 1)
+        self.assertEqual(bridged[2].tracked_mates, 1)
+        self.assertEqual(bridged[1].mates[0].source, "tunnel")
+        self.assertEqual(bridged[1].mates[0].state, "estimated")
+        self.assertAlmostEqual(bridged[1].mates[0].xy[0], 0.255, delta=1e-4)
+        self.assertAlmostEqual(bridged[2].mates[0].xy[0], 0.260, delta=1e-4)
+        # 无尾部锚点的帧不得外推
+        self.assertEqual(bridged[4].tracked_mates, 0)
+        self.assertEqual(bridged[5].tracked_mates, 0)
+
+    def test_replay_teammates_dart160_v2_center_guard_atlas_free_and_fallback(self):
+        """校验燕尾标检测器中心三点六像素守卫 无底图推理与三级回退契约"""
+        import inmatch_micro_hud as imh
+        import minimap_vo as mvo
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+        from replay_vision.teammate_dart160 import TeammateDart160Inferencer
+        from replay_vision.teammate_heatmap import TeammateHeatmapInferencer
+
+        class _MockDart160(TeammateDart160Inferencer):
+            def __init__(self, script: list[dict[int, list[dict[str, float]]]]) -> None:
+                self._script = script
+                self._idx = 0
+                self._thresholds = {
+                    "t_birth": 0.44,
+                    "t_birth_2f": 0.28,
+                    "t_keep": 0.15,
+                    "ctr_birth_margin": 0.12,
+                }
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            def predict_frame(
+                self,
+                mm_bgr,
+                mate1_hue_deg,
+                mate2_hue_deg,
+                *,
+                is_rot=False,
+                heading_deg=None,
+                min_prob=None,
+                dead_slots=(),
+                max_k=5,
+                min_valid_bright_frac=0.45,
+            ):
+                cur = self._script[self._idx]
+                self._idx += 1
+                return cur
+
+        class _MockHm(TeammateHeatmapInferencer):
+            def __init__(self) -> None:
+                self._thresholds = {
+                    "t_birth": 0.42,
+                    "t_birth_2f": 0.32,
+                    "t_keep": 0.18,
+                    "ctr_birth_margin": 0.20,
+                }
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            def predict_frame(
+                self,
+                mm_bgr_96,
+                atlas_bgr_96,
+                mate1_hue_deg,
+                mate2_hue_deg,
+                *,
+                is_rot=False,
+                min_prob=None,
+                dead_slots=(),
+                max_k=3,
+            ):
+                return {0: [{"slot": 0, "dx": 10.0, "dy": 0.0, "r_px": 10.0, "prob": 0.70}]}
+
+        times = [0.0, 1.0, 2.0]
+        # 帧零中心三像素低于零点五六被拦 帧一贴身四点五像素高于零点四四直接放行诞生
+        script: list[dict[int, list[dict[str, float]]]] = [
+            {0: [{"slot": 0, "dx": 3.0, "dy": 0.0, "r_px": 3.0, "prob": 0.50}]},
+            {0: [{"slot": 0, "dx": 4.5, "dy": 0.0, "r_px": 4.5, "prob": 0.50}]},
+            {0: [{"slot": 0, "dx": 4.8, "dy": 0.0, "r_px": 4.8, "prob": 0.20}]},
+        ]
+        map_calib = {"span_meters": 2288.84, "minimap_sz4k_tiers": [664, 830]}
+        frames_160 = [np.full((160, 160, 3), 64, dtype=np.uint8) for _ in times]
+        frames_96 = [np.full((96, 96, 3), 64, dtype=np.uint8) for _ in times]
+        track_pts = [
+            MapTrackPoint(t=t_val, segment_id=0, minimap_xy=(0.5, 0.5), minimap_conf=0.95, minimap_state="ok")
+            for t_val in times
+        ]
+        vo_steps = [
+            mvo.VoStep(
+                t=t_val, segment_id=0, dx_px=0.0, dy_px=0.0, cum_x_px=0.0, cum_y_px=0.0,
+                method="lk", state="ok", confidence=0.95, inliers=20, psr=10.0, dt=1.0,
+                heading_deg=0.0, minimap_rotate=False,
+            )
+            for t_val in times
+        ]
+        vitals = [
+            imh.SquadVitalsTick(
+                t=t_val, segment_id=0, self_hp=100, self_shield=50, shield_tier=2,
+                mate1_hue=72.0, mate2_hue=38.0, mate1_state="alive", mate2_state="alive", valid=True,
+            )
+            for t_val in times
+        ]
+
+        # 无底图状态下仅凭一百六十帧与燕尾标检测器完成解算
+        out_v2, _ = rt.solve_teammate_tracks_atlas(
+            (),
+            track_pts,
+            vo_steps,
+            map_calib,
+            map_atlas_bgr=None,
+            vitals_ticks=vitals,
+            minimap_rotate=False,
+            frames_bgr_160=frames_160,
+            dart160_inferencer=_MockDart160(script),
+            heatmap_inferencer=False,
+        )
+        by_t = {p.t: p for p in out_v2}
+        self.assertEqual(by_t[0.0].tracked_mates, 0)
+        self.assertEqual(by_t[1.0].tracked_mates, 1)
+        self.assertEqual(by_t[1.0].mates[0].source, "dart160_v2")
+        self.assertEqual(by_t[2.0].tracked_mates, 1)
+        self.assertEqual(by_t[2.0].mates[0].source, "dart160_v2")
+
+        # 燕尾标权重缺失时自动回退残差热图检测器
+        atlas = np.full((512, 512, 3), 36, dtype=np.uint8)
+        missing_v2 = TeammateDart160Inferencer(model_path="missing_dart160.onnx", strict=False)
+        self.assertIs(missing_v2.available, False)
+        out_fb, _ = rt.solve_teammate_tracks_atlas(
+            frames_96,
+            track_pts,
+            vo_steps,
+            map_calib,
+            map_atlas_bgr=atlas,
+            vitals_ticks=vitals,
+            minimap_rotate=False,
+            frames_bgr_160=frames_160,
+            dart160_inferencer=missing_v2,
+            heatmap_inferencer=_MockHm(),
+        )
+        self.assertEqual(out_fb[0].mates[0].source, "heatmap_p2")
+
+    def test_spectate_gap_bridging_and_frame_ctx_alignment(self):
+        """校验观战轨迹短断档桥接 上下文对齐与瞬移禁止桥接"""
+        import types
+        import replay_trajectory as rtraj
+
+        rng = np.random.default_rng(7)
+        base = rng.integers(30, 180, size=(120, 120), dtype=np.uint8)
+        mm96 = np.stack([base[12:108, 12:108]] * 3, axis=2)
+        mm160 = np.full((160, 160, 3), 64, dtype=np.uint8)
+        atlas = np.full((256, 256, 3), 48, dtype=np.uint8)
+        map_calib = {"span_meters": 2288.84, "atlas_px4k_per_minimap_px96": 8.64583}
+
+        # 构造短断档 极快位移与瞬移跳变三段测试输入
+        ts = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 10.0, 11.0, 12.0]
+        slots = [
+            {
+                "t": t_val,
+                "has_minimap": True,
+                "frame_96": base[12:108, 12:108],
+                "mm_bgr_96": mm96,
+                "mm_bgr_160": mm160,
+                "spectated_legend": "lifeline",
+                "legend_zh": "命脉",
+                "heading_deg": 10.0 + i * 5.0,
+            }
+            for i, t_val in enumerate(ts)
+        ]
+
+        stub_mod = types.ModuleType("map_register")
+
+        def _mosaic(_frames, _vo, _atlas, _calib, **_kwargs):
+            return []
+
+        def _fuse(vo_steps, _anchors, _calib):
+            script_by_t = {
+                0.0: ((0.500, 0.500), "locked", 0.9),
+                1.0: ((0.502, 0.500), "locked", 0.9),
+                2.0: (None, "lost", 0.0),
+                3.0: (None, "lost", 0.0),
+                4.0: (None, "lost", 0.0),
+                5.0: ((0.510, 0.500), "locked", 0.9),
+                # 四秒内横跳约九十一米 超过十四米每秒不得桥接
+                9.0: ((0.550, 0.500), "locked", 0.9),
+                10.0: ((0.551, 0.500), "locked", 0.9),
+                # 一秒内瞬移零点二零 超过阈值必须切分轨迹
+                11.0: ((0.750, 0.500), "locked", 0.9),
+                12.0: ((0.751, 0.500), "locked", 0.9),
+            }
+            out = []
+            for st in vo_steps:
+                xy, state, conf = script_by_t[float(st.t)]
+                out.append(
+                    {
+                        "t": st.t,
+                        "minimap_xy": xy,
+                        "minimap_state": state,
+                        "minimap_conf": conf,
+                    }
+                )
+            return out
+
+        stub_mod.register_vo_mosaic_to_map = _mosaic
+        stub_mod.fuse_vo_and_anchors = _fuse
+
+        ctx_out: dict[int, list[dict[str, object]]] = {}
+        tracks, _ = rtraj.build_spectate_tracks(
+            slots,
+            atlas_ref=atlas,
+            map_calib=map_calib,
+            minimap_rotate=False,
+            mod=stub_mod,
+            out_frame_ctx=ctx_out,
+        )
+        self.assertEqual(len(tracks), 2)
+        for tr in tracks:
+            tid = tr["track_id"]
+            self.assertEqual(len(ctx_out[tid]), len(tr["points"]))
+            self.assertEqual(
+                [round(float(c["t"]), 3) for c in ctx_out[tid]],
+                [round(float(p["t"]), 3) for p in tr["points"]],
+            )
+
+        pts0 = tracks[0]["points"]
+        by_t0 = {float(p["t"]): p for p in pts0}
+        # 断档点二到四秒被桥接且状态为估算
+        for gap_t in (2.0, 3.0, 4.0):
+            self.assertIn(gap_t, by_t0)
+            self.assertEqual(by_t0[gap_t]["state"], "estimated")
+        # 五秒与九秒之间速度超限 不得桥接插值点
+        self.assertFalse(any(5.0 < float(p["t"]) < 9.0 for p in pts0))
+        # 瞬移点十一秒被切入独立第二条轨迹
+        self.assertEqual([float(p["t"]) for p in tracks[1]["points"]], [11.0, 12.0])
+
+    def test_spectate_dart160_slot_binding_probe_and_other_mate(self):
+        """校验观战槽位名册绑定 燕尾标反推与未知敌人零伪造"""
+        import replay_spectate_mates as rsm
+        from replay_vision.teammate_dart160 import TeammateDart160Inferencer
+
+        class _MockSpecDart(TeammateDart160Inferencer):
+            def __init__(self, script):
+                self._script = script
+                self._idx = 0
+                self._thresholds = {
+                    "t_birth": 0.44,
+                    "t_birth_2f": 0.28,
+                    "t_keep": 0.15,
+                    "ctr_birth_margin": 0.12,
+                }
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            def predict_frame(
+                self,
+                mm_bgr,
+                mate1_hue_deg,
+                mate2_hue_deg,
+                *,
+                is_rot=False,
+                heading_deg=None,
+                min_prob=None,
+                dead_slots=(),
+                max_k=5,
+                min_valid_bright_frac=0.45,
+            ):
+                cur = self._script[self._idx % len(self._script)]
+                self._idx += 1
+                return cur
+
+        map_calib = {"span_meters": 2288.84, "minimap_sz4k_tiers": [664, 830]}
+        mm160 = np.full((160, 160, 3), 64, dtype=np.uint8)
+        mm96 = np.full((96, 96, 3), 64, dtype=np.uint8)
+        base_track = [
+            {
+                "track_id": 0,
+                "legend": "lifeline",
+                "legend_zh": "命脉",
+                "points": [
+                    {"t": float(i), "xy": [0.5, 0.5], "state": "locked", "conf": 0.9, "heading_deg": 0.0}
+                    for i in range(4)
+                ],
+            }
+        ]
+        ctx_map = {
+            0: [
+                {"t": float(i), "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}
+                for i in range(4)
+            ]
+        }
+
+        # 名册命中命脉对应零号槽位 检测出一号存活队友
+        slot1_only = [{1: [{"slot": 1, "dx": 8.0, "dy": 0.0, "r_px": 8.0, "prob": 0.75}]}]
+        out_roster = rsm.enrich_spectate_tracks_with_dart160(
+            base_track,
+            ctx_map,
+            map_calib,
+            match_meta={"teammates_legend_zh": ["命脉", "寻血猎犬"]},
+            slot_hues=[120.0, 35.0],
+            minimap_rotate=False,
+            dart160_inferencer=_MockSpecDart(slot1_only),
+        )
+        self.assertEqual(out_roster[0]["slot"], 0)
+        self.assertEqual(out_roster[0].get("teammate_detector"), "dart160_v2")
+        found_mates = [m for p in out_roster[0]["points"] for m in (p.get("mates") or ())]
+        self.assertGreater(len(found_mates), 0)
+        self.assertTrue(all(m["slot"] == 1 and m["source"] == "dart160_spectate" for m in found_mates))
+
+        # 缺失名册时通过燕尾标稳定检出一号槽位反推被观战者为零号槽位
+        no_leg_track = [dict(base_track[0], legend=None, legend_zh="队友")]
+        out_probe = rsm.enrich_spectate_tracks_with_dart160(
+            no_leg_track,
+            ctx_map,
+            map_calib,
+            match_meta=None,
+            slot_hues=[120.0, 35.0],
+            minimap_rotate=False,
+            dart160_inferencer=_MockSpecDart(slot1_only),
+        )
+        self.assertEqual(out_probe[0]["slot"], 0)
+        probe_mates = [m for p in out_probe[0]["points"] for m in (p.get("mates") or ())]
+        self.assertGreater(len(probe_mates), 0)
+        self.assertTrue(all(m["slot"] == 1 for m in probe_mates))
+
+        # 未知敌人无名册且抽检结论不稳定 不得绑定槽位或伪造队友
+        mixed_script = [
+            {0: [{"slot": 0, "dx": 8.0, "dy": 0.0, "r_px": 8.0, "prob": 0.70}]},
+            {1: [{"slot": 1, "dx": 8.0, "dy": 0.0, "r_px": 8.0, "prob": 0.70}]},
+        ]
+        out_enemy = rsm.enrich_spectate_tracks_with_dart160(
+            no_leg_track,
+            ctx_map,
+            map_calib,
+            match_meta=None,
+            slot_hues=[120.0, 35.0],
+            minimap_rotate=False,
+            dart160_inferencer=_MockSpecDart(mixed_script),
+        )
+        self.assertIsNone(out_enemy[0]["slot"])
+        self.assertTrue(all(not p.get("mates") for p in out_enemy[0]["points"]))
+
+    def test_knocked_self_position_stabilization(self):
+        """校验倒地丢锁插值 成盒保持与观战样本严格隔离"""
+        import replay_telemetry as rtel
+
+        # 二十二米内短时倒地丢锁应插值补齐 观战样本严禁改动
+        samples = [
+            {"t": 10.0, "segment_id": 0, "minimap_xy": [0.500, 0.500], "minimap_state": "locked", "is_spectating": False},
+            {"t": 12.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "is_spectating": False},
+            {"t": 14.0, "segment_id": 0, "minimap_xy": [0.506, 0.500], "minimap_state": "locked", "is_spectating": False},
+            {"t": 16.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "is_spectating": True},
+        ]
+        events = [{"t": 11.0, "type": "knocked"}]
+        out = rtel._stabilize_knocked_self_positions(samples, events, map_span_meters=2288.84)
+        self.assertEqual(out[1]["minimap_state"], "estimated")
+        self.assertAlmostEqual(out[1]["minimap_xy"][0], 0.503, places=4)
+        self.assertAlmostEqual(out[1]["minimap_xy"][1], 0.500, places=4)
+        self.assertIsNone(out[3]["minimap_xy"])
+        self.assertEqual(out[3]["minimap_state"], "lost")
+
+        # 倒地后立即成盒且无后续锁定点时保持最后锁定坐标
+        boxed_payload = {
+            "schema_version": 1,
+            "sealed": True,
+            "map_span_meters": 2288.84,
+            "events": [{"t": 21.0, "type": "knocked"}, {"t": 24.0, "type": "dead"}],
+            "samples": [
+                {"t": 20.0, "segment_id": 0, "minimap_xy": [0.400, 0.600], "minimap_state": "locked", "is_spectating": False},
+                {"t": 22.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "is_spectating": False},
+                {"t": 25.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "is_spectating": True},
+            ],
+        }
+        norm = rtel.normalize_replay_payload(boxed_payload)
+        self.assertEqual(norm["samples"][1]["minimap_state"], "estimated")
+        self.assertEqual(norm["samples"][1]["minimap_xy"], [0.4, 0.6])
+        self.assertIsNone(norm["samples"][2]["minimap_xy"])
+        self.assertEqual(norm["samples"][2]["minimap_state"], "lost")
+
+        # 间距超过二十五米且未成盒时不得强行插值
+        far_samples = [
+            {"t": 30.0, "segment_id": 0, "minimap_xy": [0.300, 0.500], "minimap_state": "locked", "is_spectating": False},
+            {"t": 32.0, "segment_id": 0, "minimap_xy": None, "minimap_state": "lost", "is_spectating": False},
+            {"t": 34.0, "segment_id": 0, "minimap_xy": [0.320, 0.500], "minimap_state": "locked", "is_spectating": False},
+        ]
+        far_out = rtel._stabilize_knocked_self_positions(far_samples, [{"t": 31.0, "type": "knocked"}], map_span_meters=2288.84)
+        self.assertIsNone(far_out[1]["minimap_xy"])
+        self.assertEqual(far_out[1]["minimap_state"], "lost")
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPostMatchReplay)

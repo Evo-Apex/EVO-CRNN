@@ -18,6 +18,9 @@ _MINIMAP_BASE_RES = tuple(_MINIMAP_LAYOUT_CFG.get("base_resolution", (1920, 1080
 _MINIMAP_SPEC = (_MINIMAP_LAYOUT_CFG.get("regions") or {}).get("minimap") or {}
 _MINIMAP_ANCHOR = tuple(_MINIMAP_SPEC.get("anchor", ("top", "left")))
 _MINIMAP_ROI = tuple(_MINIMAP_SPEC.get("roi", (49, 48, 244, 242)))
+MINIMAP_BASE_RES = _MINIMAP_BASE_RES
+MINIMAP_ANCHOR = _MINIMAP_ANCHOR
+MINIMAP_ROI = _MINIMAP_ROI
 _ASPECT_MAP = {
     "16:9": 16 / 9, "16:10": 16 / 10, "4:3": 4 / 3, "4:3-stretch": 4 / 3,
     "4:3-bars": 4 / 3, "5:4": 5 / 4, "21:9": 64 / 27, "16:11": 16 / 11,
@@ -62,6 +65,21 @@ def resolve_bars(
     else:
         resolved = None
     return asp, resolved
+
+
+def unsqueeze_crop_to_base_aspect(crop: np.ndarray, mapping: layout.Mapping) -> np.ndarray:
+    """按横向纵向缩放比还原拉伸画幅下的物理正方形裁片"""
+    if crop is None or crop.size == 0:
+        return crop
+    sx, sy = float(mapping.sx), float(mapping.sy)
+    if sx > 1e-6 and sy > 1e-6:
+        stretch = sx / sy
+        if abs(stretch - 1.0) >= 0.05:
+            target_w = max(8, int(round(crop.shape[1] / stretch)))
+            if target_w != crop.shape[1]:
+                interp = cv2.INTER_AREA if target_w < crop.shape[1] else cv2.INTER_LINEAR
+                return cv2.resize(crop, (target_w, crop.shape[0]), interpolation=interp)
+    return crop
 
 
 def has_minimap_frame(

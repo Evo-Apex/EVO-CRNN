@@ -299,7 +299,7 @@ def _prune_outlier_anchors(
 
 
 def _smooth_anchor_scales(anchors: Sequence[MapAnchor]) -> list[MapAnchor]:
-    """对同段视野尺度做三点中值滤波与单调非增约束"""
+    """对同段视野尺度做边界保护五点中值滤波与后半程单调非增约束"""
     if len(anchors) < 3:
         return list(anchors)
     ordered = sorted(anchors, key=lambda a: a.t)
@@ -307,15 +307,21 @@ def _smooth_anchor_scales(anchors: Sequence[MapAnchor]) -> list[MapAnchor]:
     valid_vals = [float(s) for s in sz_raw if s is not None and s > 200.0]
     if len(valid_vals) < 3:
         return ordered
-    filled = [float(s) if (s is not None and s > 200.0) else float(np.median(valid_vals)) for s in sz_raw]
-    # 三点中值滤波加单调非增约束 贴合游戏前期固定视野后期缩圈放大的真实规律
-    med = [
-        float(np.median(filled[max(0, k - 1) : min(len(filled), k + 2)]))
-        for k in range(len(filled))
-    ]
+    med_all = float(np.median(valid_vals))
+    filled = [float(s) if (s is not None and s > 200.0) else med_all for s in sz_raw]
+    # 首部用前半程稳健中位填充 防止首帧单点偏低导致双元素均值拖垮整段尺度
+    early_n = max(3, min(len(filled), max(5, len(filled) // 2)))
+    early_base = float(np.median(filled[:early_n]))
+    tail_base = float(np.median(filled[-min(3, len(filled)) :]))
+    padded = [early_base, early_base] + filled + [tail_base, tail_base]
+    med = [float(np.median(padded[k : k + 5])) for k in range(len(filled))]
+    # 仅在后半程缩圈窗口启用单调非增 避免前中期偶发误跌经棘轮永久锁死后续锚点
+    t0 = float(ordered[0].t)
+    t_span = max(float(ordered[-1].t) - t0, 1.0)
     mono = list(med)
     for k in range(1, len(mono)):
-        if mono[k] > mono[k - 1] + 24.0:
+        t_rel = (float(ordered[k].t) - t0) / t_span
+        if t_rel >= 0.45 and mono[k] > mono[k - 1] + 24.0:
             mono[k] = mono[k - 1]
     out: list[MapAnchor] = []
     for a, sv in zip(ordered, mono):
@@ -865,7 +871,8 @@ def register_vo_mosaic_to_map(
                             circular_outer=use_rot,
                         )
                         is_small_jump = s5 < int(round(min(tiers_4k) / 8.0)) - 4 and ref_sz >= 560.0
-                        need_gain = 0.09 if is_small_jump else 0.02
+                        is_early_drop = t_rel_c < 0.45 and s5 < ref_s5 - 4
+                        need_gain = 0.09 if is_small_jump else (0.08 if is_early_drop else 0.02)
                         min_abs = 0.58 if is_small_jump else 0.46
                         if cand_l[0] >= min_abs and cand_l[0] > best_loc[0] + need_gain:
                             best_loc = cand_l

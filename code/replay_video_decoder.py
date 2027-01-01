@@ -801,12 +801,14 @@ def _decode_one_shard_stream(
                 mm_blobs: list[Any] = []
                 mm_frame: np.ndarray | None = None
                 mm_bgr_96: np.ndarray | None = None
+                mm_bgr_160: np.ndarray | None = None
 
                 if is_spectating:
                     prev_mm_gray = None
                     if has_mm:
-                        mm_bgr = replay_crops.extract_minimap_96_bgr(work_frame, game_ratio=game_ratio)
+                        mm_bgr, mm_bgr_160 = replay_crops.extract_minimap_96_and_160_bgr(work_frame, game_ratio=game_ratio)
                         if mm_bgr is not None:
+                            mm_bgr_96 = mm_bgr
                             mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
                             dt_bgr = t_sec - last_spec_bgr_t
                             want_bgr = (dt_bgr >= replay_crops.MINIMAP_BGR_MAX_INTERVAL_SEC - 1e-6) or (
@@ -852,6 +854,8 @@ def _decode_one_shard_stream(
                             "t": round(t_sec, 3),
                             "segment_id": seg_tag,
                             "frame_96": mm_frame,
+                            "mm_bgr_96": mm_bgr_96,
+                            "mm_bgr_160": mm_bgr_160,
                             "has_minimap": bool(has_mm and mm_frame is not None),
                             "compass_bgr": cmp_bgr,
                             "clock_bgr": clock_bgr,
@@ -868,7 +872,7 @@ def _decode_one_shard_stream(
                     continue
 
                 if has_mm:
-                    mm_bgr = replay_crops.extract_minimap_96_bgr(work_frame, game_ratio=game_ratio)
+                    mm_bgr, mm_bgr_160 = replay_crops.extract_minimap_96_and_160_bgr(work_frame, game_ratio=game_ratio)
                     if mm_bgr is not None:
                         mm_bgr_96 = mm_bgr
                         if mh is not None:
@@ -918,6 +922,7 @@ def _decode_one_shard_stream(
                         "segment_id": int(seg_cur),
                         "frame_96": mm_frame,
                         "mm_bgr_96": mm_bgr_96,
+                        "mm_bgr_160": mm_bgr_160,
                         "has_minimap": bool(has_mm and mm_frame is not None),
                         "compass_bgr": cmp_bgr,
                         "clock_bgr": clock_bgr,

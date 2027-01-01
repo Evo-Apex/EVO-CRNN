@@ -55,6 +55,8 @@ from replay_crops import (
     extract_compass_heading_crop,
     extract_fullmap_512_jpeg,
     extract_hud_field_crops,
+    extract_minimap_160_bgr,
+    extract_minimap_96_and_160_bgr,
     extract_minimap_96_bgr,
     extract_minimap_96_gray,
     has_minimap_frame,
@@ -100,6 +102,7 @@ from replay_telemetry import (
     _WEAPON_LABELS,
     _attach_fight_formations,
     _build_combat_tags,
+    _build_knocked_windows,
     _build_ring_decisions,
     _filter_ring_clocks,
     _fmt_ring_clock_str,
@@ -531,8 +534,9 @@ def _scan_video_map_channel(
                     ring_phase: int | None = None
                     mm_blobs: list[Any] = []
                     mm_bgr_96: np.ndarray | None = None
+                    mm_bgr_160: np.ndarray | None = None
                     if has_mm:
-                        mm_bgr = extract_minimap_96_bgr(frame, game_ratio=game_ratio)
+                        mm_bgr, mm_bgr_160 = extract_minimap_96_and_160_bgr(frame, game_ratio=game_ratio)
                         if mm_bgr is not None:
                             mm_bgr_96 = mm_bgr
                             if mh is not None:
@@ -582,6 +586,7 @@ def _scan_video_map_channel(
                             "segment_id": seg_cur,
                             "frame_96": mm_frame,
                             "mm_bgr_96": mm_bgr_96,
+                            "mm_bgr_160": mm_bgr_160,
                             "has_minimap": bool(has_mm and mm_frame is not None),
                             "compass_bgr": cmp_bgr,
                             "clock_bgr": clock_bgr,
@@ -617,6 +622,7 @@ def _finalize_map_slots(
             "mm_slots": [],
             "frames_96": [],
             "frames_bgr_96": [],
+            "frames_bgr_160": [],
             "vo_steps": [],
             "headings_deg": [],
             "skydive_mask": [],
@@ -680,6 +686,7 @@ def _finalize_map_slots(
     aligned_steps: list[minimap_vo.VoStep] = []
     aligned_frames: list[np.ndarray] = []
     aligned_bgr_96: list[np.ndarray | None] = []
+    aligned_bgr_160: list[np.ndarray | None] = []
     aligned_headings: list[float | None] = []
     aligned_clocks_raw: list[tuple[float, int | None, bool | None]] = []
     aligned_phases: list[int | None] = []
@@ -698,6 +705,7 @@ def _finalize_map_slots(
             aligned_steps.append(st)
             aligned_frames.append(slot["frame_96"])
             aligned_bgr_96.append(slot.get("mm_bgr_96"))
+            aligned_bgr_160.append(slot.get("mm_bgr_160"))
             aligned_headings.append(hdg if hdg is not None else st.heading_deg)
             aligned_clocks_raw.append((float(slot["t"]), ck, slot.get("ring_closing")))
             aligned_phases.append(slot.get("ring_phase"))
@@ -721,6 +729,7 @@ def _finalize_map_slots(
             )
             aligned_frames.append(zero_frame)
             aligned_bgr_96.append(None)
+            aligned_bgr_160.append(None)
             aligned_headings.append(None)
             aligned_clocks_raw.append((float(slot["t"]), None, None))
             aligned_phases.append(None)
@@ -735,6 +744,7 @@ def _finalize_map_slots(
         "mm_slots": mm_slots,
         "frames_96": aligned_frames,
         "frames_bgr_96": aligned_bgr_96,
+        "frames_bgr_160": aligned_bgr_160,
         "vo_steps": aligned_steps,
         "headings_deg": aligned_headings,
         "skydive_mask": skydive_mask,
@@ -853,6 +863,75 @@ def _load_legend_zh_map() -> dict[str, str]:
         return {str(k).lower(): str(v.get("zh") or k) for k, v in raw.items() if isinstance(v, dict)}
     except (OSError, ValueError):
         return {}
+
+
+def _stabilize_knocked_fused_objs(
+    fused_objs: Sequence[Any],
+    events: Sequence[dict[str, Any]] | None,
+    *,
+    vitals_ticks: Sequence[Any] | None = None,
+    map_calib: dict[str, Any] | None = None,
+) -> list[Any]:
+    """在队友检测前补齐倒地红屏丢锁帧的自身位置 保持燕尾标检测连续"""
+    if not fused_objs or not hasattr(fused_objs[0], "minimap_xy"):
+        return list(fused_objs)
+    wins = _build_knocked_windows(events, vitals_ticks=vitals_ticks)
+    if not wins:
+        return list(fused_objs)
+    import dataclasses
+    import math
+
+    span_m = float((map_calib or {}).get("span_meters") or 2288.84)
+    dead_times = [
+        float(e["t"])
+        for e in (events or ())
+        if isinstance(e, dict)
+        and str(e.get("type") or e.get("kind") or "") in ("dead", "eliminated")
+        and isinstance(e.get("t"), (int, float))
+    ]
+    out = list(fused_objs)
+    locked = [
+        getattr(p, "minimap_xy", None) is not None
+        and getattr(p, "minimap_state", None) not in ("lost", "skydive", "estimated", None)
+        for p in out
+    ]
+    n = len(out)
+    for i, pt in enumerate(out):
+        xy = getattr(pt, "minimap_xy", None)
+        st = getattr(pt, "minimap_state", None)
+        if xy is not None and st != "lost":
+            continue
+        t_i = float(getattr(pt, "t", 0.0))
+        if not any(a <= t_i <= b for a, b in wins):
+            continue
+        seg_i = int(getattr(pt, "segment_id", 0))
+        prev_pt = None
+        for j in range(i - 1, -1, -1):
+            if int(getattr(out[j], "segment_id", 0)) != seg_i or (t_i - float(getattr(out[j], "t", 0.0))) > 15.0:
+                break
+            if locked[j]:
+                prev_pt = out[j]
+                break
+        next_pt = None
+        for j in range(i + 1, n):
+            if int(getattr(out[j], "segment_id", 0)) != seg_i or (float(getattr(out[j], "t", 0.0)) - t_i) > 15.0:
+                break
+            if locked[j]:
+                next_pt = out[j]
+                break
+        fill_xy: tuple[float, float] | None = None
+        if prev_pt is not None and next_pt is not None:
+            px, py = float(prev_pt.minimap_xy[0]), float(prev_pt.minimap_xy[1])
+            nx, ny = float(next_pt.minimap_xy[0]), float(next_pt.minimap_xy[1])
+            if math.hypot(nx - px, ny - py) * span_m <= 25.0:
+                tp, tn = float(prev_pt.t), float(next_pt.t)
+                u = max(0.0, min(1.0, (t_i - tp) / (tn - tp))) if tn > tp else 0.0
+                fill_xy = (round(px + (nx - px) * u, 5), round(py + (ny - py) * u, 5))
+        elif prev_pt is not None and any(0.0 <= dt_x - t_i <= 15.0 for dt_x in dead_times):
+            fill_xy = (round(float(prev_pt.minimap_xy[0]), 5), round(float(prev_pt.minimap_xy[1]), 5))
+        if fill_xy is not None and dataclasses.is_dataclass(pt):
+            out[i] = dataclasses.replace(pt, minimap_xy=fill_xy, minimap_state="estimated")
+    return out
 
 
 def _detect_pregame_bounds(raw_ticks: Sequence[dict[str, Any]]) -> tuple[float | None, float | None]:
@@ -1307,13 +1386,20 @@ def analyze_video_to_replay(
             merged_vitals
             or scan_out.get("blobs_per_frame")
             or scan_out.get("frames_bgr_96")
+            or scan_out.get("frames_bgr_160")
             or reg_meta.get("fused_objs")
         ):
+            eff_fused_objs = _stabilize_knocked_fused_objs(
+                reg_meta.get("fused_objs") or (),
+                payload.get("events") or (),
+                vitals_ticks=merged_vitals,
+                map_calib=reg_meta.get("map_calib"),
+            )
             micro = synthesize_micro_hud_analytics(
                 vitals_ticks=merged_vitals,
                 blobs_per_frame=scan_out.get("blobs_per_frame") or (),
                 fights=payload.get("fights") or (),
-                fused_objs=reg_meta.get("fused_objs") or (),
+                fused_objs=eff_fused_objs,
                 vo_steps=scan_out.get("vo_steps") or (),
                 anchors_objs=reg_meta.get("anchors_objs") or (),
                 fullmap_anchors=fullmap_anchors,
@@ -1323,6 +1409,7 @@ def analyze_video_to_replay(
                 minimap_rotate=priors_all.get("detected_minimap_rotate"),
                 events=payload.get("events") or (),
                 frames_bgr_96=scan_out.get("frames_bgr_96") or (),
+                frames_bgr_160=scan_out.get("frames_bgr_160") or (),
             )
             fv_map = micro.get("fight_vitals_by_id") or {}
             for fw in payload.get("fights") or ():
@@ -1335,6 +1422,23 @@ def analyze_video_to_replay(
             payload["vitals_summary"] = micro.get("vitals_summary")
             payload["squad_spread"] = micro.get("squad_spread")
             payload["death_diagnosis"] = micro.get("death_diagnosis") or []
+            if spectate_tracks and reg_meta.get("spectate_frame_ctx"):
+                try:
+                    import replay_spectate_mates
+
+                    spectate_tracks = replay_spectate_mates.enrich_spectate_tracks_with_dart160(
+                        spectate_tracks,
+                        reg_meta.get("spectate_frame_ctx"),
+                        reg_meta.get("map_calib"),
+                        map_atlas_bgr=reg_meta.get("atlas_ref"),
+                        match_meta=match_meta,
+                        slot_hues=(payload.get("squad_spread") or {}).get("slot_hues_deg"),
+                        vitals_ticks=merged_vitals,
+                        minimap_rotate=priors_all.get("detected_minimap_rotate"),
+                    )
+                    payload["spectate_tracks"] = spectate_tracks
+                except Exception:
+                    pass
             # 合并传参避免重复求解压力曲线
             payload = normalize_replay_payload(payload, vitals_ticks=merged_vitals)
         if micro_samples:

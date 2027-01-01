@@ -298,6 +298,117 @@ def _split_vo_teleport_chunks(
     return [items[a:b] for a, b in zip(cuts, cuts[1:]) if b - a >= 2]
 
 
+def _interp_heading_deg(ha: float | None, hb: float | None, u: float) -> float | None:
+    """圆周线性插值朝向角 仅一方有效时直接返回该方"""
+    if ha is None and hb is None:
+        return None
+    if ha is None:
+        return float(hb) % 360.0
+    if hb is None:
+        return float(ha) % 360.0
+    diff = ((float(hb) - float(ha) + 540.0) % 360.0) - 180.0
+    return (float(ha) + diff * u + 360.0) % 360.0
+
+
+def _bridge_spectate_track_gaps(
+    pts: list[dict[str, Any]],
+    ctx: list[dict[str, Any]],
+    chunk_idxs: list[int],
+    chunk: Sequence[dict[str, Any]],
+    c_ts: Sequence[float],
+    c_hdgs: Sequence[Any],
+    c_vo: Sequence[Any],
+    c_anc_t: np.ndarray | None,
+    c_anc_sz: np.ndarray | None,
+    span_m: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """桥接同一观战轨迹内部的短时断档 保持轨迹点与帧上下文一一对应"""
+    if len(pts) < 2 or len(ctx) != len(pts) or len(chunk_idxs) != len(pts):
+        return pts, ctx
+    out_pts: list[dict[str, Any]] = []
+    out_ctx: list[dict[str, Any]] = []
+    for k in range(len(pts)):
+        out_pts.append(pts[k])
+        out_ctx.append(ctx[k])
+        if k + 1 >= len(pts):
+            break
+        pa, pb = pts[k], pts[k + 1]
+        ta, tb = float(pa["t"]), float(pb["t"])
+        dt = tb - ta
+        if not (0.4 < dt <= 6.0):
+            continue
+        xa, ya = float(pa["xy"][0]), float(pa["xy"][1])
+        xb, yb = float(pb["xy"][0]), float(pb["xy"][1])
+        dist_m = math.hypot(xb - xa, yb - ya) * span_m
+        if dist_m / dt > 14.0:
+            continue
+        ha = float(pa["heading_deg"]) if pa.get("heading_deg") is not None else None
+        hb = float(pb["heading_deg"]) if pb.get("heading_deg") is not None else None
+        ia, ib = chunk_idxs[k], chunk_idxs[k + 1]
+
+        def _make_est(t_val: float, slot_idx: int | None) -> tuple[dict[str, Any], dict[str, Any]]:
+            u = max(0.0, min(1.0, (t_val - ta) / dt))
+            ix = xa + (xb - xa) * u
+            iy = ya + (yb - ya) * u
+            hdg_est = _interp_heading_deg(ha, hb, u)
+            mm160 = None
+            mm96 = None
+            if slot_idx is not None:
+                mm160 = chunk[slot_idx].get("mm_bgr_160")
+                mm96 = chunk[slot_idx].get("mm_bgr_96")
+                raw_h = c_hdgs[slot_idx] if c_hdgs[slot_idx] is not None else getattr(c_vo[slot_idx], "heading_deg", None)
+                if raw_h is not None:
+                    hdg_est = float(raw_h)
+            sz_est = float(np.interp(t_val, c_anc_t, c_anc_sz)) if (c_anc_t is not None and c_anc_sz is not None) else None
+            hdg_round = round(float(hdg_est), 1) if hdg_est is not None else None
+            return (
+                {
+                    "t": round(t_val, 3),
+                    "xy": [round(ix, 4), round(iy, 4)],
+                    "state": "estimated",
+                    "heading_deg": hdg_round,
+                    "conf": 0.0,
+                },
+                {
+                    "t": round(t_val, 3),
+                    "mm_bgr_160": mm160,
+                    "mm_bgr_96": mm96,
+                    "sz4k": sz_est,
+                    "heading_deg": float(hdg_est) if hdg_est is not None else None,
+                },
+            )
+
+        # 优先采用丢失槽位的真实时间戳与小地图图像 保留空洞超过一点八秒时的每秒插值
+        mid_slots = [idx_m for idx_m in range(ia + 1, ib) if ta < float(c_ts[idx_m]) < tb]
+        if mid_slots:
+            prev_t = ta
+            for idx_m in mid_slots:
+                tm = float(c_ts[idx_m])
+                if tm - prev_t > 1.8:
+                    steps = max(2, int(round(tm - prev_t)))
+                    for s_i in range(1, steps):
+                        ep, ec = _make_est(prev_t + (tm - prev_t) * (s_i / steps), None)
+                        out_pts.append(ep)
+                        out_ctx.append(ec)
+                ep, ec = _make_est(tm, idx_m)
+                out_pts.append(ep)
+                out_ctx.append(ec)
+                prev_t = tm
+            if tb - prev_t > 1.8:
+                steps = max(2, int(round(tb - prev_t)))
+                for s_i in range(1, steps):
+                    ep, ec = _make_est(prev_t + (tb - prev_t) * (s_i / steps), None)
+                    out_pts.append(ep)
+                    out_ctx.append(ec)
+        elif dt > 1.8:
+            steps = max(2, int(round(dt)))
+            for s_i in range(1, steps):
+                ep, ec = _make_est(ta + dt * (s_i / steps), None)
+                out_pts.append(ep)
+                out_ctx.append(ec)
+    return out_pts, out_ctx
+
+
 def build_spectate_tracks(
     spectate_mm_slots: Sequence[dict[str, Any]],
     *,
@@ -306,6 +417,7 @@ def build_spectate_tracks(
     minimap_rotate: bool | None = None,
     legend_names: dict[str, str] | None = None,
     mod: Any = None,
+    out_frame_ctx: dict[int, list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """三层防瞬移子段隔离配准 输出观战轨迹列表与供安全区重建的高置信观测"""
     if not spectate_mm_slots or atlas_ref is None or map_calib is None:
@@ -323,6 +435,7 @@ def build_spectate_tracks(
     prior_norm_per_px96 = prior_px4k_per_px96 / 4096.0
     max_step_px = 0.12 / max(prior_norm_per_px96, 1e-6)
     max_xy_jump = 0.12
+    span_m = float(map_calib.get("span_meters") or 2288.84)
 
     runs = _split_semantic_spectate_runs(spectate_mm_slots)
     tracks: list[dict[str, Any]] = []
@@ -388,26 +501,45 @@ def build_spectate_tracks(
             c_anc_sz = np.array([p[1] for p in c_anc_pairs], dtype=np.float64) if c_anc_pairs else None
 
             cur_pts: list[dict[str, Any]] = []
+            cur_ctx: list[dict[str, Any]] = []
+            cur_chunk_idxs: list[int] = []
             cur_aux: list[dict[str, Any]] = []
             prev_xy: tuple[float, float] | None = None
             prev_t = -1e9
 
             def _flush_track() -> None:
-                nonlocal track_id, cur_pts, cur_aux
+                nonlocal track_id, cur_pts, cur_ctx, cur_chunk_idxs, cur_aux
                 if len(cur_pts) >= 2:
+                    br_pts, br_ctx = _bridge_spectate_track_gaps(
+                        cur_pts,
+                        cur_ctx,
+                        cur_chunk_idxs,
+                        chunk,
+                        c_ts,
+                        c_hdgs,
+                        c_vo,
+                        c_anc_t,
+                        c_anc_sz,
+                        span_m,
+                    )
+                    tid = track_id
                     tracks.append(
                         {
-                            "track_id": track_id,
-                            "t_start": round(float(cur_pts[0]["t"]), 3),
-                            "t_end": round(float(cur_pts[-1]["t"]), 3),
+                            "track_id": tid,
+                            "t_start": round(float(br_pts[0]["t"]), 3),
+                            "t_end": round(float(br_pts[-1]["t"]), 3),
                             "legend": leg_key,
                             "legend_zh": leg_zh,
-                            "points": cur_pts,
+                            "points": br_pts,
                         }
                     )
+                    if out_frame_ctx is not None:
+                        out_frame_ctx[tid] = br_ctx
                     track_id += 1
                     aux_obs.extend(cur_aux)
                 cur_pts = []
+                cur_ctx = []
+                cur_chunk_idxs = []
                 cur_aux = []
 
             for idx_p, pt in enumerate(c_fused):
@@ -424,6 +556,7 @@ def build_spectate_tracks(
                 prev_xy = (fx, fy)
                 prev_t = ft
                 hdg_v = c_hdgs[idx_p] if c_hdgs[idx_p] is not None else getattr(c_vo[idx_p], "heading_deg", None)
+                sz4k_val = float(np.interp(ft, c_anc_t, c_anc_sz)) if (c_anc_t is not None and c_anc_sz is not None) else None
                 cur_pts.append(
                     {
                         "t": round(ft, 3),
@@ -433,6 +566,16 @@ def build_spectate_tracks(
                         "conf": round(conf_v, 4),
                     }
                 )
+                cur_ctx.append(
+                    {
+                        "t": round(ft, 3),
+                        "mm_bgr_160": chunk[idx_p].get("mm_bgr_160"),
+                        "mm_bgr_96": chunk[idx_p].get("mm_bgr_96"),
+                        "sz4k": sz4k_val,
+                        "heading_deg": float(hdg_v) if hdg_v is not None else None,
+                    }
+                )
+                cur_chunk_idxs.append(idx_p)
                 if st_name == "locked" or conf_v >= 0.45:
                     aux_item: dict[str, Any] = {
                         "t": ft,
@@ -442,8 +585,8 @@ def build_spectate_tracks(
                         "heading_deg": float(hdg_v) if hdg_v is not None else None,
                         "conf": conf_v,
                     }
-                    if c_anc_t is not None and c_anc_sz is not None:
-                        aux_item["sz4k"] = float(np.interp(ft, c_anc_t, c_anc_sz))
+                    if sz4k_val is not None:
+                        aux_item["sz4k"] = sz4k_val
                     cur_aux.append(aux_item)
             _flush_track()
 
@@ -698,6 +841,7 @@ def register_sealed_trajectory(
 
     spectate_tracks: list[dict[str, Any]] = []
     spectate_aux_obs: list[dict[str, Any]] = []
+    spec_ctx: dict[int, list[dict[str, Any]]] = {}
     if spectate_mm_slots:
         spectate_tracks, spectate_aux_obs = build_spectate_tracks(
             spectate_mm_slots,
@@ -706,9 +850,11 @@ def register_sealed_trajectory(
             minimap_rotate=eff_rotate,
             legend_names=legend_names,
             mod=mod,
+            out_frame_ctx=spec_ctx,
         )
     if out_meta is not None:
         out_meta["spectate_tracks"] = spectate_tracks
+        out_meta["spectate_frame_ctx"] = spec_ctx
 
     fuse_fn = getattr(mod, "fuse_vo_and_anchors", None)
     track_points: list[dict[str, Any]] = []

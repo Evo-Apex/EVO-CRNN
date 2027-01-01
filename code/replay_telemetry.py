@@ -885,6 +885,156 @@ def _stabilize_continuous_telemetry(samples: Sequence[dict[str, Any]]) -> list[d
     return rows
 
 
+def _build_knocked_windows(
+    events: Sequence[dict[str, Any]] | None,
+    vitals_ticks: Sequence[Any] | None = None,
+) -> list[tuple[float, float]]:
+    """从事件流与血甲倒地状态构造自身倒地时间窗 并合并重叠区间"""
+    raw_wins: list[tuple[float, float]] = []
+    ev_sorted = sorted(
+        (e for e in (events or ()) if isinstance(e, dict) and isinstance(e.get("t"), (int, float))),
+        key=lambda e: float(e["t"]),
+    )
+    end_types = ("revived", "dead", "eliminated", "respawned")
+    for idx, ev in enumerate(ev_sorted):
+        ev_type = str(ev.get("type") or ev.get("kind") or "")
+        if ev_type != "knocked":
+            continue
+        t_start = float(ev["t"])
+        t_end = t_start + 25.0
+        for nxt in ev_sorted[idx + 1 :]:
+            nxt_type = str(nxt.get("type") or nxt.get("kind") or "")
+            if nxt_type in end_types:
+                t_end = min(t_end, float(nxt["t"]))
+                break
+        if t_end >= t_start:
+            raw_wins.append((t_start, t_end))
+
+    if vitals_ticks:
+        vt_ts: list[float] = []
+        for vt in vitals_ticks:
+            st_v = vt.get("self_state") if isinstance(vt, dict) else getattr(vt, "self_state", None)
+            if st_v != "knocked":
+                continue
+            tv_raw = vt.get("t") if isinstance(vt, dict) else getattr(vt, "t", None)
+            if isinstance(tv_raw, (int, float)):
+                vt_ts.append(float(tv_raw))
+        vt_ts.sort()
+        for tv in vt_ts:
+            raw_wins.append((tv - 1.0, tv + 1.0))
+
+    if not raw_wins:
+        return []
+    raw_wins.sort(key=lambda w: w[0])
+    merged: list[tuple[float, float]] = [raw_wins[0]]
+    for a, b in raw_wins[1:]:
+        pa, pb = merged[-1]
+        if a <= pb + 2.0:
+            merged[-1] = (pa, max(pb, b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _stabilize_knocked_self_positions(
+    samples: list[dict[str, Any]],
+    events: Sequence[dict[str, Any]] | None,
+    vitals_ticks: Sequence[Any] | None = None,
+    map_span_meters: float | None = None,
+) -> list[dict[str, Any]]:
+    """倒地红屏丢锁期间用同段邻近锁定坐标插值或保持 避免自身轨迹断开"""
+    if not samples:
+        return samples
+    wins = _build_knocked_windows(events, vitals_ticks=vitals_ticks)
+    if not wins:
+        return samples
+    span_m = float(map_span_meters) if isinstance(map_span_meters, (int, float)) and float(map_span_meters) > 0 else 2288.84
+    dead_times = [
+        float(e["t"])
+        for e in (events or ())
+        if isinstance(e, dict)
+        and str(e.get("type") or e.get("kind") or "") in ("dead", "eliminated")
+        and isinstance(e.get("t"), (int, float))
+    ]
+    spec_times = [
+        float(s["t"])
+        for s in samples
+        if isinstance(s, dict) and s.get("is_spectating") and isinstance(s.get("t"), (int, float))
+    ]
+
+    def _in_knocked(t_val: float) -> bool:
+        return any(a <= t_val <= b for a, b in wins)
+
+    def _is_locked(s: dict[str, Any]) -> bool:
+        if s.get("is_spectating"):
+            return False
+        xy = s.get("minimap_xy")
+        return (
+            isinstance(xy, (list, tuple))
+            and len(xy) == 2
+            and s.get("minimap_state") not in ("lost", "skydive", "estimated", None)
+        )
+
+    # 基于原始锁定状态计算填补值 防止估算点链式传播
+    locked_mask = [_is_locked(s) if isinstance(s, dict) else False for s in samples]
+    updates: list[tuple[int, list[float], str]] = []
+    n = len(samples)
+    for i, s in enumerate(samples):
+        if not isinstance(s, dict) or s.get("is_spectating"):
+            continue
+        xy = s.get("minimap_xy")
+        is_missing = not (isinstance(xy, (list, tuple)) and len(xy) == 2) or s.get("minimap_state") == "lost"
+        if not is_missing:
+            continue
+        t_i = float(s.get("t") or 0.0)
+        if not _in_knocked(t_i):
+            continue
+        seg_i = int(s.get("segment_id") or 0)
+        prev_s: dict[str, Any] | None = None
+        for j in range(i - 1, -1, -1):
+            sj = samples[j]
+            if not isinstance(sj, dict) or int(sj.get("segment_id") or 0) != seg_i:
+                break
+            dt_p = t_i - float(sj.get("t") or 0.0)
+            if dt_p > 15.0:
+                break
+            if locked_mask[j]:
+                prev_s = sj
+                break
+        next_s: dict[str, Any] | None = None
+        for j in range(i + 1, n):
+            sj = samples[j]
+            if not isinstance(sj, dict) or int(sj.get("segment_id") or 0) != seg_i:
+                break
+            dt_n = float(sj.get("t") or 0.0) - t_i
+            if dt_n > 15.0:
+                break
+            if locked_mask[j]:
+                next_s = sj
+                break
+        if prev_s is not None and next_s is not None:
+            px, py = float(prev_s["minimap_xy"][0]), float(prev_s["minimap_xy"][1])
+            nx, ny = float(next_s["minimap_xy"][0]), float(next_s["minimap_xy"][1])
+            if math.hypot(nx - px, ny - py) * span_m <= 25.0:
+                t_p = float(prev_s["t"])
+                t_n = float(next_s["t"])
+                u = max(0.0, min(1.0, (t_i - t_p) / (t_n - t_p))) if t_n > t_p else 0.0
+                updates.append((i, [round(px + (nx - px) * u, 5), round(py + (ny - py) * u, 5)], "estimated"))
+                continue
+        if prev_s is not None:
+            boxed_soon = any(0.0 <= dt_x - t_i <= 15.0 for dt_x in dead_times) or any(
+                0.0 <= st_x - t_i <= 15.0 for st_x in spec_times
+            )
+            if boxed_soon:
+                px, py = float(prev_s["minimap_xy"][0]), float(prev_s["minimap_xy"][1])
+                updates.append((i, [round(px, 5), round(py, 5)], "estimated"))
+
+    for idx_u, xy_u, st_u in updates:
+        samples[idx_u]["minimap_xy"] = xy_u
+        samples[idx_u]["minimap_state"] = st_u
+    return samples
+
+
 def normalize_replay_payload(
     data: dict[str, Any],
     *,
@@ -895,6 +1045,21 @@ def normalize_replay_payload(
     samples = out.get("samples") if isinstance(out.get("samples"), list) else []
     if samples:
         samples, ring_timeline = _stabilize_continuous_telemetry_with_ring(samples)
+        span_pre = out.get("map_span_meters")
+        if not isinstance(span_pre, (int, float)) or span_pre <= 0:
+            slug_pre = out.get("map_slug") or resolve_map_info(out)[0]
+            calib_pre = load_map_calibration(slug_pre) if slug_pre else None
+            if isinstance(calib_pre, dict) and isinstance(calib_pre.get("span_meters"), (int, float)):
+                span_pre = float(calib_pre["span_meters"])
+            else:
+                span_pre = None
+        events_pre = out.get("events") if isinstance(out.get("events"), list) else ()
+        samples = _stabilize_knocked_self_positions(
+            samples,
+            events_pre,
+            vitals_ticks=vitals_ticks,
+            map_span_meters=span_pre,
+        )
         out["samples"] = samples
         out["ring_timeline"] = ring_timeline
     elif "ring_timeline" not in out:
@@ -1047,6 +1212,7 @@ def synthesize_micro_hud_analytics(
     minimap_rotate: bool | None = None,
     events: Sequence[dict[str, Any]] = (),
     frames_bgr_96: Sequence[Any] = (),
+    frames_bgr_160: Sequence[Any] = (),
     frames_96: Sequence[Any] = (),
     frames_crcb_48: Sequence[Any] = (),
     fullmap_anchors: Sequence[dict[str, Any]] = (),
@@ -1089,10 +1255,11 @@ def synthesize_micro_hud_analytics(
     squad_spread: dict[str, Any] | None = None
     has_track_ctx = bool(fused_objs and vo_steps and hasattr(fused_objs[0], "minimap_xy"))
     has_bgr_frames = any(f is not None for f in frames_bgr_96)
+    has_160_frames = any(f is not None for f in frames_bgr_160)
     has_crcb_frames = bool(frames_96) and any(c is not None for c in frames_crcb_48)
     if has_track_ctx:
-        # 优先走图集队友定位 失败时回退旧版扩散统计
-        if atlas_ref is not None and (has_bgr_frames or has_crcb_frames):
+        # 优先走三级队友定位 失败时回退旧版扩散统计
+        if (atlas_ref is not None and (has_bgr_frames or has_crcb_frames)) or has_160_frames:
             try:
                 import replay_teammates
 
@@ -1110,6 +1277,7 @@ def synthesize_micro_hud_analytics(
                     headings_deg=headings_deg,
                     minimap_rotate=minimap_rotate,
                     frames_crcb_48=src_crcb,
+                    frames_bgr_160=frames_bgr_160 if has_160_frames else None,
                 )
                 spread_objs = list(solved_pts or [])
                 slot_hues_deg = list(solved_hues or [])
@@ -1174,11 +1342,23 @@ def synthesize_micro_hud_analytics(
                     ]
                 pts_compact.append(row_p)
             if near_ds or oor_n > 0:
+                mate_srcs = {
+                    getattr(m, "source", "")
+                    for p in spread_objs
+                    for m in (getattr(p, "mates", None) or ())
+                }
+                if "dart160_v2" in mate_srcs:
+                    det_name = "dart160_v2"
+                elif "heatmap_p2" in mate_srcs:
+                    det_name = "heatmap_p2"
+                else:
+                    det_name = "pure_cv"
                 squad_spread = {
                     "tracked_frames": len(near_ds),
                     "median_nearest_m": round(float(np.median(near_ds)), 1) if near_ds else None,
                     "p90_nearest_m": round(float(np.percentile(near_ds, 90)), 1) if near_ds else None,
                     "out_of_range_frames": int(oor_n),
+                    "detector": det_name,
                     "points": pts_compact,
                 }
                 if any(h is not None for h in slot_hues_deg):
