@@ -200,18 +200,35 @@ def _read_progress_by_layout(engine, img, spec, cfg, next_text, pixel_roi=None):
 RP_FIELDS = ("rp_shown", "combat_total", "bonus_total", "placement_total")  # 顶部的数字和三个合计
 
 
-def read_rp(engine, img, cfg, field_rois=None):
+def read_rp(engine, img, cfg, field_rois=None, *, crnn=None):
     """只读 RP 那四格（顶部的数字和三个合计，约整页的四成时间）：三个合计加起来等于顶部的数字才算读到。
     返回 (RP 或 None, 这四格读到的原文：交给 read_xp 的 known，不用再读一遍)。
     "排位分数已记录"那一声先看它：读整页、存截图要将近一秒，玩家看到数字停了常常马上就走（2026-11-04）。"""
+    mode, inf = "off", None
+    crnn_main_bridge = None
+    if field_rois is None:
+        import crnn_main_bridge as _bridge
+
+        crnn_main_bridge = _bridge
+        mode, inf = crnn_main_bridge.resolve_main_crnn(engine, crnn=crnn)
+        if mode == "primary":
+            rp_val, raw_crnn = crnn_main_bridge.read_rp_via_crnn(img, cfg, inf)
+            if rp_val is not None and raw_crnn is not None:
+                return rp_val, raw_crnn
     raw = {name: read_field(engine, img, name, cfg["fields"][name], cfg, (field_rois or {}).get(name))
            for name in RP_FIELDS}
     parts = [re.match(cfg["patterns"]["points"], raw[name]) for name in RP_FIELDS[1:]]
     shown = re.fullmatch(r"[+-]?\d+", raw["rp_shown"])
     if shown is None or None in parts:
-        return None, raw
-    total = sum(int(m[1]) for m in parts)
-    return (total if total == int(shown[0]) else None), raw
+        total = None
+    else:
+        s = sum(int(m[1]) for m in parts)
+        total = s if s == int(shown[0]) else None
+    if field_rois is None and mode == "shadow" and inf is not None and crnn_main_bridge is not None:
+        rp_val, _ = crnn_main_bridge.read_rp_via_crnn(img, cfg, inf)
+        if rp_val is not None and rp_val != total:
+            crnn_main_bridge.log_crnn_ab_diff("xp_rp", "rp_delta", rp_val, None, total, None)
+    return total, raw
 
 
 def read_xp(engine, img, cfg, known=None, field_rois=None):

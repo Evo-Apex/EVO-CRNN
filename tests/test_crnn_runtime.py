@@ -177,7 +177,15 @@ class TestCrnnRuntime(unittest.TestCase):
         anchors = {a["name"]: a for a in cropper.cfg["anchors"]}
         fields = {f["name"]: f for f in cropper.cfg["fields"]}
         self.assertAlmostEqual(float(anchors["player"]["min_score"]), 0.74, places=2)
-        self.assertEqual(fields["damage"]["bbox"], [39, -6, 120, 31])
+        self.assertEqual(fields["damage"]["bbox"], [39, -5, 132, 29])
+        self.assertTrue(cropper.dynamic_damage_bbox)
+        from replay_vision.damage_locator import locate_damage_bbox
+        blank_dmg = np.zeros((120, 585, 3), dtype=np.uint8)
+        # 空白画布无斜边信号时伤害动态框必须安全回退默认相对框
+        self.assertEqual(
+            locate_damage_bbox(blank_dmg, 300, 70, default_bbox=(39, -5, 132, 29)),
+            (339, 65, 432, 99),
+        )
         # rp_delta 与 xp_rp_shown 非零强制显式正负号 xp_combat_total 走 xp_signed 允许裸正数
         self.assertEqual(cr.field_kind_for_name("rp_delta"), "rp_delta")
         self.assertEqual(cr.field_kind_for_name("xp_rp_shown"), "rp_delta")
@@ -193,6 +201,94 @@ class TestCrnnRuntime(unittest.TestCase):
         roi[:, 40:] = (60, 60, 180)
         cfeat = cropper._color_feature_roi(roi)
         self.assertGreater(float(cfeat.max()), 10.0)
+
+    def test_p0_1_slim_beats_legacy_pca_fast_for_colorblind(self):
+        """校验瘦身权重优先于旧版色盲权重 缺失时色盲仍回退旧版"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            slim = d / "conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx"
+            legacy_bg = d / "conv_ctc_v2_15ch_bg_dist_zpad.onnx"
+            legacy_pca = d / "conv_ctc_v2_15ch_pca_fast.onnx"
+            slim.write_bytes(b"fake-slim")
+            legacy_bg.write_bytes(b"fake-bg")
+            legacy_pca.write_bytes(b"fake-pca")
+
+            # 双权重共存时自动模式不得将色盲用户降级到旧版权重
+            self.assertEqual(cr.resolve_model_path(d, variant="auto", colorblind_mode="2"), slim)
+            self.assertEqual(cr.resolve_model_path(d, variant="auto", colorblind_mode="0"), slim)
+            self.assertEqual(cr.resolve_model_path(d, variant="bg_dist_zpad", colorblind_mode="2"), slim)
+            self.assertEqual(cr.resolve_model_path(d, variant="pca_fast", colorblind_mode="0"), legacy_pca)
+
+            # 瘦身权重缺失时色盲模式仍选择旧版色盲权重
+            slim.unlink()
+            self.assertEqual(cr.resolve_model_path(d, variant="auto", colorblind_mode="2"), legacy_pca)
+            self.assertEqual(cr.resolve_model_path(d, variant="auto", colorblind_mode="0"), legacy_bg)
+
+    def test_p0_2_bare_xp_field_kinds_and_grammar(self):
+        """校验裸经验字段映射与正负号语法边界"""
+        self.assertEqual(cr.field_kind_for_name("rp_shown"), "rp_delta")
+        self.assertFalse(cr._grammar_valid("rp_delta", "48"))
+        self.assertTrue(cr._grammar_valid("rp_delta", "-48"))
+        self.assertTrue(cr._grammar_valid("rp_delta", "+48"))
+        self.assertTrue(cr._grammar_valid("rp_delta", "0"))
+
+        for bare_key in ("combat_total", "bonus_total", "placement_total", "entry_fee"):
+            self.assertEqual(cr.field_kind_for_name(bare_key), "xp_signed")
+        self.assertTrue(cr._grammar_valid("xp_signed", "-48"))
+        self.assertTrue(cr._grammar_valid("xp_signed", "48"))
+        self.assertTrue(cr._grammar_valid("xp_signed", "+48"))
+        self.assertTrue(cr._grammar_valid("xp_signed", "0"))
+
+    def test_select_width_bucket_and_crop_strip_with_anchors(self):
+        """校验动态宽度分桶与带锚点裁剪返回结构"""
+        narrow = np.zeros((32, 24, 3), dtype=np.uint8)
+        mid_64 = np.zeros((32, 48, 3), dtype=np.uint8)
+        mid_96 = np.zeros((32, 72, 3), dtype=np.uint8)
+        wide = np.zeros((32, 110, 3), dtype=np.uint8)
+        ultra = np.zeros((32, 200, 3), dtype=np.uint8)
+
+        self.assertEqual(cr.select_width_bucket([narrow]), 48)
+        self.assertEqual(cr.select_width_bucket([narrow, mid_64]), 64)
+        self.assertEqual(cr.select_width_bucket([mid_64, mid_96]), 96)
+        self.assertEqual(cr.select_width_bucket([wide]), 128)
+        self.assertEqual(cr.select_width_bucket([ultra]), 128)
+
+        cropper = cr.CanonicalHudCropper()
+        blank = np.zeros((120, 585, 3), dtype=np.uint8)
+        crops, anchors_hit = cropper.crop_strip_with_anchors(blank)
+        self.assertIsInstance(crops, dict)
+        self.assertIsInstance(anchors_hit, dict)
+        self.assertEqual(crops, {})
+        self.assertEqual(anchors_hit, {})
+
+        bad_aspect = np.zeros((120, 120, 3), dtype=np.uint8)
+        self.assertEqual(cropper.crop_strip_with_anchors(bad_aspect), ({}, {}))
+
+    def test_main_crnn_mode_and_reset_shared_inferencer(self):
+        """校验主链路模式环境变量解析与共享缓存重置"""
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        try:
+            os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            self.assertEqual(cr.main_crnn_mode(), "primary")
+
+            os.environ[cr.ENV_MAIN_CRNN] = "primary"
+            self.assertEqual(cr.main_crnn_mode(), "primary")
+
+            os.environ[cr.ENV_MAIN_CRNN] = "shadow"
+            self.assertEqual(cr.main_crnn_mode(), "shadow")
+
+            for off_val in ("off", "0", "false", "no", "disable", "disabled"):
+                os.environ[cr.ENV_MAIN_CRNN] = off_val
+                self.assertEqual(cr.main_crnn_mode(), "off")
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+
+        cr._SHARED_INF_CACHE["sentinel_key"] = None
+        cr.reset_shared_crnn_inferencer()
+        self.assertEqual(cr._SHARED_INF_CACHE, {})
 
 
 def main() -> int:

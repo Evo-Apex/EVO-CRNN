@@ -46,6 +46,9 @@ VARIANT_BG_DIST = "bg_dist_zpad"
 VARIANT_PCA_FAST = "pca_fast"
 VARIANT_AUTO = "auto"
 
+DEFAULT_SLIM_NAMES = (
+    "conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx",
+)
 DEFAULT_BG_DIST_NAMES = (
     "conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx",
     "conv_ctc_v2_15ch_bg_dist_zpad.onnx",
@@ -55,6 +58,8 @@ DEFAULT_PCA_FAST_NAMES = (
     "conv_ctc_v2_15ch_pca_fast.onnx",
     "conv_ctc_v2_pca_fast.onnx",
 )
+DEFAULT_WIDTH_BUCKETS: tuple[int, ...] = (48, 64, 96, 128)
+ENV_MAIN_CRNN = "EVO_MAIN_CRNN"
 
 FIELD_ALLOWED_CHARS: dict[str, str] = {
     "integer": "0123456789",
@@ -91,13 +96,17 @@ def field_kind_for_name(field: str | None) -> str:
     f = str(field)
     if f in ("players", "players_left"):
         return "players"
-    if f in ("rp_delta", "xp_rp_shown"):
+    if f in ("rp_delta", "xp_rp_shown", "rp_shown"):
         return "rp_delta"
     if f in (
         "xp_combat_total",
         "xp_bonus_total",
         "xp_placement_total",
         "xp_entry_fee",
+        "combat_total",
+        "bonus_total",
+        "placement_total",
+        "entry_fee",
     ):
         return "xp_signed"
     if f.endswith("_kda") or f == "kda":
@@ -201,6 +210,12 @@ def _pick_variant_in_dir(
         if explicit.is_file():
             return explicit
         return None
+
+    if variant in (VARIANT_AUTO, VARIANT_BG_DIST):
+        for name in DEFAULT_SLIM_NAMES:
+            cand = folder / name
+            if cand.is_file():
+                return cand
 
     prefer_pca = variant == VARIANT_PCA_FAST or (
         variant == VARIANT_AUTO and colorblind_mode not in (None, "", "0")
@@ -632,7 +647,7 @@ class CrnnInferencer:
         crops_bgr: list[np.ndarray],
         *,
         fields: list[str | None] | None = None,
-        width: int | None = None,
+        width: int | str | None = None,
         min_conf: float | None = None,
         min_valid_prob: float | None = None,
         enforce_grammar: bool = True,
@@ -641,7 +656,12 @@ class CrnnInferencer:
             return []
         eff_conf = self.default_min_conf if min_conf is None else float(min_conf)
         eff_valid = self.default_min_valid_prob if min_valid_prob is None else float(min_valid_prob)
-        target_w = int(width) if (width is not None and self.dynamic_width) else self.input_width
+        if width == "auto" and self.dynamic_width:
+            target_w = select_width_bucket(crops_bgr, height=self.input_height)
+        elif width is not None and width != "auto" and self.dynamic_width:
+            target_w = int(width)
+        else:
+            target_w = self.input_width
         tensors = [
             crop_bgr_to_tensor(
                 crop,
@@ -676,6 +696,68 @@ class CrnnInferencer:
             min_valid_prob=eff_valid,
             enforce_grammar=enforce_grammar,
         )
+
+
+def select_width_bucket(
+    crops_bgr: list[np.ndarray],
+    *,
+    height: int = 32,
+    buckets: tuple[int, ...] = DEFAULT_WIDTH_BUCKETS,
+    min_right_pad: int = 8,
+    max_width: int = 128,
+) -> int:
+    """按批次最大等比宽度选择最小分桶宽度"""
+    max_nw = 1
+    for crop in crops_bgr:
+        if crop is None or crop.size == 0 or crop.ndim < 2:
+            continue
+        ch, cw = int(crop.shape[0]), int(crop.shape[1])
+        if ch <= 0 or cw <= 0:
+            continue
+        nw = max(1, round(cw * int(height) / ch))
+        if nw > max_nw:
+            max_nw = nw
+    need_w = max_nw + max(0, int(min_right_pad))
+    valid = sorted(int(b) for b in buckets if int(b) <= int(max_width))
+    for b in valid:
+        if b >= need_w:
+            return b
+    return int(max_width)
+
+
+def main_crnn_mode() -> str:
+    """读取主链路识别模式 缺省为 primary"""
+    val = os.environ.get(ENV_MAIN_CRNN, "").strip().lower()
+    if val == "shadow":
+        return "shadow"
+    if val in ("off", "0", "false", "no", "disable", "disabled"):
+        return "off"
+    return "primary"
+
+
+_SHARED_INF_LOCK = threading.Lock()
+_SHARED_INF_CACHE: dict[str | None, CrnnInferencer | None] = {}
+
+
+def get_shared_crnn_inferencer(model_dir: str | Path | None = None) -> CrnnInferencer | None:
+    """按解析后的模型目录缓存进程级推理器单例"""
+    key: str | None = None
+    if model_dir is not None:
+        key = os.path.normcase(str(Path(model_dir).expanduser().resolve()))
+    with _SHARED_INF_LOCK:
+        if key in _SHARED_INF_CACHE:
+            return _SHARED_INF_CACHE[key]
+    inst = load_hot_inferencer(model_dir=model_dir, threads=1)
+    with _SHARED_INF_LOCK:
+        if key not in _SHARED_INF_CACHE:
+            _SHARED_INF_CACHE[key] = inst
+        return _SHARED_INF_CACHE[key]
+
+
+def reset_shared_crnn_inferencer() -> None:
+    """清空共享推理器缓存 供单测隔离使用"""
+    with _SHARED_INF_LOCK:
+        _SHARED_INF_CACHE.clear()
 
 
 def load_hot_inferencer(
@@ -1050,7 +1132,13 @@ def _match_template_guarded(
 class CanonicalHudCropper:
     """585x120 规范画布与六图标梯度锚点裁剪器 兼容排位 匹配 外卡与自定义模式"""
 
-    def __init__(self, assets_dir: Path | None = None, *, dynamic_remaining_squads: bool = True) -> None:
+    def __init__(
+        self,
+        assets_dir: Path | None = None,
+        *,
+        dynamic_remaining_squads: bool = True,
+        dynamic_damage_bbox: bool = True,
+    ) -> None:
         root = Path(assets_dir) if assets_dir is not None else (CONFIG_DIR / "crnn_hud")
         cfg_path = root / "hud_layout.json"
         if not cfg_path.is_file():
@@ -1062,6 +1150,7 @@ class CanonicalHudCropper:
         self.min_aspect = float(canvas.get("min_aspect_ratio", 4.0))
         self.max_aspect = float(canvas.get("max_aspect_ratio", 9.5))
         self.dynamic_remaining_squads = bool(dynamic_remaining_squads)
+        self.dynamic_damage_bbox = bool(dynamic_damage_bbox)
         matcher = self.cfg["matcher"]
         self.blur_ksize = int(matcher.get("blur_ksize", 7))
         self.sobel_ksize = int(matcher.get("sobel_ksize", 3))
@@ -1197,15 +1286,19 @@ class CanonicalHudCropper:
             if anchor["name"] in raw_det and raw_det[anchor["name"]][3]
         }
 
-    def crop_strip(self, strip_bgr: np.ndarray) -> dict[str, np.ndarray]:
+    def crop_strip_with_anchors(
+        self,
+        strip_bgr: np.ndarray,
+    ) -> tuple[dict[str, np.ndarray], dict[str, tuple[int, int, float]]]:
+        """在规范画布上检测锚点并返回裁片字典与命中锚点"""
         if strip_bgr is None or strip_bgr.size == 0:
-            return {}
+            return {}, {}
         h, w = strip_bgr.shape[:2]
         if h <= 0 or w <= 0:
-            return {}
+            return {}, {}
         aspect = w / float(h)
         if not (self.min_aspect <= aspect <= self.max_aspect):
-            return {}
+            return {}, {}
         interp = cv2.INTER_AREA if (w >= self.width and h >= self.height) else cv2.INTER_LINEAR
         canonical = cv2.resize(strip_bgr, (self.width, self.height), interpolation=interp) if (w, h) != (self.width, self.height) else strip_bgr
         gray = cv2.cvtColor(canonical, cv2.COLOR_BGR2GRAY)
@@ -1224,6 +1317,13 @@ class CanonicalHudCropper:
                 locate_squads = locate_remaining_squads_bbox
             except Exception:
                 locate_squads = None
+        locate_damage = None
+        if self.dynamic_damage_bbox:
+            try:
+                from replay_vision.damage_locator import locate_damage_bbox
+                locate_damage = locate_damage_bbox
+            except Exception:
+                locate_damage = None
         for fspec in self.cfg["fields"]:
             aname = fspec["anchor"]
             if aname not in anchors_hit:
@@ -1232,6 +1332,13 @@ class CanonicalHudCropper:
             ox1, oy1, ox2, oy2 = fspec["bbox"]
             if fspec["name"] == "remaining_squads" and locate_squads is not None:
                 x1, y1, x2, y2 = locate_squads(
+                    canonical,
+                    ax,
+                    ay,
+                    default_bbox=(int(ox1), int(oy1), int(ox2), int(oy2)),
+                )
+            elif fspec["name"] == "damage" and locate_damage is not None:
+                x1, y1, x2, y2 = locate_damage(
                     canonical,
                     ax,
                     ay,
@@ -1246,7 +1353,10 @@ class CanonicalHudCropper:
                 continue
             mapped = _CANONICAL_FIELD_MAP.get(fspec["name"], fspec["name"])
             crops[mapped] = canonical[y1:y2, x1:x2]
-        return crops
+        return crops, anchors_hit
+
+    def crop_strip(self, strip_bgr: np.ndarray) -> dict[str, np.ndarray]:
+        return self.crop_strip_with_anchors(strip_bgr)[0]
 
 
 _CROPPER_LOCK = threading.Lock()

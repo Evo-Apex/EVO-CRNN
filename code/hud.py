@@ -459,15 +459,12 @@ class Hud:
                     best = (value, score)
         return best
 
-    def read_top(self, snip):
-        """读一块右上角。返回 {项: 值}（没显示或读不出为 None）、{项: 置信度}，和"显示着"的项（集合）。
-        置信度里的 ranked_rp 表示读到了带 RP 或排位点数标签的分数，可用来核对模式。
-        显示着但读不出不等于没显示 击杀助攻老板分那一行看任一图标在不在 伤害看图标在不在
-        （2026-10-18 实战：那一行显示着，数字有时只读出一部分、有时一个都没读出来——都不能当成 0）
-        老板分的图标不在、但这一行显示着：老板分留空（用户说过老板分不是每次都有，不知道没显示是不是 0）"""
+    def _read_top_ocr(self, snip, only_fields=None):
         top = self.cfg["top_right"]
         values, scores = {}, {}
         for name, spec in top["fields"].items():  # 剩余小队数、RP（击杀那一行见下面）
+            if only_fields is not None and name not in only_fields:
+                continue
             if name == "rp_delta" and snip.custom:
                 values[name] = scores[name] = None
                 continue
@@ -476,16 +473,58 @@ class Hud:
             values[name], scores[name] = self._number_from_texts(texts, spec["pattern"], spec["range"], top)
             if spec.get("mode_pattern"):
                 _, scores["ranked_rp"] = self._number_from_texts(texts, spec["mode_pattern"], spec["range"], top)
-        values["damage"], scores["damage"], icon = self._damage(snip, top)
-        icons = self._kp_icons(snip, top["kp_row"])
-        row_shown = any(name in icons for name in KP_ROW)
-        for name in KP_ROW:
-            values[name], scores[name] = self._kp_number(snip, top, icons, name) if row_shown else (None, None)
+        icon = False
+        if only_fields is None or "damage" in only_fields:
+            values["damage"], scores["damage"], icon = self._damage(snip, top)
+        row_shown = False
+        if only_fields is None or any(name in only_fields for name in KP_ROW):
+            icons = self._kp_icons(snip, top["kp_row"])
+            row_shown = any(name in icons for name in KP_ROW)
+            for name in KP_ROW:
+                if only_fields is not None and name not in only_fields:
+                    continue
+                values[name], scores[name] = self._kp_number(snip, top, icons, name) if row_shown else (None, None)
         shown = {k for k in values if values[k] is not None}
         if row_shown:
             shown |= set(KP_ROW)
         if icon:
             shown.add("damage")
+        return values, scores, shown
+
+    def read_top(self, snip, *, crnn=None):
+        """读一块右上角。返回 {项: 值}（没显示或读不出为 None）、{项: 置信度}，和"显示着"的项（集合）。
+        置信度里的 ranked_rp 表示读到了带 RP 或排位点数标签的分数，可用来核对模式。
+        显示着但读不出不等于没显示 击杀助攻老板分那一行看任一图标在不在 伤害看图标在不在
+        （2026-10-18 实战：那一行显示着，数字有时只读出一部分、有时一个都没读出来——都不能当成 0）
+        老板分的图标不在、但这一行显示着：老板分留空（用户说过老板分不是每次都有，不知道没显示是不是 0）"""
+        import crnn_main_bridge
+
+        mode, inf = crnn_main_bridge.resolve_main_crnn(self.engine, crnn=crnn)
+        if mode == "primary":
+            res = crnn_main_bridge.read_top_via_crnn(self, snip, inf)
+            if res is not None:
+                values, scores, shown, fallback_fields = res
+                if fallback_fields:
+                    fb_vals, fb_scores, fb_shown = self._read_top_ocr(snip, only_fields=fallback_fields)
+                    for name in fallback_fields:
+                        if fb_vals.get(name) is not None:
+                            values[name] = fb_vals[name]
+                            scores[name] = fb_scores.get(name)
+                    if "rp_delta" in fallback_fields and fb_scores.get("ranked_rp") is not None:
+                        scores["ranked_rp"] = fb_scores["ranked_rp"]
+                    shown |= fb_shown
+                return values, scores, shown
+        values, scores, shown = self._read_top_ocr(snip)
+        if mode == "shadow":
+            res = crnn_main_bridge.read_top_via_crnn(self, snip, inf)
+            if res is not None:
+                c_vals, c_scores, _, _ = res
+                for name in TOP_FIELDS:
+                    cv = c_vals.get(name)
+                    if cv is not None and cv != values.get(name):
+                        crnn_main_bridge.log_crnn_ab_diff(
+                            "hud_top", name, cv, c_scores.get(name), values.get(name), scores.get(name)
+                        )
         return values, scores, shown
 
     def _kp_icons(self, snip, row):

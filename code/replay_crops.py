@@ -60,7 +60,7 @@ def extract_hud_field_crops(hud: hud_mod.Hud, snip: hud_mod.Snip) -> dict[str, n
     for name, spec in top["fields"].items():
         if name == "rp_delta" and getattr(snip, "custom", False):
             continue
-        piece = snip.region(spec["roi"]).crop(spec["roi"], upscale=1, gray=False)
+        piece = snip.region(spec["roi"]).crop(spec["roi"], upscale=1, gray=False, pad=0)
         if piece.size:
             crops[name] = piece
 
@@ -73,7 +73,7 @@ def extract_hud_field_crops(hud: hud_mod.Hud, snip: hud_mod.Snip) -> dict[str, n
             left = cell[0] + x + d["template_box"][2] + 1
             right = cell[0] + cell[2]
             if right - left >= hud_mod.MIN_DIGIT_WIDTH:
-                piece = d_snip.crop([left, cell[1], right - left, cell[3]], upscale=1, gray=False)
+                piece = d_snip.crop([left, cell[1], right - left, cell[3]], upscale=1, gray=False, pad=0)
                 if piece.size:
                     crops["damage"] = piece
 
@@ -92,7 +92,7 @@ def extract_hud_field_crops(hud: hud_mod.Hud, snip: hud_mod.Snip) -> dict[str, n
             if later:
                 right = min(right, later[0] - row["gap_before_next"])
             if right - left >= hud_mod.MIN_DIGIT_WIDTH:
-                piece = r_snip.crop([left, y, right - left, h], upscale=1, gray=False)
+                piece = r_snip.crop([left, y, right - left, h], upscale=1, gray=False, pad=0)
                 if piece.size:
                     crops[name] = piece
     return crops
@@ -320,6 +320,32 @@ def extract_minimap_96_bgr(frame: np.ndarray, *, game_ratio: float | None = None
     if bgr.shape[:2] != (96, 96):
         bgr = cv2.resize(bgr, (96, 96), interpolation=cv2.INTER_AREA)
     return bgr.astype(np.uint8, copy=False)
+
+
+def extract_minimap_160_bgr(frame: np.ndarray, *, game_ratio: float | None = None) -> np.ndarray | None:
+    """从原生小地图裁片反拉伸并缩放到一百六十彩色图 供无底图队友检测器使用"""
+    _, mm_160 = extract_minimap_96_and_160_bgr(frame, game_ratio=game_ratio)
+    return mm_160
+
+
+def extract_minimap_96_and_160_bgr(
+    frame: np.ndarray,
+    *,
+    game_ratio: float | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """单次裁出反拉伸小地图并分别直接缩放至九十六与一百六十 避免二次重采样模糊"""
+    sub = _crop_region_from_layout(frame, "minimap", game_ratio=game_ratio)
+    if sub is None or sub.size == 0:
+        return None, None
+    bgr = cv2.cvtColor(sub, cv2.COLOR_GRAY2BGR) if sub.ndim == 2 else sub[:, :, :3]
+    h, w = bgr.shape[:2]
+    mm_96 = bgr if (h == 96 and w == 96) else cv2.resize(bgr, (96, 96), interpolation=cv2.INTER_AREA)
+    if h == 160 and w == 160:
+        mm_160 = bgr
+    else:
+        interp_160 = cv2.INTER_AREA if (h > 160 or w > 160) else cv2.INTER_LINEAR
+        mm_160 = cv2.resize(bgr, (160, 160), interpolation=interp_160)
+    return mm_96.astype(np.uint8, copy=False), mm_160.astype(np.uint8, copy=False)
 
 
 def set_fullmap_detector(fn: Callable[..., bool] | None) -> None:
