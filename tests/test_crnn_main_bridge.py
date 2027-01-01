@@ -352,7 +352,7 @@ class TestCrnnMainBridge(unittest.TestCase):
 
             self.assertEqual(eng_xp.calls, 4)
             self.assertEqual(rp_val, 10)
-            spy_log_xp.assert_called_once_with("xp_rp", "rp_delta", -28, None, 10, None)
+            spy_log_xp.assert_called_once_with("xp_rp", "rp_delta", -28, 0.95, 10, None)
         finally:
             if old_env is None:
                 os.environ.pop(cr.ENV_MAIN_CRNN, None)
@@ -516,14 +516,14 @@ class TestCrnnMainBridge(unittest.TestCase):
             "summary_left_revives": ("1", 0.95, False),
             "summary_left_respawns": ("0", 0.94, False),
         }
-        # 仅名字与编号调用旧引擎 右侧返回空文本避免生成幽灵队友
+        # 仅左侧姓名与编号调用旧引擎 右侧空槽位直接跳过不再识别姓名与编号
         eng_ok = _FakeOcrEngine(
-            texts_by_call=[("AlphaMate", 0.99), ("01234567890123456", 0.99), ("", 0.0), ("", 0.0)]
+            texts_by_call=[("AlphaMate", 0.99), ("01234567890123456", 0.99)]
         )
         with mock.patch.object(summary_gate, "crop_teammates_gated", return_value=(crops_left, skipped_right)):
             mates = teammates.read_teammates(eng_ok, img, self.cfg_sum, crnn=_FakeCrnn(tm_map))
 
-        self.assertEqual(eng_ok.calls, 4)
+        self.assertEqual(eng_ok.calls, 2)
         self.assertEqual(len(mates), 1)
         left = mates[0]
         self.assertEqual(left["slot"], "left")
@@ -537,23 +537,24 @@ class TestCrnnMainBridge(unittest.TestCase):
         crnn_wc = _FakeCrnn(tm_map)
         crops_wc = {f"summary_left_{f}": piece for f in ("kda", "damage", "survival_time")}
         eng_wc = _FakeOcrEngine(
-            texts_by_call=[("AlphaMate", 0.99), ("01234567890123456", 0.99), ("", 0.0), ("", 0.0)]
+            texts_by_call=[("AlphaMate", 0.99), ("01234567890123456", 0.99)]
         )
         with mock.patch.object(summary_gate, "crop_teammates_gated", return_value=(crops_wc, skipped_right)):
             mates_wc = teammates.read_teammates(eng_wc, img, self.cfg_sum, mode="wildcard", crnn=crnn_wc)
+        self.assertEqual(eng_wc.calls, 2)
         self.assertNotIn("summary_left_revives", crnn_wc.last_fields)
         self.assertNotIn("summary_left_respawns", crnn_wc.last_fields)
         self.assertIsNone(mates_wc[0]["revives"])
         self.assertIsNone(mates_wc[0]["respawns"])
 
-        # 左侧仅伤害拒识时只有伤害回退旧引擎
+        # 左侧仅伤害拒识时只有伤害回退旧引擎 右侧空槽位跳过姓名与编号
         tm_dmg_rej = {**tm_map, "summary_left_damage": ("", 0.0, True)}
         eng_fb = _FakeOcrEngine(
-            texts_by_call=[("999", 0.99), ("AlphaMate", 0.99), ("01234567890123456", 0.99), ("", 0.0), ("", 0.0)]
+            texts_by_call=[("999", 0.99), ("AlphaMate", 0.99), ("01234567890123456", 0.99)]
         )
         with mock.patch.object(summary_gate, "crop_teammates_gated", return_value=(crops_left, skipped_right)):
             mates_fb = teammates.read_teammates(eng_fb, img, self.cfg_sum, crnn=_FakeCrnn(tm_dmg_rej))
-        self.assertEqual(eng_fb.calls, 5)
+        self.assertEqual(eng_fb.calls, 3)
         self.assertEqual(mates_fb[0]["damage"], 999)
         self.assertEqual((mates_fb[0]["kills"], mates_fb[0]["assists"], mates_fb[0]["knockdowns"]), (2, 1, 3))
 
@@ -668,6 +669,83 @@ class TestCrnnMainBridge(unittest.TestCase):
                 os.environ.pop(cr.ENV_MAIN_CRNN, None)
             else:
                 os.environ[cr.ENV_MAIN_CRNN] = old_env
+
+    def test_018_p0_p1_letterbox_conf_occlusion_bypass_and_fallbacks(self):
+        """校验黑边钳制 置信度门槛 遮挡回退 覆盖旁路与空框回退"""
+        import crnn_postmatch_bridge as pbridge
+        import layout
+
+        # P0 1 16 比 9 画布上下黑边钳制窄比例 16 比 10 画布保留内帧 16 比 9
+        old_asp, old_bars = layout.game_aspect(), layout.bars()
+        try:
+            layout.set_game_aspect(None)
+            layout.set_bars(None)
+            sa_43 = summary_gate.resolve_safe_game_aspect((1440, 2560, 3), aspect=None, bars=(0.0, 1 / 12, 0.0, 1 / 12))
+            self.assertAlmostEqual(sa_43, (16.0 / 10.0) * (10.0 / 12.0), places=3)
+            sa_1610_lb = summary_gate.resolve_safe_game_aspect((1600, 2560, 3), aspect=None, bars=(0.0, 0.05, 0.0, 0.05))
+            self.assertAlmostEqual(sa_1610_lb, 1.60, places=3)
+            m_xp = summary_gate.make_safe_mapping((1600, 2560, 3), (1920, 1080), "top", aspect=None, bars=(0.0, 0.05, 0.0, 0.05))
+            self.assertEqual(m_xp.box((830, 214, 170, 50)), (1107, 365, 1333, 432))
+        finally:
+            layout.set_game_aspect(old_asp)
+            layout.set_bars(old_bars)
+
+        # P0 2 总结页低于零点九零置信度强制回退 且上下亮红框线被内带中位数覆盖
+        img = np.full((1080, 1920, 3), 64, dtype=np.uint8)
+        piece = np.full((24, 64, 3), 128, dtype=np.uint8)
+        low_conf_map = {"summary_damage": ("501", 0.867, False)}
+        with mock.patch.object(summary_gate, "crop_summary_gated", return_value=({"summary_damage": piece}, {})):
+            part, fbs = pbridge.read_summary_via_crnn(img, self.cfg_sum, _FakeCrnn(low_conf_map), memo={})
+        self.assertNotIn("damage", part)
+        self.assertIn("damage", fbs)
+
+        red_border = np.full((28, 60, 3), (40, 40, 40), dtype=np.uint8)
+        red_border[:4, :, 2] = 200
+        red_border[-4:, :, 2] = 200
+        neutral = summary_gate._neutralize_banner_border_stripes(red_border)
+        self.assertLess(float(np.median(neutral[:4, :, 2])), 60.0)
+        self.assertLess(float(np.median(neutral[-4:, :, 2])), 60.0)
+
+        # P0 3 洋红角标遮挡检测与队友遮挡或无前缀原因进入回退集合
+        toast = np.full((36, 80, 3), (30, 30, 30), dtype=np.uint8)
+        toast[:12, :20] = (120, 20, 220)
+        self.assertTrue(summary_gate.has_banner_toast_occlusion(toast))
+        tm_skip = {"summary_left_damage": "occluded_overlay", "summary_left_kda": "no_prefix"}
+        with mock.patch.object(summary_gate, "crop_teammates_gated", return_value=({}, tm_skip)):
+            _, tm_fb, _ = pbridge.read_teammates_numeric_via_crnn(img, self.cfg_sum, _FakeCrnn({}))
+        self.assertIn("damage", tm_fb["left"])
+        self.assertIn("kda", tm_fb["left"])
+
+        # P0 4 携带自定义区域标识或区域缓存时跳过主推理
+        hud_inst = self._make_hud(_FakeOcrEngine())
+        snip_custom_roi = self._make_top_snip()
+        snip_custom_roi.custom_roi = True
+        self.assertIsNone(bridge.read_top_via_crnn(hud_inst, snip_custom_roi, _FakeCrnn({})))
+        snip_regions = self._make_top_snip()
+        snip_regions.regions = {(0, 0, 10, 10): snip_regions}
+        self.assertIsNone(bridge.read_top_via_crnn(hud_inst, snip_regions, _FakeCrnn({})))
+
+        # P1 1 命中锚点时缺失小队数与伤害补回退 空锚点时不触发回退
+        with mock.patch.object(cr, "get_canonical_hud_cropper", return_value=_FakeCropper({"kills": piece}, {"player": (10, 10, 0.9), "skull": (20, 60, 0.9)})):
+            _, _, _, fb_hit = bridge.read_top_via_crnn(hud_inst, self._make_top_snip(), _FakeCrnn({"kills": ("1", 0.95, False)}))
+        self.assertIn("squads_left", fb_hit)
+        self.assertIn("damage", fb_hit)
+        self.assertIn("assists", fb_hit)
+        with mock.patch.object(cr, "get_canonical_hud_cropper", return_value=_FakeCropper({}, {})):
+            _, _, _, fb_empty = bridge.read_top_via_crnn(hud_inst, self._make_top_snip(), _FakeCrnn({}))
+        self.assertEqual(fb_empty, set())
+
+        # P1 2 经验页传入空字典区域覆盖仍走主推理路径
+        ok_xp = _FakeCrnn({
+            "xp_rp_shown": ("-10", 0.97, False),
+            "xp_combat_total": ("10", 0.96, False),
+            "xp_bonus_total": ("0", 0.95, False),
+            "xp_placement_total": ("-20", 0.98, False),
+        })
+        eng_xp = _FakeOcrEngine()
+        rp_val, _ = xp_page.read_rp(eng_xp, img, self.cfg_xp_cn, field_rois={}, crnn=ok_xp)
+        self.assertEqual(rp_val, -10)
+        self.assertEqual(eng_xp.calls, 0)
 
 
 def main() -> int:

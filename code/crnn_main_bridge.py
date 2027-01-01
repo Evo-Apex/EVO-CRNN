@@ -168,6 +168,8 @@ def read_top_via_crnn(
     """用共享推理器批量读取右上角数字 返回数值 置信度 可见集与回退字段集"""
     top = hud_inst.cfg["top_right"]
     is_custom = bool(getattr(snip, "custom", False))
+    if getattr(snip, "custom_roi", False) or getattr(snip, "regions", None):
+        return None
     anchors_hit: dict[str, tuple[int, int, float]] = {}
 
     if not is_custom:
@@ -196,6 +198,16 @@ def read_top_via_crnn(
             batch_fields.append(name)
             batch_crops.append(piece)
 
+    # 仅在已有锚点命中的局内帧补回退 避免靶场全空帧唤醒旧引擎
+    if anchors_hit or (is_custom and crops):
+        if "squads_left" not in crops or not getattr(crops.get("squads_left"), "size", 0):
+            fallback_fields.add("squads_left")
+        if row_shown or dmg_shown:
+            for name in ("kills", "assists", "participation", "damage"):
+                piece = crops.get(name)
+                if piece is None or not getattr(piece, "size", 0):
+                    fallback_fields.add(name)
+
     if batch_crops:
         decs = inferencer.infer_crops(batch_crops, fields=batch_fields, width=96)
         for name, dec in zip(batch_fields, decs):
@@ -221,19 +233,26 @@ def read_rp_via_crnn(
     img: Any,
     cfg: dict[str, Any],
     inferencer: Any,
+    *,
+    out_confs: dict[str, float] | None = None,
 ) -> tuple[int | None, dict[str, str] | None]:
     """用共享推理器批量读取经验值页四个合计框 并校验代数恒等式"""
     if img is None or getattr(img, "size", 0) == 0:
         return None, None
     import layout
+    from replay_vision import summary_gate
 
     fh, fw = img.shape[:2]
     base = cfg["base_resolution"]
+    aspect = layout.game_aspect()
+    resolved_bars = summary_gate.resolve_effective_bars(img, aspect=aspect, bars=layout.bars() or "auto")
     field_names = list(XP_NUMERIC_ROIS.keys())
     crops: list[Any] = []
     for name in field_names:
         roi, anchor = XP_NUMERIC_ROIS[name]
-        x0, y0, x1, y1 = layout.Mapping(img.shape, base, anchor).box(roi)
+        x0, y0, x1, y1 = summary_gate.make_safe_mapping(
+            img.shape, base, anchor, aspect=aspect, bars=resolved_bars
+        ).box(roi)
         x0 = max(0, min(fw, x0))
         y0 = max(0, min(fh, y0))
         x1 = max(x0, min(fw, x1))
@@ -262,6 +281,14 @@ def read_rp_via_crnn(
     placement = parsed["xp_placement_total"]
     if not (-500 <= rp_shown <= 5000) or (combat + bonus + placement != rp_shown):
         return None, None
+
+    if out_confs is not None:
+        conf_map = {name: float(dec.confidence) for name, dec in zip(field_names, decs)}
+        out_confs["rp_shown"] = conf_map["xp_rp_shown"]
+        out_confs["combat_total"] = conf_map["xp_combat_total"]
+        out_confs["bonus_total"] = conf_map["xp_bonus_total"]
+        out_confs["placement_total"] = conf_map["xp_placement_total"]
+        out_confs["rp_delta"] = min(conf_map.values())
 
     raw = {
         "rp_shown": "0" if rp_shown == 0 else f"{rp_shown:+d}",

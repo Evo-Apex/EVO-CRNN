@@ -158,7 +158,7 @@ class TestCrnnRuntime(unittest.TestCase):
     def test_hud_cropper_c5a5635_three_guards(self):
         cropper = cr.CanonicalHudCropper()
         anchors = {a["name"]: a for a in cropper.cfg["anchors"]}
-        self.assertEqual(anchors["player"]["search_box"], [250, 0, 520, 52])
+        self.assertEqual(anchors["player"]["search_box"], [240, 0, 545, 68])
         self.assertEqual(anchors["skull"]["search_box"], [0, 50, 290, 110])
         self.assertEqual(anchors["handshake"]["search_box"], [35, 50, 360, 110])
         self.assertEqual(anchors["damage"]["search_box"], [220, 50, 510, 110])

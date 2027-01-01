@@ -206,7 +206,7 @@ def read_rp(engine, img, cfg, field_rois=None, *, crnn=None):
     "排位分数已记录"那一声先看它：读整页、存截图要将近一秒，玩家看到数字停了常常马上就走（2026-11-04）。"""
     mode, inf = "off", None
     crnn_main_bridge = None
-    if field_rois is None:
+    if not field_rois:
         import crnn_main_bridge as _bridge
 
         crnn_main_bridge = _bridge
@@ -224,10 +224,13 @@ def read_rp(engine, img, cfg, field_rois=None, *, crnn=None):
     else:
         s = sum(int(m[1]) for m in parts)
         total = s if s == int(shown[0]) else None
-    if field_rois is None and mode == "shadow" and inf is not None and crnn_main_bridge is not None:
-        rp_val, _ = crnn_main_bridge.read_rp_via_crnn(img, cfg, inf)
+    if not field_rois and mode == "shadow" and inf is not None and crnn_main_bridge is not None:
+        cr_confs = {}
+        rp_val, _ = crnn_main_bridge.read_rp_via_crnn(img, cfg, inf, out_confs=cr_confs)
         if rp_val is not None and rp_val != total:
-            crnn_main_bridge.log_crnn_ab_diff("xp_rp", "rp_delta", rp_val, None, total, None)
+            crnn_main_bridge.log_crnn_ab_diff(
+                "xp_rp", "rp_delta", rp_val, cr_confs.get("rp_delta"), total, None
+            )
     return total, raw
 
 
@@ -334,8 +337,9 @@ def read_xp(engine, img, cfg, known=None, field_rois=None, *, crnn=None):
         # 影子模式保留旧引擎结果 按解析值比对差异
         import crnn_postmatch_bridge
 
+        cr_confs = {}
         crnn_raw = crnn_postmatch_bridge.read_xp_details_via_crnn(
-            img, cfg, inf, known={}, next_rank_text=raw.get("next_rank", "")
+            img, cfg, inf, known={}, next_rank_text=raw.get("next_rank", ""), out_confs=cr_confs
         )
 
         def _xp_cmp_val(name, text):
@@ -367,7 +371,9 @@ def read_xp(engine, img, cfg, known=None, field_rois=None, *, crnn=None):
             cr_cmp = _xp_cmp_val(k, cr_text)
             ocr_cmp = _xp_cmp_val(k, raw[k])
             if cr_cmp != ocr_cmp:
-                crnn_main_bridge.log_crnn_ab_diff("xp_detail", k, cr_cmp, None, ocr_cmp, None)
+                crnn_main_bridge.log_crnn_ab_diff(
+                    "xp_detail", k, cr_cmp, cr_confs.get(k), ocr_cmp, None
+                )
     return result, problems
 
 

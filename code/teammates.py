@@ -99,6 +99,7 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
     crnn_main_bridge = None
     crnn_postmatch_bridge = None
     frame_crnn = {}
+    frame_crnn_confs = {}
     if not roi_overrides:
         import crnn_main_bridge as _bridge
 
@@ -113,9 +114,11 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
         # 按帧懒加载共享推理结果 两张卡片共用一次批处理
         key = id(frame)
         if key not in frame_crnn:
+            confs = {}
             frame_crnn[key] = crnn_postmatch_bridge.read_teammates_numeric_via_crnn(
-                frame, cfg, inf, skip=skip
+                frame, cfg, inf, skip=skip, out_confs=confs
             )
+            frame_crnn_confs[key] = confs
         return frame_crnn[key]
 
     # 补读帧尺寸不同时，不能直接照搬当前截图的像素坐标。
@@ -126,6 +129,10 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
     mates = []
     for slot, dx in team["offsets"].items():
         prefix = f"teammate_{slot}_"
+        # 主模式且无自定义覆盖时 空槽位直接跳过整槽 省下姓名与编号识别
+        if crnn_mode == "primary" and crnn_postmatch_bridge is not None and not roi_overrides:
+            if all(slot in get_frame_crnn(frame)[2] for frame in frames):
+                continue
 
         def pixel_roi(frame, name):
             return boxes.get(prefix + name) if boxes and frame.shape[:2] == img.shape[:2] else None
@@ -166,8 +173,9 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
                 vals_map, _, _ = get_frame_crnn(img)
                 cr_val = vals_map.get(slot, {}).get(name)
                 if cr_val is not None and cr_val != values[name]:
+                    cr_conf = frame_crnn_confs.get(id(img), {}).get(slot, {}).get(name)
                     crnn_main_bridge.log_crnn_ab_diff(
-                        "teammates", f"{slot}_{name}", cr_val, None, values[name], None
+                        "teammates", f"{slot}_{name}", cr_val, cr_conf, values[name], None
                     )
             if values[name] is None:
                 problems.append(spec["label"])

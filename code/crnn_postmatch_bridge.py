@@ -8,6 +8,7 @@ from typing import Any
 
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _SUPPRESSED_REASONS = frozenset(("edge_clipped", "sliding", "placement_sliding", "low_contrast"))
+_SUMMARY_MIN_CONF = 0.90
 _SUMMARY_FIELDS = ("placement", "squad_kills", "kda", "damage", "survival_time", "revives", "respawns")
 _XP_FIELD_ROIS: dict[str, tuple[str, ...]] = {
     "rp_shown": ("xp_rp_shown",),
@@ -119,14 +120,14 @@ def read_summary_via_crnn(
 
     if batch_crops:
         t0 = time.perf_counter()
-        decs = inferencer.infer_crops(batch_crops, fields=batch_crnn_names, width="auto")
+        decs = inferencer.infer_crops(batch_crops, fields=batch_crnn_names, width="auto", min_conf=_SUMMARY_MIN_CONF)
         per_ms = (time.perf_counter() - t0) * 1000.0 / len(batch_crops)
         if len(decs) != len(batch_crops):
             fallback_fields.update(batch_names)
         else:
             for name, piece, dec in zip(batch_names, batch_crops, decs):
                 spec = fields_cfg[name]
-                if dec.rejected:
+                if dec.rejected or float(dec.confidence) < _SUMMARY_MIN_CONF:
                     fallback_fields.add(name)
                     continue
                 val = summary_page.field_value(name, dec.text, spec, cfg, strict=True)
@@ -145,6 +146,7 @@ def read_summary_via_crnn(
 
 def read_teammates_numeric_via_crnn(
     img: Any, cfg: dict[str, Any], inferencer: Any, *, skip: tuple[str, ...] | list[str] | set[str] = (),
+    out_confs: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], set[str]]:
     """批量识别左右队友卡片数值 返回槽位值 回退项与空槽位集合"""
     import layout
@@ -160,7 +162,7 @@ def read_teammates_numeric_via_crnn(
     if img is None or getattr(img, "size", 0) == 0 or inferencer is None or not tm_fields:
         return values_by_slot, fallback_by_slot, empty_slots
     aspect = layout.game_aspect()
-    resolved_bars = summary_gate.resolve_effective_bars(img, aspect=aspect)
+    resolved_bars = summary_gate.resolve_effective_bars(img, aspect=aspect, bars=layout.bars() or "auto")
     crops, skipped = summary_gate.crop_teammates_gated(img, aspect=aspect, bars=resolved_bars, skip_fields=skip_set)
     for slot in slots:
         if all(skipped.get(f"summary_{slot}_{name}") == "empty_teammate_slot" for name in tm_fields):
@@ -178,22 +180,24 @@ def read_teammates_numeric_via_crnn(
                 batch_meta.append((slot, name))
                 batch_crnn_names.append(crnn_name)
                 batch_crops.append(piece)
-            elif skipped.get(crnn_name) == "low_contrast":
+            elif skipped.get(crnn_name) in ("low_contrast", "occluded_overlay", "no_prefix"):
                 fallback_by_slot[slot].add(name)
     if batch_crops:
-        decs = inferencer.infer_crops(batch_crops, fields=batch_crnn_names, width="auto")
+        decs = inferencer.infer_crops(batch_crops, fields=batch_crnn_names, width="auto", min_conf=_SUMMARY_MIN_CONF)
         if len(decs) != len(batch_crops):
             for slot, name in batch_meta:
                 fallback_by_slot[slot].add(name)
         else:
             for (slot, name), dec in zip(batch_meta, decs):
                 spec = cfg["fields"][name]
-                if dec.rejected:
+                if dec.rejected or float(dec.confidence) < _SUMMARY_MIN_CONF:
                     fallback_by_slot[slot].add(name)
                     continue
                 val = summary_page.field_value(name, dec.text, spec, cfg, strict=True)
                 if val is not None and summary_page.in_range(val, spec.get("range")):
                     values_by_slot[slot][name] = val
+                    if out_confs is not None:
+                        out_confs.setdefault(slot, {})[name] = float(dec.confidence)
                 else:
                     fallback_by_slot[slot].add(name)
     return values_by_slot, fallback_by_slot, empty_slots
@@ -201,6 +205,7 @@ def read_teammates_numeric_via_crnn(
 
 def read_xp_details_via_crnn(
     img: Any, cfg: dict[str, Any], inferencer: Any, *, known: dict[str, str] | None = None, next_rank_text: str = "",
+    out_confs: dict[str, float] | None = None,
 ) -> dict[str, str]:
     """批量识别经验值页明细数字并执行双代数锁校验"""
     if img is None or getattr(img, "size", 0) == 0 or inferencer is None:
@@ -221,9 +226,9 @@ def read_xp_details_via_crnn(
     fh, fw = img.shape[:2]
     base = cfg["base_resolution"]
     aspect = layout.game_aspect()
-    resolved_bars = summary_gate.resolve_effective_bars(img, aspect=aspect)
-    m_top = layout.Mapping(img.shape, base, "top", aspect=aspect, bars=resolved_bars)
-    m_bottom = layout.Mapping(img.shape, base, "bottom", aspect=aspect, bars=resolved_bars)
+    resolved_bars = summary_gate.resolve_effective_bars(img, aspect=aspect, bars=layout.bars() or "auto")
+    m_top = summary_gate.make_safe_mapping(img.shape, base, "top", aspect=aspect, bars=resolved_bars)
+    m_bottom = summary_gate.make_safe_mapping(img.shape, base, "bottom", aspect=aspect, bars=resolved_bars)
     batch_names: list[str] = []
     batch_crops: list[Any] = []
     for roi_name in needed_roi_names:
@@ -243,6 +248,10 @@ def read_xp_details_via_crnn(
     parsed = {
         roi_name: val for roi_name, dec in zip(batch_names, decs)
         if not dec.rejected and (val := _parse_int(dec.text)) is not None
+    }
+    roi_confs = {
+        roi_name: float(dec.confidence) for roi_name, dec in zip(batch_names, decs)
+        if roi_name in parsed
     }
     patterns = cfg["patterns"]
     points_pat = patterns["points"]
@@ -290,4 +299,10 @@ def read_xp_details_via_crnn(
     prog = parsed.get("xp_progress")
     if prog is not None and 0 <= prog <= 5000:
         candidates["progress"] = (f"{prog} RP", points_pat)
-    return {key: text for key, (text, pat) in candidates.items() if re.match(pat, text)}
+    accepted = {key: text for key, (text, pat) in candidates.items() if re.match(pat, text)}
+    if out_confs is not None:
+        for key in accepted:
+            confs = [roi_confs[r] for r in _XP_FIELD_ROIS[key] if r in roi_confs]
+            if confs:
+                out_confs[key] = min(confs)
+    return accepted
