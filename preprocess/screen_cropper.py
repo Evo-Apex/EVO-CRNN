@@ -39,6 +39,7 @@ ANCHOR_VALUES: dict[str, float] = {
 
 # Letterbox detection defaults matching Evo config/aspect.json
 LETTERBOX_PICTURES: tuple[float, ...] = (16 / 10, 16 / 9)
+_LETTERBOX_NARROW_ASPECTS: tuple[float, ...] = (4.0 / 3.0, 16.0 / 11.0, 5.0 / 4.0)
 LETTERBOX_DARK = 12
 LETTERBOX_DARK_SHARE = 0.96
 LETTERBOX_CONTENT_SHARE = 0.10
@@ -266,7 +267,23 @@ class ScreenMapping:
     ) -> ScreenMapping:
         h, w = shape[:2]
         left, top, right, bottom = bars or (0.0, 0.0, 0.0, 0.0)
-        eff_aspect = (game_aspect or (w / h)) * (1.0 - left - right) / max(1e-6, 1.0 - top - bottom)
+        raw_aspect = w / h
+        eff_aspect = (game_aspect or raw_aspect) * (1.0 - left - right) / max(1e-6, 1.0 - top - bottom)
+        # 未确认比例且检出纯上下黑边时 禁止推导超宽比例误入带鱼屏右移分支
+        if (
+            game_aspect is None
+            and raw_aspect <= 16.0 / 9.0 + 0.02
+            and (top + bottom) >= 0.025
+            and (left + right) <= 0.005
+        ):
+            v_in = 1.0 - top - bottom
+            scaled_narrow = 1.60 * v_in
+            if abs(top - bottom) <= 0.025 and any(
+                abs(scaled_narrow - target) <= 0.03 for target in _LETTERBOX_NARROW_ASPECTS
+            ):
+                eff_aspect = 16.0 / 10.0
+            else:
+                eff_aspect = min(eff_aspect, max(raw_aspect, 16.0 / 9.0))
         bw, bh = base
         if isinstance(anchor, (list, tuple)):
             v_raw, h_raw = anchor

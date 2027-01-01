@@ -19,10 +19,10 @@
         "templates/player_light.png"
       ],
       "search_box": [
-        250,
+        240,
         0,
-        520,
-        52
+        545,
+        68
       ],
       "min_score": 0.74
     },

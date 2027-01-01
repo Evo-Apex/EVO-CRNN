@@ -93,6 +93,21 @@ class PreprocessUnitTests(unittest.TestCase):
         player_spec = self.config.anchor_map()["player"]
         self.assertAlmostEqual(player_spec.min_score, 0.74, places=3)
 
+    def test_player_search_box_covers_shifted_wildcard_positions(self) -> None:
+        # 校验扩宽后的玩家锚点搜索窗覆盖 2560x1600 外卡纵向下移与右移位置
+        player_spec = self.config.anchor_map()["player"]
+        self.assertEqual(player_spec.search_box, (240, 0, 545, 68))
+
+        tpl = self.detector._templates["player"][0]
+        th, tw = tpl.shape[:2]
+        for px, py in ((365, 31), (510, 35)):
+            feat = np.zeros((120, 585), dtype=np.float32)
+            feat[py : py + th, px : px + tw] = tpl
+            dets = self.detector._detect_anchors(feat)
+            self.assertTrue(dets["player"].accepted, (px, py, dets["player"].score))
+            self.assertEqual(dets["player"].bbox[0], px)
+            self.assertEqual(dets["player"].bbox[1], py)
+
     def test_rp_color_sobel_fallback_recovers_isoluminant_red_on_cyan(self) -> None:
         # 构造灰度等亮度但红蓝色彩对比强烈的排位分画布 验证色差梯度兜底生效
         bg_bgr = np.array([230.0, 120.0, 45.0], dtype=np.float32)
