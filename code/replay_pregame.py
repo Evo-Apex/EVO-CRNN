@@ -59,41 +59,69 @@ def _frame_metrics(thumb_bgr: Any) -> dict[str, Any]:
 
 
 def _split_slot_windows(sel_items: Sequence[tuple[float, dict[str, Any]]], ls_t0: float, ls_t1: float) -> list[tuple[float, float]]:
-    """按底部三段色条饱和度衰减切分三席位选角时间窗 异常时回退三等分"""
-    t1_end = t2_end = None
-    if len(sel_items) >= 3:
-        peak_l = max(st["sL"] for _, st in sel_items)
-        t1_end = next((t for t, st in sel_items[1:] if st["sL"] < 0.72 * peak_l or st["sM"] > st["sL"] + 15.0), None)
-        if t1_end is not None:
-            rem = [(t, st) for t, st in sel_items if t >= t1_end]
-            if len(rem) >= 2:
-                peak_m = max(st["sM"] for _, st in rem)
-                t2_end = next((t for t, st in rem[1:] if st["sM"] < 0.78 * peak_m or st["sR"] > st["sM"] + 15.0), None)
-    if t1_end is not None and t2_end is not None and ls_t0 + 2.0 <= t1_end < t2_end <= ls_t1 - 2.0:
-        return [(ls_t0, t1_end), (t1_end, t2_end), (t2_end, ls_t1)]
+    """按各槽位自身饱和度对比动态规划切分三席位选角窗 异常时回退三等分"""
+    m = len(sel_items)
+    if m >= 3:
+        ts = [float(t) for t, _ in sel_items]
+        sl = [float(st["sL"]) for _, st in sel_items]
+        sm = [float(st["sM"]) for _, st in sel_items]
+        sr = [float(st["sR"]) for _, st in sel_items]
+        best_score: float | None = None
+        best_pair: tuple[float, float] | None = None
+        for i1 in range(1, m - 1):
+            t1 = ts[i1]
+            d1 = t1 - ls_t0
+            if d1 < 3.5 or d1 > 14.0:
+                continue
+            m_l0 = sum(sl[:i1]) / i1
+            m_l1 = sum(sl[i1:]) / (m - i1)
+            dl = m_l0 - m_l1
+            if dl < 12.0:
+                continue
+            for i2 in range(i1 + 1, m):
+                t2 = ts[i2]
+                d2 = t2 - t1
+                d3 = ls_t1 - t2
+                if d2 < 3.5 or d2 > 14.0 or d3 < 3.5 or d3 > 16.0:
+                    continue
+                m_m1 = sum(sm[i1:i2]) / (i2 - i1)
+                m_m2 = sum(sm[i2:]) / (m - i2)
+                m_r1 = sum(sr[i1:i2]) / (i2 - i1)
+                m_r2 = sum(sr[i2:]) / (m - i2)
+                dm = m_m1 - m_m2
+                dr = m_r2 - m_r1
+                if dm < 12.0 and dr < 12.0:
+                    continue
+                score = dl + dm + 0.8 * dr
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_pair = (t1, t2)
+        if best_pair is not None:
+            return [(ls_t0, best_pair[0]), (best_pair[0], best_pair[1]), (best_pair[1], ls_t1)]
     step = (ls_t1 - ls_t0) / 3.0
     return [(ls_t0, ls_t0 + step), (ls_t0 + step, ls_t0 + 2.0 * step), (ls_t0 + 2.0 * step, ls_t1)]
 
 
-def _bind_pick_order(
-    sel_items: Sequence[tuple[float, dict[str, Any]]], slot_windows: Sequence[tuple[float, float]],
-    match_roster: dict[str, Any] | None, vitals_ticks: Sequence[Any] | None,
+def bind_pick_order_from_hues(
+    slot_hues_deg: Sequence[float | None],
+    mate_hues_deg: Sequence[float | None],
+    slot_windows: Sequence[Sequence[float]],
+    match_roster: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    """利用底部三席位固定小队色相与局内队友色标无歧义绑定选角顺位"""
-    if not isinstance(match_roster, dict) or len(slot_windows) != 3 or not vitals_ticks:
+    """按三席位色相与队友色相无歧义绑定选角顺位"""
+    if not isinstance(match_roster, dict) or len(slot_windows) != 3 or len(slot_hues_deg) != 3 or len(mate_hues_deg) < 2:
         return []
     mates = list(match_roster.get("teammates") or ())
     if len(mates) != 2 or not (match_roster.get("legend") or match_roster.get("legend_zh")):
         return []
-    sh_raw = [_circular_hue_median_deg([float(st[k]) for _, st in sel_items if st.get(k) is not None]) for k in ("hL", "hM", "hR")]
-    if any(h is None for h in sh_raw):
+    if any(h is None for h in slot_hues_deg) or mate_hues_deg[0] is None or mate_hues_deg[1] is None:
         return []
-    sh = [float(h) for h in sh_raw if h is not None]
+    sh = [float(h) % 360.0 for h in slot_hues_deg if h is not None]
     if min(_hue_dist_deg(sh[0], sh[1]), _hue_dist_deg(sh[1], sh[2]), _hue_dist_deg(sh[0], sh[2])) < 14.0:
         return []
-    m1_h = _circular_hue_median_deg([float(v) % 360.0 for tk in vitals_ticks if (v := (tk.get("mate1_hue") if isinstance(tk, dict) else getattr(tk, "mate1_hue", None))) is not None])
-    m2_h = _circular_hue_median_deg([float(v) % 360.0 for tk in vitals_ticks if (v := (tk.get("mate2_hue") if isinstance(tk, dict) else getattr(tk, "mate2_hue", None))) is not None])
-    if m1_h is None or m2_h is None or _hue_dist_deg(m1_h, m2_h) < 14.0:
+    m1_h = float(mate_hues_deg[0]) % 360.0
+    m2_h = float(mate_hues_deg[1]) % 360.0
+    if _hue_dist_deg(m1_h, m2_h) < 14.0:
         return []
     perms = sorted(
         ((_hue_dist_deg(m1_h, sh[i1]) + _hue_dist_deg(m2_h, sh[i2]), max(_hue_dist_deg(m1_h, sh[i1]), _hue_dist_deg(m2_h, sh[i2])), i1, i2)
@@ -116,6 +144,19 @@ def _bind_pick_order(
     ]
 
 
+def _bind_pick_order(
+    sel_items: Sequence[tuple[float, dict[str, Any]]], slot_windows: Sequence[tuple[float, float]],
+    match_roster: dict[str, Any] | None, vitals_ticks: Sequence[Any] | None,
+) -> list[dict[str, Any]]:
+    """利用底部三席位固定小队色相与局内队友色标无歧义绑定选角顺位"""
+    if not vitals_ticks:
+        return []
+    sh_raw = [_circular_hue_median_deg([float(st[k]) for _, st in sel_items if st.get(k) is not None]) for k in ("hL", "hM", "hR")]
+    m1_h = _circular_hue_median_deg([float(v) % 360.0 for tk in vitals_ticks if (v := (tk.get("mate1_hue") if isinstance(tk, dict) else getattr(tk, "mate1_hue", None))) is not None])
+    m2_h = _circular_hue_median_deg([float(v) % 360.0 for tk in vitals_ticks if (v := (tk.get("mate2_hue") if isinstance(tk, dict) else getattr(tk, "mate2_hue", None))) is not None])
+    return bind_pick_order_from_hues(sh_raw, (m1_h, m2_h), slot_windows, match_roster)
+
+
 def _phase_row(key: str, label: str, t0: float, t1: float) -> dict[str, Any]:
     return {"phase": key, "key": key, "label": label, "t_start": round(t0, 2), "t_end": round(t1, 2)}
 
@@ -136,7 +177,7 @@ def detect_pregame_phases(
     sel_items: list[tuple[float, dict[str, Any]]] = []
     is_ranked = bool(mode and any(tok in str(mode).lower() for tok in ("rank", "排位")))
     def _banner_lbl(t0: float) -> str:
-        return "小队展示" if (is_ranked and (t_ds - t0) <= 9.0) else "小队与捍卫者展示"
+        return "小队展示" if (is_ranked and (t_ds - t0) <= 12.0) else "小队与捍卫者"
 
     if len(pre_items) >= 3:
         ts, stats, n = [x[0] for x in pre_items], [_frame_metrics(x[1]) for x in pre_items], len(pre_items)
@@ -172,6 +213,14 @@ def detect_pregame_phases(
             i = j + 1
         if best_span is not None:
             si, sj = best_span
+            # 收紧首尾过渡帧确保选角边界落在真实选角画面
+            def _is_raw_sel(idx: int) -> bool:
+                st = stats[idx]
+                return st["dark"] < 0.5 and st["grid_edge"] >= 1100.0 and st["max_bot_sat"] >= 70.0
+            while si < sj and not _is_raw_sel(si):
+                si += 1
+            while sj > si and not _is_raw_sel(sj):
+                sj -= 1
             ls_t0, ls_t1 = ts[si], (ts[sj + 1] if sj + 1 < n else t_ds)
             ls_bounds, sel_items = (ls_t0, ls_t1), [(ts[k], stats[k]) for k in range(si, sj + 1)]
             if ls_t0 >= 1.0:
@@ -192,9 +241,12 @@ def detect_pregame_phases(
     if t_landing is not None and float(t_landing) > t_ds + 1.0:
         phases.append(_phase_row("dropship", "运输机起跳", t_ds, float(t_landing)))
     slot_windows = _split_slot_windows(sel_items, ls_bounds[0], ls_bounds[1]) if (ls_bounds is not None and (ls_bounds[1] - ls_bounds[0]) >= 9.0) else []
+    sh_raw = [_circular_hue_median_deg([float(st[k]) for _, st in sel_items if st.get(k) is not None]) for k in ("hL", "hM", "hR")]
+    slot_hues_deg = [round(float(h), 1) for h in sh_raw if h is not None] if (len(sh_raw) == 3 and all(h is not None for h in sh_raw)) else []
     pick_order = _bind_pick_order(sel_items, slot_windows, match_roster, vitals_ticks) if slot_windows else []
     return {
         "available": True, "t_dropship_start": round(t_ds, 2),
         "t_landing": round(float(t_landing), 2) if t_landing is not None else None,
         "phases": phases, "pick_order": pick_order, "slot_windows": [[round(a, 2), round(b, 2)] for a, b in slot_windows],
+        "slot_hues_deg": slot_hues_deg,
     }

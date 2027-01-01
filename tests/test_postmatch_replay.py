@@ -3417,6 +3417,17 @@ class TestPostMatchReplay(unittest.TestCase):
         )
         self.assertEqual(len(br_p22), 2)
 
+        # 常规两秒步长相邻锁定帧不插入合成估算点
+        pts_2 = [
+            {"t": 10.0, "xy": [0.500, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+            {"t": 12.0, "xy": [0.503, 0.500], "state": "locked", "heading_deg": 5.0, "conf": 0.9},
+        ]
+        br_p2, _ = rtraj._bridge_spectate_track_gaps(
+            pts_2, ctx_15, [0, 1], [{"t": 10.0}, {"t": 12.0}], [10.0, 12.0], [0.0, 5.0], [object(), object()], None, None, span_m
+        )
+        self.assertEqual(len(br_p2), 2)
+        self.assertTrue(all(p["state"] == "locked" for p in br_p2))
+
     def test_teammates_16s_tunnel_lost_hold_and_dead_slots(self):
         """校验十四秒隧道桥接 存活队友保持 方位保留与阵亡立即清除"""
         import replay_teammates as rt
@@ -3666,6 +3677,250 @@ class TestPostMatchReplay(unittest.TestCase):
         )
         proc = subprocess.run([node_bin, "-e", js], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_teammates_strong_out_of_gate_escape_from_weak_false_lock(self):
+        """校验弱门内假峰被门外高置信真峰替代跳出"""
+        import minimap_vo as mvo
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+        from replay_vision.teammate_dart160 import TeammateDart160Inferencer
+
+        class _FakeDart(TeammateDart160Inferencer):
+            thresholds = {"t_birth": 0.44, "t_birth_2f": 0.28, "t_keep": 0.15, "ctr_birth_margin": 0.12}
+
+            def __init__(self):
+                self._net = object()
+                self._seq = [
+                    {0: [{"dx": 20.0, "dy": 34.0, "r_px": 39.4, "prob": 0.34}], 1: []},
+                    {0: [{"dx": 20.0, "dy": 34.0, "r_px": 39.4, "prob": 0.33}], 1: []},
+                    {
+                        0: [
+                            {"dx": 6.0, "dy": -3.0, "r_px": 6.7, "prob": 0.60},
+                            {"dx": 20.0, "dy": 34.0, "r_px": 39.4, "prob": 0.20},
+                        ],
+                        1: [],
+                    },
+                ]
+                self._i = 0
+
+            def predict_frame(self, *args, **kwargs):
+                out = self._seq[min(self._i, len(self._seq) - 1)]
+                self._i += 1
+                return out
+
+        mm = np.zeros((160, 160, 3), dtype=np.uint8)
+        tpts = [MapTrackPoint(t=float(i * 2), segment_id=1, minimap_xy=(0.50, 0.50), minimap_conf=0.9, minimap_state="locked") for i in range(3)]
+        vos = [mvo.VoStep(t=float(i * 2), segment_id=1, dx_px=0.0, dy_px=0.0, cum_x_px=0.0, cum_y_px=0.0, method="klt", state="locked", confidence=0.9, inliers=20, psr=5.0, dt=2.0, heading_deg=0.0, minimap_rotate=False) for i in range(3)]
+        pts, _ = rt.solve_teammate_tracks_atlas(
+            [None, None, None],
+            tpts,
+            vos,
+            {"span_meters": 2288.84, "minimap_sz4k_tiers": [664.0]},
+            minimap_rotate=False,
+            mate_hues_deg=[72.0, None],
+            frames_bgr_160=[mm, mm, mm],
+            dart160_inferencer=_FakeDart(),
+            heatmap_inferencer=False,
+        )
+        # 第三帧门外零点六零主峰压过门内零点二零假峰立刻切回近身真队友
+        m2 = {m.slot: m for m in pts[2].mates}[0]
+        self.assertEqual(m2.state, "live")
+        self.assertLess(float(m2.dist_m), 60.0)
+
+    def test_pregame_dp_cross_hue_timing_and_slot_hues_saved(self):
+        """校验跨色相饱和度动态规划切窗并保存三席位色相与排位标签"""
+        import cv2
+        import replay_pregame as rpg
+
+        def _make_probe(s_l: int, s_m: int, s_r: int, grid_amp: int = 20, dark: bool = False) -> np.ndarray:
+            if dark:
+                return np.full((90, 160, 3), 10, dtype=np.uint8)
+            hsv = np.zeros((90, 160, 3), dtype=np.uint8)
+            hsv[:, :, 2] = 85
+            for (x0, x1), hue_cv, sat_cv in (((4, 50), 88, s_l), ((55, 105), 19, s_m), ((110, 156), 36, s_r)):
+                hsv[84:87, x0:x1] = (hue_cv, sat_cv, 180)
+            bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+            yy, xx = np.ogrid[54:73, 25:134]
+            bgr[54:73, 25:134] = np.where(((yy + xx) & 1) == 0, 85 + grid_amp, 85 - grid_amp)[:, :, None]
+            return bgr
+
+        dark = _make_probe(0, 0, 0, dark=True)
+        banner = np.full((90, 160, 3), 85, dtype=np.uint8)
+        # 四十秒过渡帧网格方差低于一千一百 六十八秒黑帧收束选角尾边界
+        probes: list[tuple[float, np.ndarray]] = [
+            (0.0, dark),
+            (36.0, dark),
+            (40.0, _make_probe(108, 130, 78, grid_amp=4)),
+        ]
+        for t in (42.0, 44.0, 46.0, 48.0):
+            probes.append((t, _make_probe(108, 130, 78)))
+        for t in (50.0, 52.0, 54.0, 56.0):
+            probes.append((t, _make_probe(60, 144, 78)))
+        for t in (58.0, 60.0, 62.0, 64.0, 66.0):
+            probes.append((t, _make_probe(60, 92, 116)))
+        probes.extend([(68.0, dark), (72.0, banner), (76.0, banner)])
+
+        res = rpg.detect_pregame_phases(probes, t_dropship_start=78.0, t_landing=100.0, mode="ranked")
+        self.assertTrue(res["available"])
+        self.assertEqual(res["slot_windows"], [[42.0, 50.0], [50.0, 58.0], [58.0, 68.0]])
+        self.assertEqual(len(res["slot_hues_deg"]), 3)
+        for got, exp in zip(res["slot_hues_deg"], (176.0, 38.0, 72.0)):
+            diff = abs(float(got) - exp) % 360.0
+            self.assertLessEqual(min(diff, 360.0 - diff), 2.0)
+        by_key = {p["key"]: p for p in res["phases"]}
+        self.assertEqual(by_key["squad_banner"]["label"], "小队展示")
+
+    def test_panel_enrich_roster_backfills_pick_order_from_slot_hues(self):
+        """校验面板实时补全选角顺位与排位展示标签且不改写原对象"""
+        import copy
+        from unittest import mock
+        import panel_replay_routes as prr
+
+        roster = {
+            "id": 9001,
+            "player_name": "SelfPlayer",
+            "mode": "ranked",
+            "legend": "octane",
+            "legend_zh": "动力小子",
+            "icon": "/static/legends/Octane.svg",
+            "teammates": [
+                {"slot": 1, "name": "MateOne", "legend": "lifeline", "legend_zh": "命脉", "icon": "/static/legends/Lifeline.svg"},
+                {"slot": 2, "name": "MateTwo", "legend": "fuse", "legend_zh": "暴雷", "icon": "/static/legends/Fuse.svg"},
+            ],
+        }
+        payload = {
+            "sealed": True,
+            "match": {"id": 9001, "map": "电力区域"},
+            "pregame_phases": {
+                "available": True,
+                "phases": [
+                    {"phase": "squad_banner", "key": "squad_banner", "label": "小队与捍卫者", "t_start": 68.0, "t_end": 78.0},
+                ],
+                "pick_order": [],
+                "slot_windows": [[42.0, 50.0], [50.0, 58.0], [58.0, 68.0]],
+                "slot_hues_deg": [176.0, 38.0, 72.0],
+            },
+            "squad_spread": {"slot_hues_deg": [72.0, 38.0]},
+        }
+        snapshot = copy.deepcopy(payload)
+        with mock.patch.object(prr, "_match_roster_for_match_id", return_value=roster):
+            enriched = prr._enrich_replay_match_roster(payload)
+        assert enriched is not None
+        self.assertEqual([row["legend_zh"] for row in enriched["pregame_phases"]["pick_order"]], ["动力小子", "暴雷", "命脉"])
+        self.assertEqual([row["slot"] for row in enriched["pregame_phases"]["pick_order"]], [1, 2, 3])
+        self.assertEqual(enriched["pregame_phases"]["phases"][0]["label"], "小队展示")
+        # 确认原始复盘字典未被原地修改
+        self.assertEqual(payload, snapshot)
+
+    def test_teammates_edge_static_block_and_tiered_anti_teleport(self):
+        """校验边缘静态假峰拦截与分档跨门控防瞬移阈值"""
+        import minimap_vo as mvo
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+        from replay_vision.teammate_dart160 import TeammateDart160Inferencer
+
+        class _FakeDart(TeammateDart160Inferencer):
+            thresholds = {"t_birth": 0.44, "t_birth_2f": 0.28, "t_keep": 0.15, "ctr_birth_margin": 0.12}
+
+            def __init__(self, seq):
+                self._net = object()
+                self._seq = list(seq)
+                self._i = 0
+
+            def predict_frame(self, *args, **kwargs):
+                out = self._seq[min(self._i, len(self._seq) - 1)]
+                self._i += 1
+                return out
+
+        def _run_case(times: list[float], seq: list[dict[int, list[dict[str, float]]]]):
+            mm = np.zeros((160, 160, 3), dtype=np.uint8)
+            tpts = [MapTrackPoint(t=t, segment_id=1, minimap_xy=(0.50, 0.50), minimap_conf=0.9, minimap_state="locked") for t in times]
+            vos = [
+                mvo.VoStep(
+                    t=t,
+                    segment_id=1,
+                    dx_px=0.0,
+                    dy_px=0.0,
+                    cum_x_px=0.0,
+                    cum_y_px=0.0,
+                    method="klt",
+                    state="locked",
+                    confidence=0.9,
+                    inliers=20,
+                    psr=5.0,
+                    dt=(t - times[idx - 1]) if idx > 0 else 2.0,
+                    heading_deg=0.0,
+                    minimap_rotate=False,
+                )
+                for idx, t in enumerate(times)
+            ]
+            pts, _ = rt.solve_teammate_tracks_atlas(
+                [None] * len(times),
+                tpts,
+                vos,
+                {"span_meters": 2288.84, "minimap_sz4k_tiers": [664.0]},
+                minimap_rotate=False,
+                mate_hues_deg=[72.0, None],
+                frames_bgr_160=[mm] * len(times),
+                dart160_inferencer=_FakeDart(seq),
+                heatmap_inferencer=False,
+            )
+            return pts
+
+        # 边缘静态低置信假峰连续两帧不得诞生 后续近身强峰应立即诞生
+        pts_edge = _run_case(
+            [0.0, 2.0, 4.0],
+            [
+                {0: [{"dx": 20.0, "dy": 33.5, "r_px": 39.0, "prob": 0.34}], 1: []},
+                {0: [{"dx": 20.0, "dy": 33.5, "r_px": 39.0, "prob": 0.33}], 1: []},
+                {0: [{"dx": 6.0, "dy": -3.6, "r_px": 7.0, "prob": 0.58}], 1: []},
+            ],
+        )
+        self.assertEqual(pts_edge[0].mates, [])
+        self.assertEqual(pts_edge[1].mates, [])
+        m_edge = {m.slot: m for m in pts_edge[2].mates}[0]
+        self.assertEqual(m_edge.state, "live")
+        self.assertLess(float(m_edge.dist_m), 40.0)
+
+        # 中高速滑索跳变采用零点五五门限 极速不可能瞬移采用零点七八门限
+        m_per_px = ((664.0 / 4096.0) / 96.0) * 2288.84
+        dx_75 = 75.0 / m_per_px
+        dx_180 = 180.0 / m_per_px
+
+        pts_mid_rej = _run_case(
+            [0.0, 2.5],
+            [
+                {0: [{"dx": 0.0, "dy": 0.0, "r_px": 5.0, "prob": 0.70}], 1: []},
+                {0: [{"dx": dx_75, "dy": 0.0, "r_px": dx_75, "prob": 0.46}], 1: []},
+            ],
+        )
+        m_mid_rej = {m.slot: m for m in pts_mid_rej[1].mates}[0]
+        self.assertEqual(m_mid_rej.state, "lost_hold")
+        self.assertIsNone(m_mid_rej.dist_m)
+        self.assertAlmostEqual(float(m_mid_rej.xy[0]), 0.50, delta=1e-4)
+
+        pts_mid_acc = _run_case(
+            [0.0, 2.5],
+            [
+                {0: [{"dx": 0.0, "dy": 0.0, "r_px": 5.0, "prob": 0.70}], 1: []},
+                {0: [{"dx": dx_75, "dy": 0.0, "r_px": dx_75, "prob": 0.60}], 1: []},
+            ],
+        )
+        m_mid = {m.slot: m for m in pts_mid_acc[1].mates}[0]
+        self.assertEqual(m_mid.state, "live")
+        self.assertAlmostEqual(float(m_mid.dist_m), 75.0, delta=2.0)
+
+        pts_tp_rej = _run_case(
+            [0.0, 2.0],
+            [
+                {0: [{"dx": 0.0, "dy": 0.0, "r_px": 5.0, "prob": 0.70}], 1: []},
+                {0: [{"dx": dx_180, "dy": 0.0, "r_px": dx_180, "prob": 0.65}], 1: []},
+            ],
+        )
+        m_tp_rej = {m.slot: m for m in pts_tp_rej[1].mates}[0]
+        self.assertEqual(m_tp_rej.state, "lost_hold")
+        self.assertIsNone(m_tp_rej.dist_m)
+        self.assertAlmostEqual(float(m_tp_rej.xy[0]), 0.50, delta=1e-4)
 
 
 def main() -> int:

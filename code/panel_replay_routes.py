@@ -151,6 +151,8 @@ def _enrich_replay_match_roster(
         m_obj["id"] = roster["id"]
     if not m_obj.get("player_name") and roster.get("player_name"):
         m_obj["player_name"] = roster["player_name"]
+    if not m_obj.get("mode") and roster.get("mode"):
+        m_obj["mode"] = roster["mode"]
     if roster.get("legend"):
         m_obj["legend"] = roster["legend"]
     if roster.get("legend_zh"):
@@ -163,6 +165,49 @@ def _enrich_replay_match_roster(
         m_obj["teammates"] = []
     out = dict(data)
     out["match"] = m_obj
+    pg = out.get("pregame_phases")
+    if isinstance(pg, dict) and pg.get("available"):
+        pg_out = dict(pg)
+        pg_changed = False
+        roster_mode = str(roster.get("mode") or "").lower()
+        is_ranked = ("rank" in roster_mode) or ("排位" in roster_mode)
+        if is_ranked and isinstance(pg.get("phases"), list):
+            new_phases = []
+            phase_changed = False
+            for ph in pg["phases"]:
+                if isinstance(ph, dict) and (ph.get("key") == "squad_banner" or ph.get("phase") == "squad_banner"):
+                    try:
+                        dur = float(ph.get("t_end", 0.0)) - float(ph.get("t_start", 0.0))
+                    except (TypeError, ValueError):
+                        dur = 999.0
+                    if dur <= 12.0 and ph.get("label") != "小队展示":
+                        ph_copy = dict(ph)
+                        ph_copy["label"] = "小队展示"
+                        new_phases.append(ph_copy)
+                        phase_changed = True
+                        continue
+                new_phases.append(dict(ph) if isinstance(ph, dict) else ph)
+            if phase_changed:
+                pg_out["phases"] = new_phases
+                pg_changed = True
+        spread = out.get("squad_spread") if isinstance(out.get("squad_spread"), dict) else None
+        spread_hues = spread.get("slot_hues_deg") if spread is not None else None
+        slot_hues = pg.get("slot_hues_deg")
+        slot_wins = pg.get("slot_windows")
+        if (
+            not pg.get("pick_order")
+            and isinstance(slot_hues, (list, tuple)) and len(slot_hues) == 3
+            and isinstance(slot_wins, (list, tuple)) and len(slot_wins) == 3
+            and isinstance(spread_hues, (list, tuple)) and len(spread_hues) >= 2
+        ):
+            # 懒加载开局阶段模块保持冷启动纯净
+            import replay_pregame
+            bound = replay_pregame.bind_pick_order_from_hues(slot_hues, spread_hues, slot_wins, roster)
+            if bound:
+                pg_out["pick_order"] = bound
+                pg_changed = True
+        if pg_changed:
+            out["pregame_phases"] = pg_out
     return out
 
 
