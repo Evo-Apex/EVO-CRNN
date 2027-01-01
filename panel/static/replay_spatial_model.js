@@ -825,7 +825,7 @@
         var m = pt.mates[i];
         if (!m || !validXY(m.xy)) continue;
         var slot = Number.isFinite(Number(m.slot)) ? Number(m.slot) : i;
-        var st = (m.state === "knocked" || m.state === "estimated") ? m.state : "live";
+        var st = (m.state === "knocked" || m.state === "lost_hold" || m.state === "estimated") ? m.state : "live";
         var distM = (m.dist_m != null && Number.isFinite(Number(m.dist_m))) ? Number(m.dist_m) : null;
         map[slot] = {
           slot: slot,
@@ -853,9 +853,10 @@
     return { map: map, hasStructured: false };
   }
 
-  // 合并相邻插值端点的队友状态
+  // 合并相邻插值端点的队友状态 倒地高于保持高于估算高于实时
   function mergeMateState(sa, sb) {
     if (sa === "knocked" || sb === "knocked") return "knocked";
+    if (sa === "lost_hold" || sb === "lost_hold") return "lost_hold";
     if (sa === "estimated" || sb === "estimated") return "estimated";
     return "live";
   }
@@ -1007,15 +1008,60 @@
         }
       }
 
+      // 保持缺失队友并跳过已阵亡槽位
+      var deadSet = {};
+      if (rightPt && rightDt <= 1e-6) {
+        if (Array.isArray(rightPt.dead_slots)) {
+          for (var dlr = 0; dlr < rightPt.dead_slots.length; dlr++) {
+            if (Number.isFinite(Number(rightPt.dead_slots[dlr]))) deadSet[Number(rightPt.dead_slots[dlr])] = true;
+          }
+        }
+      } else {
+        if (leftPt && Array.isArray(leftPt.dead_slots)) {
+          for (var dll = 0; dll < leftPt.dead_slots.length; dll++) {
+            if (Number.isFinite(Number(leftPt.dead_slots[dll]))) deadSet[Number(leftPt.dead_slots[dll])] = true;
+          }
+        }
+        if (nearestPt && nearestPt !== leftPt && Array.isArray(nearestPt.dead_slots)) {
+          for (var dln = 0; dln < nearestPt.dead_slots.length; dln++) {
+            if (Number.isFinite(Number(nearestPt.dead_slots[dln]))) deadSet[Number(nearestPt.dead_slots[dln])] = true;
+          }
+        }
+      }
+      var presentNow = {};
+      for (var pni = 0; pni < teammateSlots.length; pni++) presentNow[teammateSlots[pni].slot] = true;
+      for (var hs = 0; hs <= 1; hs++) {
+        if (presentNow[hs] || deadSet[hs]) continue;
+        for (var hbi = lo - 1; hbi >= 0; hbi--) {
+          var hp = spreadPts[hbi];
+          if (segId != null && hp.segment_id != null && Number(hp.segment_id) !== Number(segId)) continue;
+          if (Array.isArray(hp.dead_slots) && hp.dead_slots.indexOf(hs) !== -1) break;
+          var prevM = extractPointMateMap(hp).map[hs] || null;
+          if (prevM) {
+            teammateSlots.push({
+              slot: hs,
+              xy: [prevM.xy[0], prevM.xy[1]],
+              dist_m: null,
+              state: "lost_hold",
+              source: "hold"
+            });
+            break;
+          }
+        }
+      }
+      teammateSlots.sort(function (x, y) { return x.slot - y.slot; });
+
       if (teammateSlots.length) {
         tmSource = "minimap";
       }
 
-      // 从最近扩散点提取视野外槽位并排除已定位槽位
+      // 仅过滤非保持态槽位 保留失联槽位方位提示
       var oorRef = (nearestPt && nearestDt <= 3.0) ? nearestPt : null;
       if (oorRef && Array.isArray(oorRef.oor_slots)) {
         var present = {};
-        for (var pi = 0; pi < teammateSlots.length; pi++) present[teammateSlots[pi].slot] = true;
+        for (var pi = 0; pi < teammateSlots.length; pi++) {
+          if (teammateSlots[pi].state !== "lost_hold") present[teammateSlots[pi].slot] = true;
+        }
         for (var oi = 0; oi < oorRef.oor_slots.length; oi++) {
           var oItem = oorRef.oor_slots[oi];
           if (!oItem || !Number.isFinite(Number(oItem.slot))) continue;
@@ -1054,7 +1100,9 @@
 
     if (oorSlots.length && tmSource === "fullmap" && teammateSlots.length) {
       var fullPresent = {};
-      for (var fpi = 0; fpi < teammateSlots.length; fpi++) fullPresent[teammateSlots[fpi].slot] = true;
+      for (var fpi = 0; fpi < teammateSlots.length; fpi++) {
+        if (teammateSlots[fpi].state !== "lost_hold") fullPresent[teammateSlots[fpi].slot] = true;
+      }
       oorSlots = oorSlots.filter(function (item) { return !fullPresent[item.slot]; });
     }
 
@@ -1171,8 +1219,11 @@
     }
     function filterOorSlots(oorList, matesList) {
       if (!Array.isArray(oorList) || !oorList.length) return [];
+      // 仅过滤非保持态槽位 保留失联槽位方位提示
       var present = {};
-      for (var pi = 0; pi < matesList.length; pi++) present[matesList[pi].slot] = true;
+      for (var pi = 0; pi < matesList.length; pi++) {
+        if (matesList[pi].state !== "lost_hold") present[matesList[pi].slot] = true;
+      }
       var out = [];
       for (var oi = 0; oi < oorList.length; oi++) {
         var oItem = oorList[oi];
@@ -1183,6 +1234,32 @@
         out.push({ slot: oSlot, bearing_deg: bDeg });
       }
       return out;
+    }
+    // 未观测到队友时向前回扫最近已知队友作为保持态
+    function appendMissingHoldMates(tr, fromIdx, matesList) {
+      for (var hi = 0; hi < matesList.length; hi++) {
+        if (tr.slot == null || Number(matesList[hi].slot) !== Number(tr.slot)) return matesList;
+      }
+      var trPts = tr.points;
+      for (var bk = Math.min(fromIdx, trPts.length - 1); bk >= 0; bk--) {
+        var bMap = extractPointMateMap(trPts[bk]).map;
+        var bKeys = Object.keys(bMap).map(Number).sort(function (x, y) { return x - y; });
+        var found = false;
+        for (var bki = 0; bki < bKeys.length; bki++) {
+          var bm = bMap[bKeys[bki]];
+          if (tr.slot != null && Number(bm.slot) === Number(tr.slot)) continue;
+          matesList.push({
+            slot: bm.slot,
+            xy: [bm.xy[0], bm.xy[1]],
+            dist_m: null,
+            state: "lost_hold",
+            source: "hold"
+          });
+          found = true;
+        }
+        if (found) break;
+      }
+      return matesList;
     }
     function pack(tr, xy, hdg, st, mates, oorSlots) {
       var mList = Array.isArray(mates) ? mates : [];
@@ -1207,37 +1284,56 @@
       if (curT < pts[0].t - 0.001 || curT > pts[pts.length - 1].t + 0.001) continue;
       if (pts.length === 1) {
         return Math.abs(pts[0].t - curT) <= 4.0
-          ? pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state, cloneMates(pts[0].mates), pts[0].oor_slots)
+          ? pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state, appendMissingHoldMates(tr, 0, cloneMates(pts[0].mates)), pts[0].oor_slots)
           : null;
       }
-      if (curT <= pts[0].t) return pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state, cloneMates(pts[0].mates), pts[0].oor_slots);
+      if (curT <= pts[0].t) return pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state, appendMissingHoldMates(tr, 0, cloneMates(pts[0].mates)), pts[0].oor_slots);
       var last = pts[pts.length - 1];
-      if (curT >= last.t) return pack(tr, last.xy, last.heading_deg, last.state, cloneMates(last.mates), last.oor_slots);
+      if (curT >= last.t) return pack(tr, last.xy, last.heading_deg, last.state, appendMissingHoldMates(tr, pts.length - 1, cloneMates(last.mates)), last.oor_slots);
       var lo = 0, hi = pts.length - 1;
       while (lo + 1 < hi) {
         var mid = (lo + hi) >> 1;
         if (pts[mid].t <= curT) lo = mid; else hi = mid;
       }
       var a = pts[lo], b = pts[hi];
-      if (Math.abs(curT - a.t) < 0.001) return pack(tr, a.xy, a.heading_deg, a.state, cloneMates(a.mates), a.oor_slots);
-      if (Math.abs(b.t - curT) < 0.001) return pack(tr, b.xy, b.heading_deg, b.state, cloneMates(b.mates), b.oor_slots);
+      if (Math.abs(curT - a.t) < 0.001) return pack(tr, a.xy, a.heading_deg, a.state, appendMissingHoldMates(tr, lo, cloneMates(a.mates)), a.oor_slots);
+      if (Math.abs(b.t - curT) < 0.001) return pack(tr, b.xy, b.heading_deg, b.state, appendMissingHoldMates(tr, hi, cloneMates(b.mates)), b.oor_slots);
       var span = b.t - a.t;
-      if (span <= 0 || span > 4.0) return null;
+      var leftDt = curT - a.t;
+      var rightDt = b.t - curT;
+      var mapA = extractPointMateMap(a).map;
+      var mapB = extractPointMateMap(b).map;
+      // 同轨长缺口保持上个已知姿态避免观战视角消失
+      if (span <= 0 || span > 12.0) {
+        var holdMates = [];
+        var holdKeysA = Object.keys(mapA).map(Number).sort(function (x, y) { return x - y; });
+        for (var hka = 0; hka < holdKeysA.length; hka++) {
+          var hma = mapA[holdKeysA[hka]];
+          holdMates.push({
+            slot: hma.slot,
+            xy: [hma.xy[0], hma.xy[1]],
+            dist_m: leftDt <= 2.5 ? hma.dist_m : null,
+            state: leftDt <= 2.5 ? hma.state : "lost_hold",
+            source: leftDt <= 2.5 ? hma.source : "hold"
+          });
+        }
+        appendMissingHoldMates(tr, lo, holdMates);
+        return pack(tr, a.xy, a.heading_deg, "lost_hold", holdMates, a.oor_slots);
+      }
       var u = clamp((curT - a.t) / span, 0, 1);
       var hdg = a.heading_deg;
       if (a.heading_deg != null && b.heading_deg != null) {
         hdg = (a.heading_deg + ((((b.heading_deg - a.heading_deg + 540) % 360) - 180) * u) + 360) % 360;
       }
-      var mapA = extractPointMateMap(a).map;
-      var mapB = extractPointMateMap(b).map;
+      var poseState = (a.state === "lost_hold" || b.state === "lost_hold")
+        ? "lost_hold"
+        : ((span > 4.0 || a.state === "estimated" || b.state === "estimated") ? "estimated" : a.state);
       var slotSet = {};
       var keysA = Object.keys(mapA);
       var keysB = Object.keys(mapB);
       for (var ka = 0; ka < keysA.length; ka++) slotSet[keysA[ka]] = true;
       for (var kb = 0; kb < keysB.length; kb++) slotSet[keysB[kb]] = true;
       var sortedSlots = Object.keys(slotSet).map(Number).sort(function (x, y) { return x - y; });
-      var leftDt = curT - a.t;
-      var rightDt = b.t - curT;
       var interpMates = [];
       for (var si = 0; si < sortedSlots.length; si++) {
         var s = sortedSlots[si];
@@ -1247,21 +1343,33 @@
           var dInterp = (ma.dist_m != null && mb.dist_m != null)
             ? (ma.dist_m + (mb.dist_m - ma.dist_m) * u)
             : (u <= 0.5 ? ma.dist_m : mb.dist_m);
+          var mState = mergeMateState(ma.state, mb.state);
+          if (span > 4.0 && mState === "live") mState = "estimated";
           interpMates.push({
             slot: s,
             xy: [ma.xy[0] + (mb.xy[0] - ma.xy[0]) * u, ma.xy[1] + (mb.xy[1] - ma.xy[1]) * u],
             dist_m: dInterp,
-            state: mergeMateState(ma.state, mb.state),
+            state: mState,
             source: u <= 0.5 ? ma.source : mb.source
           });
-        } else if (ma && leftDt <= 2.5) {
-          interpMates.push({
-            slot: s,
-            xy: [ma.xy[0], ma.xy[1]],
-            dist_m: ma.dist_m,
-            state: ma.state,
-            source: ma.source
-          });
+        } else if (ma) {
+          if (leftDt <= 2.5) {
+            interpMates.push({
+              slot: s,
+              xy: [ma.xy[0], ma.xy[1]],
+              dist_m: ma.dist_m,
+              state: ma.state,
+              source: ma.source
+            });
+          } else {
+            interpMates.push({
+              slot: s,
+              xy: [ma.xy[0], ma.xy[1]],
+              dist_m: null,
+              state: "lost_hold",
+              source: "hold"
+            });
+          }
         } else if (mb && rightDt <= 2.5) {
           interpMates.push({
             slot: s,
@@ -1272,8 +1380,9 @@
           });
         }
       }
+      appendMissingHoldMates(tr, lo, interpMates);
       var oorSrc = u <= 0.5 ? a.oor_slots : b.oor_slots;
-      return pack(tr, [a.xy[0] + (b.xy[0] - a.xy[0]) * u, a.xy[1] + (b.xy[1] - a.xy[1]) * u], hdg, a.state, interpMates, oorSrc);
+      return pack(tr, [a.xy[0] + (b.xy[0] - a.xy[0]) * u, a.xy[1] + (b.xy[1] - a.xy[1]) * u], hdg, poseState, interpMates, oorSrc);
     }
     return null;
   }
