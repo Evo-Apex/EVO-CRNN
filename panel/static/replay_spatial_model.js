@@ -632,23 +632,41 @@
       }
     }
 
-    // 解析观战轨迹 并与本人轨迹及交火区严格隔离
+    // 解析观战轨迹 保留槽位与反哺队友位置 并与本人轨迹严格隔离
     var spectateChains = [];
     for (var sti = 0; sti < rawSpectate.length; sti++) {
       var st = rawSpectate[sti];
       if (!st || !Array.isArray(st.points) || !st.points.length) continue;
+      var stSlot = (st.slot != null && Number.isFinite(Number(st.slot))) ? Number(st.slot) : null;
       var sPts = [];
       for (var spj = 0; spj < st.points.length; spj++) {
         var spt = st.points[spj];
         if (!spt || !validXY(spt.xy)) continue;
         var sT = Number(spt.t);
         if (!Number.isFinite(sT)) continue;
+        var sMateInfo = extractPointMateMap(spt);
+        var sMates = [];
+        var sMateKeys = Object.keys(sMateInfo.map).map(Number).sort(function (x, y) { return x - y; });
+        for (var smk = 0; smk < sMateKeys.length; smk++) {
+          sMates.push(sMateInfo.map[sMateKeys[smk]]);
+        }
+        var sOorSlots = [];
+        if (Array.isArray(spt.oor_slots)) {
+          for (var sok = 0; sok < spt.oor_slots.length; sok++) {
+            var sOor = spt.oor_slots[sok];
+            if (!sOor || !Number.isFinite(Number(sOor.slot))) continue;
+            var sBearing = (sOor.bearing_deg != null && Number.isFinite(Number(sOor.bearing_deg))) ? Number(sOor.bearing_deg) : null;
+            sOorSlots.push({ slot: Number(sOor.slot), bearing_deg: sBearing });
+          }
+        }
         sPts.push({
           t: sT,
           xy: [Number(spt.xy[0]), Number(spt.xy[1])],
           state: spt.state || "spectate",
           heading_deg: spt.heading_deg != null && Number.isFinite(Number(spt.heading_deg)) ? Number(spt.heading_deg) : null,
-          conf: spt.conf != null && Number.isFinite(Number(spt.conf)) ? Number(spt.conf) : null
+          conf: spt.conf != null && Number.isFinite(Number(spt.conf)) ? Number(spt.conf) : null,
+          mates: sMates,
+          oor_slots: sOorSlots
         });
       }
       if (!sPts.length) continue;
@@ -657,6 +675,7 @@
       var stEnd = Number.isFinite(Number(st.t_end)) ? Number(st.t_end) : sPts[sPts.length - 1].t;
       spectateChains.push({
         track_id: st.track_id != null ? st.track_id : ("spec-" + sti),
+        slot: stSlot,
         t_start: stStart,
         t_end: Math.max(stStart, stEnd),
         legend: st.legend || "",
@@ -1129,13 +1148,56 @@
     return pack(curZone, nxtR ? { cx: nxtR.cx, cy: nxtR.cy, r: nxtR.r } : null, curZone, null);
   }
 
-  // 按时间查询观战队友姿态 仅在同一段观战轨迹内插值 严禁跨轨迹连接
+  // 按时间查询观战队友姿态 同步插值反哺队友位置并排除视野外重复槽位
   function findSpectatePoseAt(sp, t) {
     if (!sp || !Array.isArray(sp.spectateChains) || !sp.spectateChains.length) return null;
     var curT = Number(t);
     if (!Number.isFinite(curT)) return null;
-    function pack(tr, xy, hdg, st) {
-      return { t: curT, xy: [xy[0], xy[1]], heading_deg: hdg, legend: tr.legend, legend_zh: tr.legend_zh, track_id: tr.track_id, state: st || "spectate" };
+    function cloneMates(list) {
+      if (!Array.isArray(list) || !list.length) return [];
+      var out = [];
+      for (var mi = 0; mi < list.length; mi++) {
+        var m = list[mi];
+        if (!m || !validXY(m.xy)) continue;
+        out.push({
+          slot: m.slot,
+          xy: [m.xy[0], m.xy[1]],
+          dist_m: m.dist_m != null && Number.isFinite(Number(m.dist_m)) ? Number(m.dist_m) : null,
+          state: m.state || "live",
+          source: m.source || "minimap"
+        });
+      }
+      return out;
+    }
+    function filterOorSlots(oorList, matesList) {
+      if (!Array.isArray(oorList) || !oorList.length) return [];
+      var present = {};
+      for (var pi = 0; pi < matesList.length; pi++) present[matesList[pi].slot] = true;
+      var out = [];
+      for (var oi = 0; oi < oorList.length; oi++) {
+        var oItem = oorList[oi];
+        if (!oItem || !Number.isFinite(Number(oItem.slot))) continue;
+        var oSlot = Number(oItem.slot);
+        if (present[oSlot]) continue;
+        var bDeg = (oItem.bearing_deg != null && Number.isFinite(Number(oItem.bearing_deg))) ? Number(oItem.bearing_deg) : null;
+        out.push({ slot: oSlot, bearing_deg: bDeg });
+      }
+      return out;
+    }
+    function pack(tr, xy, hdg, st, mates, oorSlots) {
+      var mList = Array.isArray(mates) ? mates : [];
+      return {
+        t: curT,
+        slot: tr.slot != null ? tr.slot : null,
+        xy: [xy[0], xy[1]],
+        heading_deg: hdg,
+        legend: tr.legend,
+        legend_zh: tr.legend_zh,
+        track_id: tr.track_id,
+        state: st || "spectate",
+        mates: mList,
+        oor_slots: filterOorSlots(oorSlots, mList)
+      };
     }
     for (var i = 0; i < sp.spectateChains.length; i++) {
       var tr = sp.spectateChains[i];
@@ -1143,18 +1205,22 @@
       if (curT < tr.t_start - 0.001 || curT > tr.t_end + 0.001) continue;
       var pts = tr.points;
       if (curT < pts[0].t - 0.001 || curT > pts[pts.length - 1].t + 0.001) continue;
-      if (pts.length === 1) return Math.abs(pts[0].t - curT) <= 4.0 ? pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state) : null;
-      if (curT <= pts[0].t) return pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state);
+      if (pts.length === 1) {
+        return Math.abs(pts[0].t - curT) <= 4.0
+          ? pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state, cloneMates(pts[0].mates), pts[0].oor_slots)
+          : null;
+      }
+      if (curT <= pts[0].t) return pack(tr, pts[0].xy, pts[0].heading_deg, pts[0].state, cloneMates(pts[0].mates), pts[0].oor_slots);
       var last = pts[pts.length - 1];
-      if (curT >= last.t) return pack(tr, last.xy, last.heading_deg, last.state);
+      if (curT >= last.t) return pack(tr, last.xy, last.heading_deg, last.state, cloneMates(last.mates), last.oor_slots);
       var lo = 0, hi = pts.length - 1;
       while (lo + 1 < hi) {
         var mid = (lo + hi) >> 1;
         if (pts[mid].t <= curT) lo = mid; else hi = mid;
       }
       var a = pts[lo], b = pts[hi];
-      if (Math.abs(curT - a.t) < 0.001) return pack(tr, a.xy, a.heading_deg, a.state);
-      if (Math.abs(b.t - curT) < 0.001) return pack(tr, b.xy, b.heading_deg, b.state);
+      if (Math.abs(curT - a.t) < 0.001) return pack(tr, a.xy, a.heading_deg, a.state, cloneMates(a.mates), a.oor_slots);
+      if (Math.abs(b.t - curT) < 0.001) return pack(tr, b.xy, b.heading_deg, b.state, cloneMates(b.mates), b.oor_slots);
       var span = b.t - a.t;
       if (span <= 0 || span > 4.0) return null;
       var u = clamp((curT - a.t) / span, 0, 1);
@@ -1162,7 +1228,52 @@
       if (a.heading_deg != null && b.heading_deg != null) {
         hdg = (a.heading_deg + ((((b.heading_deg - a.heading_deg + 540) % 360) - 180) * u) + 360) % 360;
       }
-      return pack(tr, [a.xy[0] + (b.xy[0] - a.xy[0]) * u, a.xy[1] + (b.xy[1] - a.xy[1]) * u], hdg, a.state);
+      var mapA = extractPointMateMap(a).map;
+      var mapB = extractPointMateMap(b).map;
+      var slotSet = {};
+      var keysA = Object.keys(mapA);
+      var keysB = Object.keys(mapB);
+      for (var ka = 0; ka < keysA.length; ka++) slotSet[keysA[ka]] = true;
+      for (var kb = 0; kb < keysB.length; kb++) slotSet[keysB[kb]] = true;
+      var sortedSlots = Object.keys(slotSet).map(Number).sort(function (x, y) { return x - y; });
+      var leftDt = curT - a.t;
+      var rightDt = b.t - curT;
+      var interpMates = [];
+      for (var si = 0; si < sortedSlots.length; si++) {
+        var s = sortedSlots[si];
+        var ma = mapA[s] || null;
+        var mb = mapB[s] || null;
+        if (ma && mb) {
+          var dInterp = (ma.dist_m != null && mb.dist_m != null)
+            ? (ma.dist_m + (mb.dist_m - ma.dist_m) * u)
+            : (u <= 0.5 ? ma.dist_m : mb.dist_m);
+          interpMates.push({
+            slot: s,
+            xy: [ma.xy[0] + (mb.xy[0] - ma.xy[0]) * u, ma.xy[1] + (mb.xy[1] - ma.xy[1]) * u],
+            dist_m: dInterp,
+            state: mergeMateState(ma.state, mb.state),
+            source: u <= 0.5 ? ma.source : mb.source
+          });
+        } else if (ma && leftDt <= 2.5) {
+          interpMates.push({
+            slot: s,
+            xy: [ma.xy[0], ma.xy[1]],
+            dist_m: ma.dist_m,
+            state: ma.state,
+            source: ma.source
+          });
+        } else if (mb && rightDt <= 2.5) {
+          interpMates.push({
+            slot: s,
+            xy: [mb.xy[0], mb.xy[1]],
+            dist_m: mb.dist_m,
+            state: mb.state,
+            source: mb.source
+          });
+        }
+      }
+      var oorSrc = u <= 0.5 ? a.oor_slots : b.oor_slots;
+      return pack(tr, [a.xy[0] + (b.xy[0] - a.xy[0]) * u, a.xy[1] + (b.xy[1] - a.xy[1]) * u], hdg, a.state, interpMates, oorSrc);
     }
     return null;
   }

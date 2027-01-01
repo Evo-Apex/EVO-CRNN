@@ -440,7 +440,54 @@
         }
       }
 
-      // 观战队友轨迹 紫虚线绘制并与本人轨迹严格隔离
+      // 按槽位解析队友元数据与双主题配色 供观战轨迹与实体渲染复用
+      var matchMeta = (state.replay && state.replay.match) || {};
+      var tmMetaList = Array.isArray(matchMeta.teammates) ? matchMeta.teammates : [];
+      var tmLegendsZh = Array.isArray(matchMeta.teammates_legend_zh) ? matchMeta.teammates_legend_zh : [];
+      var tmLegendsEn = Array.isArray(matchMeta.teammates_legend) ? matchMeta.teammates_legend : [];
+      var tmPalette = [
+        {
+          fill: "#38BDF8",
+          rgb: "56, 189, 248",
+          stroke: isLight ? "#0284C7" : "#0B0E14",
+          line: isLight ? "rgba(2, 132, 199, 0.58)" : "rgba(56, 189, 248, 0.55)",
+          halo: isLight ? "rgba(2, 132, 199, 0.22)" : "rgba(56, 189, 248, 0.25)",
+          pill: isLight ? "#0369A1" : "#7DD3FC"
+        },
+        {
+          fill: "#F59E0B",
+          rgb: "245, 158, 11",
+          stroke: isLight ? "#D97706" : "#0B0E14",
+          line: isLight ? "rgba(217, 119, 6, 0.58)" : "rgba(245, 158, 11, 0.55)",
+          halo: isLight ? "rgba(217, 119, 6, 0.22)" : "rgba(245, 158, 11, 0.25)",
+          pill: isLight ? "#B45309" : "#FCD34D"
+        }
+      ];
+      function slotMeta(slotIdx) {
+        var s = Number.isFinite(Number(slotIdx)) ? Number(slotIdx) : 0;
+        var entry = null;
+        for (var mi = 0; mi < tmMetaList.length; mi++) {
+          var cand = tmMetaList[mi];
+          if (cand && Number.isFinite(Number(cand.slot)) && Number(cand.slot) === s + 1) {
+            entry = cand;
+            break;
+          }
+        }
+        if (!entry && s >= 0 && s < tmMetaList.length && tmMetaList[s]) {
+          entry = tmMetaList[s];
+        }
+        var legendZh = (entry && entry.legend_zh) ? String(entry.legend_zh) : (tmLegendsZh[s] ? String(tmLegendsZh[s]) : "");
+        var legendRaw = (entry && (entry.legend_zh || entry.legend)) ? String(entry.legend_zh || entry.legend) : (tmLegendsZh[s] || tmLegendsEn[s] || "");
+        var name = (entry && entry.name) ? String(entry.name) : "";
+        return {
+          legendZh: legendZh,
+          legendRaw: legendRaw,
+          name: name,
+          label: legendZh || ("队友 #" + (s + 1))
+        };
+      }
+
+      // 观战队友轨迹 按槽位配色或默认紫虚线与本人轨迹隔离
       if (sp.spectateChains && sp.spectateChains.length) {
         for (var sci = 0; sci < sp.spectateChains.length; sci++) {
           var sch = sp.spectateChains[sci];
@@ -448,9 +495,15 @@
           if (!isActTrack && state.mode !== "full") continue;
           if (!sch.points.length) continue;
           ctx.save();
-          ctx.strokeStyle = "#A78BFA";
-          ctx.globalAlpha = isActTrack ? 0.72 : 0.30;
-          ctx.lineWidth = isActTrack ? 2.2 : 1.5;
+          if (sch.slot != null) {
+            ctx.strokeStyle = tmPalette[Math.abs(sch.slot) % tmPalette.length].fill;
+            ctx.globalAlpha = isActTrack ? 0.78 : 0.30;
+            ctx.lineWidth = isActTrack ? 2.3 : 1.5;
+          } else {
+            ctx.strokeStyle = "#A78BFA";
+            ctx.globalAlpha = isActTrack ? 0.72 : 0.30;
+            ctx.lineWidth = isActTrack ? 2.2 : 1.5;
+          }
           ctx.lineJoin = "round";
           ctx.lineCap = "round";
           ctx.setLineDash([6, 4]);
@@ -529,51 +582,7 @@
         ctx.restore();
       }
 
-      // 按槽位解析队友元数据与双主题配色
       var entities = [];
-      var matchMeta = (state.replay && state.replay.match) || {};
-      var tmMetaList = Array.isArray(matchMeta.teammates) ? matchMeta.teammates : [];
-      var tmLegendsZh = Array.isArray(matchMeta.teammates_legend_zh) ? matchMeta.teammates_legend_zh : [];
-      var tmLegendsEn = Array.isArray(matchMeta.teammates_legend) ? matchMeta.teammates_legend : [];
-      var tmPalette = [
-        {
-          fill: "#38BDF8",
-          stroke: isLight ? "#0284C7" : "#0B0E14",
-          line: isLight ? "rgba(2, 132, 199, 0.58)" : "rgba(56, 189, 248, 0.55)",
-          halo: isLight ? "rgba(2, 132, 199, 0.22)" : "rgba(56, 189, 248, 0.25)",
-          pill: isLight ? "#0369A1" : "#7DD3FC"
-        },
-        {
-          fill: "#F59E0B",
-          stroke: isLight ? "#D97706" : "#0B0E14",
-          line: isLight ? "rgba(217, 119, 6, 0.58)" : "rgba(245, 158, 11, 0.55)",
-          halo: isLight ? "rgba(217, 119, 6, 0.22)" : "rgba(245, 158, 11, 0.25)",
-          pill: isLight ? "#B45309" : "#FCD34D"
-        }
-      ];
-      function slotMeta(slotIdx) {
-        var s = Number.isFinite(Number(slotIdx)) ? Number(slotIdx) : 0;
-        var entry = null;
-        for (var mi = 0; mi < tmMetaList.length; mi++) {
-          var cand = tmMetaList[mi];
-          if (cand && Number.isFinite(Number(cand.slot)) && Number(cand.slot) === s + 1) {
-            entry = cand;
-            break;
-          }
-        }
-        if (!entry && s >= 0 && s < tmMetaList.length && tmMetaList[s]) {
-          entry = tmMetaList[s];
-        }
-        var legendZh = (entry && entry.legend_zh) ? String(entry.legend_zh) : (tmLegendsZh[s] ? String(tmLegendsZh[s]) : "");
-        var legendRaw = (entry && (entry.legend_zh || entry.legend)) ? String(entry.legend_zh || entry.legend) : (tmLegendsZh[s] || tmLegendsEn[s] || "");
-        var name = (entry && entry.name) ? String(entry.name) : "";
-        return {
-          legendZh: legendZh,
-          legendRaw: legendRaw,
-          name: name,
-          label: legendZh || ("队友 #" + (s + 1))
-        };
-      }
       var playerLegendRaw = matchMeta.legend_zh || matchMeta.legend || matchMeta.legend_en ||
         (state.replay && state.replay.model_meta && state.replay.model_meta.legend) || "";
 
@@ -775,50 +784,210 @@
         ctx.fill();
         ctx.stroke();
       }
+      var specOtherMates = [];
       if (spectatePose && spectatePose.xy) {
         var spp = worldToScreen(spectatePose.xy[0], spectatePose.xy[1], cssSize);
         var spHovered = state.hoverKey === "spectate";
-        var spRad = spHovered ? 8.5 : 6.8;
-        if (spectatePose.heading_deg != null) {
-          // 使用紫色径向渐变视野锥替代生硬朝向短棍
-          var spRadAngle = ((spectatePose.heading_deg - 90) * Math.PI) / 180;
-          var spConeSpread = (26 * Math.PI) / 180;
-          var spConeLen = 28;
-          var spGrad = ctx.createRadialGradient(spp[0], spp[1], 2, spp[0], spp[1], spConeLen);
-          spGrad.addColorStop(0, "rgba(167, 139, 250, 0.40)");
-          spGrad.addColorStop(1, "rgba(167, 139, 250, 0.0)");
-          ctx.fillStyle = spGrad;
+        if (spectatePose.slot != null) {
+          var spSlotNum = Number(spectatePose.slot);
+          var spPal = tmPalette[Math.abs(spSlotNum) % tmPalette.length];
+          var spMeta = slotMeta(spSlotNum);
+          var rawSpMates = Array.isArray(spectatePose.mates) ? spectatePose.mates : [];
+          for (var smIdx = 0; smIdx < rawSpMates.length; smIdx++) {
+            var smRaw = rawSpMates[smIdx];
+            if (!smRaw || !validXY(smRaw.xy)) continue;
+            var omSlot = Number.isFinite(Number(smRaw.slot)) ? Number(smRaw.slot) : 0;
+            if (omSlot === spSlotNum) continue;
+            var omxy = [Number(smRaw.xy[0]), Number(smRaw.xy[1])];
+            specOtherMates.push({
+              slot: omSlot,
+              xy: omxy,
+              px: worldToScreen(omxy[0], omxy[1], cssSize),
+              dist_m: (smRaw.dist_m != null && Number.isFinite(Number(smRaw.dist_m))) ? Number(smRaw.dist_m) : null,
+              state: smRaw.state || "live",
+              source: smRaw.source || "dart160_spectate",
+              color: tmPalette[Math.abs(omSlot) % tmPalette.length],
+              meta: slotMeta(omSlot)
+            });
+          }
+
+          // 绘制观战队友与存活队友连线及中点距离标签
+          if (specOtherMates.length) {
+            ctx.save();
+            ctx.setLineDash([]);
+            ctx.lineWidth = 1.75;
+            ctx.strokeStyle = spPal.line;
+            for (var omLi = 0; omLi < specOtherMates.length; omLi++) {
+              var omLine = specOtherMates[omLi];
+              ctx.beginPath();
+              ctx.moveTo(spp[0], spp[1]);
+              ctx.lineTo(omLine.px[0], omLine.px[1]);
+              ctx.stroke();
+              var omScreenLen = Math.hypot(omLine.px[0] - spp[0], omLine.px[1] - spp[1]);
+              if (sp.mapSpanMeters && omScreenLen >= 34) {
+                var omDM = Math.round(Math.hypot(omLine.xy[0] - spectatePose.xy[0], omLine.xy[1] - spectatePose.xy[1]) * sp.mapSpanMeters);
+                var omMidX = (spp[0] + omLine.px[0]) * 0.5;
+                var omMidY = (spp[1] + omLine.px[1]) * 0.5;
+                ctx.font = '600 9.5px "Chakra Petch", sans-serif';
+                var omTxt = omDM + "m";
+                var omTw = ctx.measureText(omTxt).width;
+                ctx.fillStyle = isLight ? "rgba(255,255,255,0.84)" : "rgba(11,14,20,0.78)";
+                ctx.fillRect(omMidX - omTw * 0.5 - 3, omMidY - 6.5, omTw + 6, 12);
+                ctx.fillStyle = omLine.color.pill;
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(omTxt, omMidX, omMidY);
+                ctx.textAlign = "start";
+                ctx.textBaseline = "alphabetic";
+              }
+            }
+            ctx.restore();
+          }
+
+          // 绘制反哺定位的存活队友实心圆点与状态环
+          for (var omDi = 0; omDi < specOtherMates.length; omDi++) {
+            var om = specOtherMates[omDi];
+            var omKey = "spec-tm-" + om.slot;
+            var omHovered = state.hoverKey === omKey;
+            var omRad = omHovered ? 6.6 : 4.8;
+            var omDistVal = sp.mapSpanMeters
+              ? Math.round(Math.hypot(om.xy[0] - spectatePose.xy[0], om.xy[1] - spectatePose.xy[1]) * sp.mapSpanMeters)
+              : (om.dist_m != null ? Math.round(om.dist_m) : null);
+            var distTxt = (omDistVal != null && Number.isFinite(omDistVal)) ? (" · 距观战视角 " + omDistVal + "m") : "";
+            entities.push({
+              key: omKey,
+              kind: "teammate",
+              x: om.px[0],
+              y: om.px[1],
+              hitR: 16,
+              legendRaw: om.meta.legendRaw,
+              title: om.meta.label,
+              sub: (om.meta.name ? om.meta.name + " · " : "") +
+                (om.state === "knocked" ? "倒地位置" : (om.state === "estimated" ? "短时估算" : "观战反哺定位")) +
+                distTxt
+            });
+            ctx.save();
+            if (omHovered) {
+              ctx.beginPath();
+              ctx.arc(om.px[0], om.px[1], 11, 0, Math.PI * 2);
+              ctx.fillStyle = om.color.halo;
+              ctx.fill();
+            }
+            if (om.state === "knocked") {
+              ctx.beginPath();
+              ctx.arc(om.px[0], om.px[1], omRad + 3.2, 0, Math.PI * 2);
+              ctx.strokeStyle = "#F87171";
+              ctx.lineWidth = 1.8;
+              ctx.stroke();
+            } else if (om.state === "estimated") {
+              ctx.globalAlpha = 0.68;
+              ctx.beginPath();
+              ctx.arc(om.px[0], om.px[1], omRad + 2.8, 0, Math.PI * 2);
+              ctx.strokeStyle = om.color.fill;
+              ctx.lineWidth = 1.3;
+              ctx.setLineDash([2.5, 2.5]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+            ctx.fillStyle = om.color.fill;
+            ctx.strokeStyle = om.color.stroke;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(om.px[0], om.px[1], omRad, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // 绘制观战队友槽位色视野锥与实心视角外环
+          var spRad = spHovered ? 7.6 : 6.0;
+          if (spectatePose.heading_deg != null) {
+            var spRadAngleA = ((spectatePose.heading_deg - 90) * Math.PI) / 180;
+            var spConeSpreadA = (26 * Math.PI) / 180;
+            var spConeLenA = 28;
+            var spGradA = ctx.createRadialGradient(spp[0], spp[1], 2, spp[0], spp[1], spConeLenA);
+            spGradA.addColorStop(0, "rgba(" + spPal.rgb + ", 0.44)");
+            spGradA.addColorStop(1, "rgba(" + spPal.rgb + ", 0.0)");
+            ctx.fillStyle = spGradA;
+            ctx.beginPath();
+            ctx.moveTo(spp[0], spp[1]);
+            ctx.arc(spp[0], spp[1], spConeLenA, spRadAngleA - spConeSpreadA, spRadAngleA + spConeSpreadA);
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.save();
+          if (spHovered) {
+            ctx.beginPath();
+            ctx.arc(spp[0], spp[1], spRad + 6, 0, Math.PI * 2);
+            ctx.fillStyle = spPal.halo;
+            ctx.fill();
+          }
+          ctx.fillStyle = spPal.fill;
+          ctx.strokeStyle = spPal.stroke;
+          ctx.lineWidth = 1.8;
           ctx.beginPath();
-          ctx.moveTo(spp[0], spp[1]);
-          ctx.arc(spp[0], spp[1], spConeLen, spRadAngle - spConeSpread, spRadAngle + spConeSpread);
-          ctx.closePath();
+          ctx.arc(spp[0], spp[1], spRad, 0, Math.PI * 2);
           ctx.fill();
-        }
-        ctx.save();
-        if (spHovered) {
+          ctx.stroke();
+          ctx.strokeStyle = isLight ? "#17191E" : "#FFFFFF";
+          ctx.lineWidth = 1.6;
           ctx.beginPath();
-          ctx.arc(spp[0], spp[1], spRad + 5, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(167, 139, 250, 0.24)";
+          ctx.arc(spp[0], spp[1], spRad + 2.8, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+          entities.unshift({
+            key: "spectate",
+            kind: "teammate",
+            x: spp[0],
+            y: spp[1],
+            hitR: 18,
+            legendRaw: spMeta.legendRaw || spectatePose.legend_zh || spectatePose.legend || "",
+            title: "观战视角 · " + spMeta.label,
+            sub: (spMeta.name ? spMeta.name + " · " : "") + "当前观战视角" + (spectatePose.heading_deg != null ? " · " + Math.round(spectatePose.heading_deg) + "°" : "")
+          });
+        } else {
+          var spRadB = spHovered ? 8.5 : 6.8;
+          if (spectatePose.heading_deg != null) {
+            // 使用紫色径向渐变视野锥替代生硬朝向短棍
+            var spRadAngle = ((spectatePose.heading_deg - 90) * Math.PI) / 180;
+            var spConeSpread = (26 * Math.PI) / 180;
+            var spConeLen = 28;
+            var spGrad = ctx.createRadialGradient(spp[0], spp[1], 2, spp[0], spp[1], spConeLen);
+            spGrad.addColorStop(0, "rgba(167, 139, 250, 0.40)");
+            spGrad.addColorStop(1, "rgba(167, 139, 250, 0.0)");
+            ctx.fillStyle = spGrad;
+            ctx.beginPath();
+            ctx.moveTo(spp[0], spp[1]);
+            ctx.arc(spp[0], spp[1], spConeLen, spRadAngle - spConeSpread, spRadAngle + spConeSpread);
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.save();
+          if (spHovered) {
+            ctx.beginPath();
+            ctx.arc(spp[0], spp[1], spRadB + 5, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(167, 139, 250, 0.24)";
+            ctx.fill();
+          }
+          ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.9)" : "rgba(11, 14, 20, 0.9)";
+          ctx.strokeStyle = "#A78BFA";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(spp[0], spp[1], spRadB, 0, Math.PI * 2);
           ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+          entities.unshift({
+            key: "spectate",
+            kind: "teammate",
+            x: spp[0],
+            y: spp[1],
+            hitR: 18,
+            legendRaw: spectatePose.legend_zh || spectatePose.legend || "",
+            title: "观战视角（" + (spectatePose.legend_zh || "队友") + "）",
+            sub: "阵亡观战队友轨迹" + (spectatePose.heading_deg != null ? " · " + Math.round(spectatePose.heading_deg) + "°" : "")
+          });
         }
-        ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.9)" : "rgba(11, 14, 20, 0.9)";
-        ctx.strokeStyle = "#A78BFA";
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(spp[0], spp[1], spRad, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-        entities.unshift({
-          key: "spectate",
-          kind: "teammate",
-          x: spp[0],
-          y: spp[1],
-          hitR: 18,
-          legendRaw: spectatePose.legend_zh || spectatePose.legend || "",
-          title: "观战视角（" + (spectatePose.legend_zh || "队友") + "）",
-          sub: "阵亡观战队友轨迹" + (spectatePose.heading_deg != null ? " · " + Math.round(spectatePose.heading_deg) + "°" : "")
-        });
       }
       state.hoverEntities = entities;
       updateHoverCard(cssSize);
@@ -889,13 +1058,9 @@
         var evalZone = rings.activeZone || null;
         var evalRound = rings.activeRound != null ? rings.activeRound : (evalZone && evalZone.round != null ? evalZone.round : null);
         if (spectatePose) {
-          var spLegTxt = escapeHtml(spectatePose.legend_zh || "队友");
+          var spLegFallback = spectatePose.slot != null ? slotMeta(spectatePose.slot).label : "队友";
+          var spLegTxt = escapeHtml(spectatePose.legend_zh || spLegFallback);
           blParts.push('<span class="rmap-bl-spectate">观战视角（' + spLegTxt + "）</span>");
-          if (ringClk) {
-            blParts.push("<span>R" + escapeHtml(ringClk.round) + " · " + escapeHtml(ringClk.ring_clock) + (ringClk.closing ? " 缩圈中" : "") + "</span>");
-          } else if (pose && pose.ring_phase != null) {
-            blParts.push("<span>R" + escapeHtml(pose.ring_phase) + (pose.ring_clock ? " · " + escapeHtml(pose.ring_clock) : "") + "</span>");
-          }
           if (spectatePose.xy && evalZone && Number.isFinite(evalZone.r)) {
             var spEdgeNorm = evalZone.r - Math.hypot(spectatePose.xy[0] - evalZone.cx, spectatePose.xy[1] - evalZone.cy);
             var spPrefix = evalRound != null ? ("R" + evalRound + " ") : "";
@@ -910,13 +1075,38 @@
                 : '<span class="rmap-bl-out">' + spPrefix + "圈外</span>");
             }
           }
+          if (spectatePose.slot != null) {
+            if (specOtherMates.length > 0) {
+              for (var blSmIdx = 0; blSmIdx < specOtherMates.length; blSmIdx++) {
+                var blSm = specOtherMates[blSmIdx];
+                var blSmDistM = null;
+                if (spectatePose.xy && sp.mapSpanMeters) {
+                  blSmDistM = Math.round(Math.hypot(blSm.xy[0] - spectatePose.xy[0], blSm.xy[1] - spectatePose.xy[1]) * sp.mapSpanMeters);
+                } else if (blSm.dist_m != null && Number.isFinite(blSm.dist_m)) {
+                  blSmDistM = Math.round(blSm.dist_m);
+                }
+                if (blSmDistM != null && Number.isFinite(blSmDistM)) {
+                  blParts.push("<span>" + escapeHtml(blSm.meta.label) + " " + blSmDistM + "m</span>");
+                }
+              }
+            } else if (Array.isArray(spectatePose.oor_slots) && spectatePose.oor_slots.length) {
+              var spOorLim = Math.min(2, spectatePose.oor_slots.length);
+              for (var blOorIdx = 0; blOorIdx < spOorLim; blOorIdx++) {
+                var blOor = spectatePose.oor_slots[blOorIdx];
+                if (Number(blOor.slot) === Number(spectatePose.slot)) continue;
+                var blOorMeta = slotMeta(blOor.slot);
+                if (blOor.bearing_deg != null && Number.isFinite(Number(blOor.bearing_deg))) {
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blOorMeta.label) + "在" + compassDir(Number(blOor.bearing_deg)) + "方向 · 视野外</span>");
+                } else {
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blOorMeta.label) + "在视野外</span>");
+                }
+              }
+            }
+          }
           if (spectatePose.heading_deg != null) {
             blParts.push("<span>朝向 " + Math.round(spectatePose.heading_deg) + "° " + compassDir(spectatePose.heading_deg) + "</span>");
           }
         } else {
-          if (ringClk) {
-            blParts.push("<span>R" + escapeHtml(ringClk.round) + " · " + escapeHtml(ringClk.ring_clock) + (ringClk.closing ? " 缩圈中" : "") + "</span>");
-          }
           if (pose) {
             // 仅在真正复活过或观战间隔时显示阶段提示 避免普通局全程写开局阶段
             if (pose.segment_id > 0) {
