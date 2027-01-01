@@ -4,6 +4,55 @@
 
 ---
 
+## [v2.4-teammate-dart160-v2] — 2027-01-01
+
+> **演进背景**：自 `v2.3-slim`（`62b46b7`）起，仓库在不修改 OCR 模型权重与既有 13 项 `.onnx.meta.json` 契约的前提下，补充了两套零 PyTorch 队友定位推理模块（有底图 v1 与无底图 v2）、全队 3 人护甲与三态识别、动态伤害右斜边定位以及多模式 HUD 防护，包版本升级至 `2.4.0`。
+
+### 1. 无底图 `160×160` 队友燕尾标检测器 v2（`replay/teammate_dart160.py`、`model/teammate_dart160.py`、`tests/test_replay_teammate_dart160.py`）
+
+- **架构与零 PyTorch 部署规格**：采用双槽置换等变网络 `S2SplitPermNet160`（`anti_saddle_init` 初始化防双槽坍缩，部署态在双精度下将 RepVGG 与共享批归一化解析折叠为纯直筒 `Conv + ReLU + AvgPool + Resize + Add`，无 `BatchNormalization / Slice / Concat`），部署参数 **17,775**；ONNX 体积 **`39,773 B`（38.84 KB）FP16w32** / **`74,125 B`（72.39 KB）FP32**。
+- **推理与前端工程**：输入为旋转不变 6 通道 `160×160` 圆锥色相查询张量（`dm=0.50`、`orth_pen=0.75`、`off_scale=5.0`、`alpha_shape=0.25`、`interior_half_px=66.0`），基于纯 OpenCV SIMD 预分配线程本地工作区实现 `0.18 ms` 预处理；Python 3.14 `cv2.dnn` 实测端到端 **单核 1T `1.01 ms` / 多核 20T `0.665 ms`**；内置多画幅 `crop_minimap_160`、`min_valid_bright_frac=0.45` 暗屏拦截、`px96` 兼容坐标与原生 `160×160` 坐标双输出，以及四键默认阈值契约 `t_birth=0.44 / t_birth_2f=0.28 / t_keep=0.15 / ctr_birth_margin=0.12`。
+- **4 折留出局 LOMO 实测（`a=0.30` / `0.25`）**：
+
+| 阈值档位（`t_birth_2f / t_birth / t_keep`） | 总体 F1 | 总体精确率 P | 身份交换率 `idSw` | 备注 |
+|---|---:|---:|---:|---|
+| `0.24 / 0.36 / 0.12` | **69.68%** | 77.77% | 4.93% | 高召回档，`m0 F1=94.34%`、`m1 crn=100%` |
+| `0.36 / 0.52 / 0.18` | **69.37%** | **84.48%** | **0.39%** | 平衡档 |
+| `0.44 / 0.62 / 0.22` | 66.75% | **90.15%** | **0.00%** | 高精确档 |
+
+- **多画幅冻结考卷与 3 局未见实录验证（零 PyTorch、无底图、无静态图标过滤）**：
+  - 992 帧多画幅冻结考卷（`16:9 / 16:10 / 21:9 / 4:3 / 4K / other`，`alpha_shape=0.25`）：**`DeadOffCtr@40 = 0.00%`**、**`DeadFP@50 = 0.00%`**、`DeadFP@40 = 3.57%`、`MP@45 = 0.77%`、`ACtr@40 = 2.89%`、`XColl@45 = 0.93%`、`AliveHit@35 = 55.16%`；2,537 帧全集 **`DeadFP@50 = 0.00%`（0 / 76）**。
+  - `064233`（电力区域 4:3 色盲）：`s1` 跟踪覆盖 **`92.53%`**，`t=215..270s` 左侧采集器/双箭头/弹药区零误锁，4 场景队友中位/最大响应 **`0.597 / 0.845`**。
+  - `062551`（电力区域 4:3 正常青色 `176°`）：`thr=0.35` 下中心自箭头误锁较早期无约束版本下降 **57%**（`195 → 83`），`t=403s` 干净命中右下真实队友（`0.61 / 0.44`）。
+  - `051605`（残月 4:3 色盲含倒地红三角）：跟踪覆盖 **`95.27% / 94.08%`**，倒地 74 帧原始检出 `72 / 71`。
+- **权重 SHA-256**：
+  - `824c3ce6c4c3a0e656927ab3d6482689d3448e4a772f8bf2c6f6158d55ece737` `teammate_dart160_6ch_40_fp16.onnx`（`39,773 B`）
+  - `26aa6bb0100c932f0edcd37939d92acd31d891648eb02317df9f7e86520ab798` `teammate_dart160_6ch_40.onnx`（`74,125 B`）
+
+### 2. 有底图 `96×96` 队友残差热图头 v1（`ae5a6c9`）
+
+- 新增 `replay/teammate_heatmap.py`、`model/teammate_heatmap.py` 与 `tests/test_replay_teammate_heatmap.py`：双槽置换等变网络 `S2BlockCircUNet33`（`8,665` 参数，FP32 **`73.23 KB`** / FP16 **`43.79 KB`**），Py3.14 `cv2.dnn` 单核前向 `0.50 ms` / 端到端 `0.75 ms`。
+- 4 折留出局 LOMO：高召回档 **`74.81% F1`**（`<15 m` 召回 **`89.44%`**）；平衡档 **`73.16% F1 / 81.74% P`**。同步修复 `minimap_register` 缩放棘轮与 `vitals` 低饱和色盲色标采样。
+- **权重 SHA-256**：
+  - `dddbe498503b7a19cf11e88cff330deb79f6d5f41f7c1bccdcbcba42f04b577f` `teammate_heatmap_5ch_48.onnx`（`74,987 B`）
+  - `529d1eba37622220089df4ac8bace3d9079e834e3c6bf77689a59c49bc679e87` `teammate_heatmap_5ch_48_fp16.onnx`（`44,837 B`）
+
+### 3. 全队 3 人护甲/三态与 M 图对齐接口（`212d3ce`、`78d531b`）
+
+- `replay/vitals.py` 扩展全队 3 人护甲与三态输出（`mate1/2_shield`、`mate1/2_state`、`self_state`：`alive / knocked / dead`），补齐受击红闪、菜单与空槽遮挡拒识防护。
+- `replay/fullmap_anchor.py` 暴露 `FullMapAnchor.teammates_hues_deg`；`replay/atlas.py` 公开 `sample_atlas_patch_96` 与 `align_minimap_and_atlas_96` 并支持中文路径底图加载。
+
+### 4. HUD 多模式锚点与伤害右斜边动态定位（`c5a5635`、`4caa183`、`b20ba86`、`8a3df2e`）
+
+- 新增 `preprocess/damage_locator.py` 动态定位伤害数字右斜边并收紧垂直边框（2,009 条真实伤害条命中率 **`99.90%`**，`0` 错写）。
+- 放宽普排/外卡/自定义房间右上角 HUD 锚点搜索范围并补齐零方差与空间校验护栏；`rp_delta` 强制正负号校验并裁除底边干扰，补充 `rp` 小区域色差 Sobel 兜底；支持 `5:4` 宽扁条带；现代化 `pyproject.toml`（补齐 `ruff` 与 `pyright` 配置并清理 lint 告警）。
+
+### 5. 测试验证
+
+- 全仓共 **92 项单元测试**：Python 3.12 全量通过，零 PyTorch Python 3.14 环境全量通过，`ruff check` 0 告警。
+
+---
+
 ## [v2.3-slim-universal-15ch] — 2026-12-31
 
 > **演进背景**：在不改动 13 项 `.onnx.meta.json` 热插拔元数据契约的前提下，完成两阶段全链路升级：Stage 1 打通 OCR 向量化解码、动态宽度分桶、流式跨帧对数后验 EMA，以及 `replay/` 纯视觉定位提精与残月/电力区域 R1 首圈标定；Stage 2 以 `ConvCTCv2` 瘦身通道 `[16, 32, 64, 80]` 配合纯净到退化教师帧蒸馏推出 `0.1813 MiB` 单一通用权重，取代旧版双权重并全面反超精度、拒识与单核速度。

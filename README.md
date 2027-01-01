@@ -6,7 +6,7 @@
 
 - **单一通用瘦身权重覆盖五域 38 格**：`v2.3-slim-universal-15ch` 采用 AVX2 16 通道对齐配置 `[16, 32, 64, 80]`，部署参数仅 **46,225**、ONNX 体积 **190,094 B（0.1813 MiB）**，以单份通用权重取代旧版双权重（`0.600 MiB`），总部署体积缩减 **3.3×**，100% 兼容既有 `.onnx.meta.json` 全部 13 项热插拔元数据契约。在 7,882 条零泄漏五域测试集上总准确率达 **99.886%（7,873 / 7,882）**，开启动态宽度分桶 `width="auto"` 同样 **99.886%**，门控放行精确率 **99.975%（7,853 / 7,855，全集仅漏 2 错）**；缩圈倒计时 364、顶部指南针 347、排位经验页 222 与双位数色盲 360 全部 **100.00%**。
 - **前置确定性门控、4.7× 向量化解码与低延迟流式核心**：前置几何与色差门控配合 `norm_min_span=40.0` 物理底噪地板、纯净到退化教师帧蒸馏与横向劈字负样本，使 1,414 条真实非数字测试集纯模型拒识率达 **98.59%**（固定 `W=128`）与 **98.73%**（`width="auto"`）；`decode_batch_v2` 向量化加代数消元将 17 格解码由 `0.928 ms` 压至 **0.198 ms（提速 4.70×，误差 0.0000）**；单核端到端单格 `B1 W48` 压至 `ORT 0.252 ms / cv2.dnn 0.306 ms`，17 格总结页降至 `ORT 6.221 ms / cv2.dnn 8.067 ms`；`stream/` 新增按宽分桶、错峰心跳与置信门控跨帧对数后验 EMA。
-- **零 PyTorch 赛后全景复盘引擎与 5/6 图精确 R1 标定**：顶层零 PyTorch 复盘包 [`replay/`](replay/__init__.py) 由 **13 个单职责模块**组成，本轮补齐 `664` 视野档与单调缩放护栏、新增 `gray_1024` 亚像素精修、参考帧锚定 `O(N)` 静止门控与捍卫者展示页黑条拦截，4 局零 M 键真实实录固定北定位中位误差压至 **3.53–4.15 m**，Match 2 热路径 P90 由 `162.8 m` 降至 **11.95 m（下降 13.6×）**；[`config/map_calibration.json`](config/map_calibration.json) 补齐残月 `28,500 u` 与电力区域 `26,500 u` 首圈半径，现覆盖 **5 / 6** 主图精确 R1；全仓 **70 项单元测试**在 Python 3.12 与零 PyTorch Python 3.14 均 **70 / 70 PASS**。
+- **零 PyTorch 赛后全景复盘引擎与 5/6 图精确 R1 标定**：顶层零 PyTorch 复盘包 [`replay/`](replay/__init__.py) 由 **15 个单职责模块**组成，包含 `v1` 有底图 `96×96` 队友残差热图头（`replay/teammate_heatmap.py`）与 `v2` 无底图 `160×160` 队友燕尾标检测器（`replay/teammate_dart160.py`）、全队 3 人护甲/三态（存活/倒地/阵亡）提取与遮挡防护，以及 `preprocess/damage_locator.py` 动态伤害右斜边定位。4 局零 M 键真实实录固定北定位中位误差压至 **3.53–4.15 m**，Match 2 热路径 P90 由 `162.8 m` 降至 **11.95 m（下降 13.6×）**；[`config/map_calibration.json`](config/map_calibration.json) 覆盖 **5 / 6** 主图精确 R1；全仓 **92 项单元测试**在 Python 3.12 与零 PyTorch Python 3.14 均通过。
 
 快速导航：[系统架构](#端到端系统架构) · [v2.3 实测总览](#v23-实测总览) · [适用范围与工程边界](#适用范围与工程边界) · [权重下载](#预训练权重下载) · [赛后全景复盘引擎](#零-pytorch-赛后全景复盘引擎-replay) · [多界面 OCR 预处理与门控](#多界面-ocr-预处理与门控) · [抗色盲前端](#物理底噪抗色盲单通道前端) · [网络演进与语法拒识](#网络结构演进与双头语法拒识) · [实时流式引擎](#零-pytorch-实时流式-hud-引擎) · [训练与评测](#数据工程与训练评测流水线) · [部署推理](#零-pytorch-单核部署推理) · [版本记录与致谢](CHANGELOG.md)
 
@@ -135,16 +135,24 @@ OCR 评测基准由零泄漏五域正样本测试集 **1,136 张原图 / 7,882 �
 
 | Release 权重文件 | 参数 / 体积与单核单格耗时 | 定位与适用场景 |
 |---|---|---|
-| [`conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx`](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v2.3-slim-universal-15ch) | **46K · 0.1813 MiB** · **B1 W48 0.252 / 0.306 ms** · **W96 0.331 / 0.543 ms** | **v2.3 默认唯一主推**：单权重取代旧双权重（体积缩 3.3×），五域 99.886%、门控 99.975%、真负拒识 auto 98.73% |
+| [`conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx`](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v2.3-slim-universal-15ch) | **46K · 0.1813 MiB** · **B1 W48 0.252 / 0.306 ms** · **W96 0.331 / 0.543 ms** | **OCR 主推**：单权重取代旧双权重（体积缩 3.3×），五域 99.886%、门控 99.975%、真负拒识 auto 98.73% |
+| [`teammate_dart160_6ch_40_fp16.onnx`](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v2.4-teammate-dart160-v2)（含 FP32） | **17,775 部署参数 · 38.84 KB FP16 / 72.39 KB FP32** · Py3.14 端到端 **1T 1.01 ms / 20T 0.67 ms** | **v2.4 队友定位首选（无底图）**：无需底图与配准，支持多画幅裁剪，3 级回退链首层 |
+| [`teammate_heatmap_5ch_48.onnx`](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v2.4-teammate-dart160-v2)（含 FP16） | **8,665 参数 · 73.23 KB FP32 / 43.79 KB FP16** · Py3.14 前向 **0.50 ms** / 端到端 **0.75 ms** | **v2.4 队友定位（有底图）**：配合已配准 `96×96` 底图残差与 `<=15 m` 近身场景 |
 | [`v2.2-replay-15ch` 双权重](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v2.2-replay-15ch) | 77K · 0.3001 MiB × 2 · 0.57 / 0.68 ms | 历史兼容：初代五域 38 格 `bg_dist` + `pca_fast` 双权重 |
 | [`v2.1-hardened-15ch` 双权重](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v2.1-hardened-15ch) | 77K · 0.3001 MiB × 2 · 0.53 / 0.64 ms | 历史兼容：`preprocess_version=2` 三界面 36 格加固权重 |
 | [`v2.0-unified-15ch` 双权重](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v2.0-unified-15ch) | 77K · 0.3001 MiB × 2 · 0.51 / 0.61 ms | 历史兼容：`preprocess_version=1` 初代三界面 15 字符权重 |
 | [`v1.1-conv-1ch` 双权重](https://github.com/Evo-Apex/EVO-CRNN/releases/tag/v1.1-conv-1ch) | 76K · 0.2921 MiB × 2 · 3.72 ms / 整组 HUD | 历史兼容：局内 HUD 专用 13 字符权重 |
 
 <details>
-<summary>查看 v2.3 / v2.2 / v2.1 / v2.0 / v1.1 发布权重 SHA-256 校验码</summary>
+<summary>查看 v2.4 / v2.3 / v2.2 / v2.1 / v2.0 / v1.1 发布权重 SHA-256 校验码</summary>
 
 ```text
+# v2.4-teammate-dart160-v2（无底图 v2 队友燕尾标检测器 + 有底图 v1 队友残差热图头）
+824c3ce6c4c3a0e656927ab3d6482689d3448e4a772f8bf2c6f6158d55ece737  teammate_dart160_6ch_40_fp16.onnx
+26aa6bb0100c932f0edcd37939d92acd31d891648eb02317df9f7e86520ab798  teammate_dart160_6ch_40.onnx
+dddbe498503b7a19cf11e88cff330deb79f6d5f41f7c1bccdcbcba42f04b577f  teammate_heatmap_5ch_48.onnx
+529d1eba37622220089df4ac8bace3d9079e834e3c6bf77689a59c49bc679e87  teammate_heatmap_5ch_48_fp16.onnx
+
 # v2.3-slim-universal-15ch
 6ca83c8e78c2b5ebb0fbbb667a30d2572da7b95ed223807c173de91296cddd6a  conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx
 
@@ -171,12 +179,12 @@ a8832261380bf36f69460a907eafe4c4d252ae946c1fe00e0484a8fc5a704fd9  conv_ctc_1ch_b
 
 ## 零 PyTorch 赛后全景复盘引擎 `replay/`
 
-赛后全景复盘引擎独立封装为顶层包 [`replay/`](replay/__init__.py)，全部基于纯 NumPy 与 OpenCV 实现，无任何 PyTorch 或 GPU 依赖。全包共 **13 个单职责模块**（每文件约 137–963 行），配套资产 [replay/assets/minimap_layout.json](replay/assets/minimap_layout.json)（7 画幅验证，预测与实测框偏差 `±1–3 px`）与 `1,140 B` 圈号模板 [replay/assets/ring_phase_templates.npz](replay/assets/ring_phase_templates.npz)。
+赛后全景复盘引擎独立封装为顶层包 [`replay/`](replay/__init__.py)，全部基于纯 NumPy 与 OpenCV 实现，无任何 PyTorch 或 GPU 依赖。全包共 **15 个单职责模块**（每文件约 137–968 行），配套资产 [replay/assets/minimap_layout.json](replay/assets/minimap_layout.json)（7 画幅验证，预测与实测框偏差 `±1–3 px`）与 `1,140 B` 圈号模板 [replay/assets/ring_phase_templates.npz](replay/assets/ring_phase_templates.npz)。
 
 > [!TIP]
 > `preprocess/` 专注纯 OCR 裁剪与门控，5 个旧模块路径（`preprocess/inmatch_cropper.py`、`preprocess/compass_reader.py`、`preprocess/minimap_vo.py`、`preprocess/map_register.py`、`preprocess/inmatch_micro_hud.py`）保留薄兼容转发层，[`preprocess/__init__.py`](preprocess/__init__.py) 采用按需延迟导入，无循环依赖，保持现有调用方 100% 向下兼容。
 
-### 1. 13 个单职责模块总览
+### 1. 15 个单职责模块总览
 
 | 模块路径 | 行数 | 核心职责与关键算法 |
 |---|---:|---|
@@ -190,11 +198,27 @@ a8832261380bf36f69460a907eafe4c4d252ae946c1fe00e0484a8fc5a704fd9  conv_ctc_1ch_b
 | [replay/fullmap_anchor.py](replay/fullmap_anchor.py) | 772 | `<0.15 ms` 全屏 M 键检测、捍卫者小队展示页顶部黑条拦截门控、512 裁片、紧邻小地图自定位防色盲/队友箭头误认、固定半径 2-DoF 安全区圆心精修与缩放视口低置信门控 |
 | [replay/track_fusion.py](replay/track_fusion.py) | 267 | 不确定度加权双向融合 + 有界 2D 相似锚点闭合 + 显式四态 `skydive / locked / estimated / lost`；`skydive` 屏障置空，首尾无锚外推上限收紧至 `35s`，超出 `[0.01, 0.99]` 截断，高地速空中跨度提高 `lost` 步权重防飞塔位移错摊 |
 | [replay/safe_zone_solver.py](replay/safe_zone_solver.py) | 725 | 抗闪烁轮次切分与全程零 M 键安全区白圈弧线 + 极坐标引导线圆心重建 |
-| [replay/vitals.py](replay/vitals.py) | 350 | 左下角 5 槽定宽护甲与血条 1D 提取（`~0.14 ms`）、全色盲与一级白甲免疫、受击红闪拒识、队友边框色标采样与每波双向换血比 |
+| [replay/vitals.py](replay/vitals.py) | 968 | 左下角全队 3 人 5 槽定宽护甲与血条 1D 提取（`~0.14 ms`）、三态识别（`alive / knocked / dead`）、受击红闪与遮挡拒识、低饱和色盲色标采样与每波双向换血比 |
+| [replay/teammate_heatmap.py](replay/teammate_heatmap.py) | 328 | v1 有底图 `96×96` 5 通道残差热图推理器（`cv2.dnn`、`8,665` 参数），配合已配准底图做双槽亚像素峰值解码 |
+| [replay/teammate_dart160.py](replay/teammate_dart160.py) | 550 | v2 无底图 `160×160` 6 通道圆锥色相查询燕尾标检测器（`cv2.dnn`、`17,775` 部署参数），内置多画幅 `crop_minimap_160`、OpenCV SIMD 预分配预处理与暗屏拦截 |
 | [replay/teammate_spread.py](replay/teammate_spread.py) | 327 | 热路径 `96×96` 队友点即采即弃（`<60 KB/局`）、旋转圆形外框贴边诚实标记越界、双坐标系运动学 Ping 与水印剥离 |
 | [replay/diagnosis.py](replay/diagnosis.py) | 137 | 基于实证数据的 3 秒顶栏客观死因速诊标签：`final_trade` / `low_entry_shield` / `squad_spread` / `squad_spread_oor` / `outside_safe_zone` |
 
-### 2. 官方 6 张大逃杀主图坐标与 R1 首圈标定
+### 2. 队友定位双模块职责分工（v1 有底图 vs v2 无底图）
+
+| 对比项 | `replay/teammate_heatmap.py`（v1 有底图） | `replay/teammate_dart160.py`（v2 无底图） |
+|---|---|---|
+| 输入前置条件 | 依赖已配准底图残差（`mm_bgr_96 - atlas_bgr_96`） | **无需底图与配准**，直接输入小地图或全屏帧 |
+| 输入 / 输出尺寸 | `5 × 96 × 96` → `2 × 48 × 48` | `6 × 160 × 160` → `7 × 40 × 40`（形态 + 双槽 + 亚像素偏移） |
+| 参数量与 ONNX 体积 | `8,665` 参数 · `73.23 KB` FP32 / `43.79 KB` FP16 | `17,775` 部署参数 · `72.39 KB` FP32 / `38.84 KB` FP16 |
+| Py3.14 `cv2.dnn` 耗时 | 单核前向 `0.50 ms` / 端到端 `0.75 ms` | 单核端到端 **`1.01 ms`** / 多核 20T **`0.67 ms`**（预处理 `0.18 ms`） |
+| 典型适用场景 | 已有稳定配准底图、注重 `<=15 m` 近身重叠加权召回 | 缺少底图、未见新图、实机实时缓冲或需要更低静态图标误报的场景 |
+| 4 折 LOMO 实测 | 高召回 `74.81% F1`（`<15 m` `89.44%`）；平衡 `73.16% F1 / 81.74% P` | `0.24`: `69.68% F1`；`0.36`: **`69.37% F1 / 84.48% P / 0.39% idSw`**；`0.44`: **`66.75% F1 / 90.15% P / 0.00% idSw`** |
+| 多画幅与未见实录验证 | 依赖上层底图配准覆盖率 | 992 帧冻结考卷 `DeadOffCtr@40 = 0.00%`、`DeadFP@50 = 0.00%`、`MP@45 = 0.77%`；2,537 帧全集 `DeadFP@50 = 0.00%`（0/76）；3 局未见实录无静态过滤稳定跟踪 |
+
+宿主集成按 3 级顺序回退：**`teammate_dart160`（无底图 v2）→ `teammate_heatmap`（有底图 v1）→ 纯 CV 色块（`teammate_spread`）**。`decode_dart160_peaks` 同时输出兼容 v1 跟踪器的正北 `px96` 坐标（`dx / dy / r_px / prob`）与原生 `160×160` 坐标（`u_160 / v_160 / dx_160 / dy_160 / p_slot / p_shape`），缺权重或损坏元数据时返回 `None` 并安全回退下一级；默认阈值字典统一使用 `t_birth / t_birth_2f / t_keep / ctr_birth_margin` 四键契约。
+
+### 3. 官方 6 张大逃杀主图坐标与 R1 首圈标定
 
 [config/map_calibration.json](config/map_calibration.json) 统一以左上角正北归一化坐标 `[0.0, 1.0]` 映射 `4096×4096` 原生底图与 `2048×2048` 展示底图，提供精确世界尺度、小地图多档缩放视野、标准安全区半径及季节/昼夜变体元数据。本轮经 4K 底图配准外缘亚像素验证（已知对照组风暴点实测 `30,997.4 u` vs 官方 `31,000 u`，误差 `-2.6 u`），补齐残月与电力区域首圈半径，现已覆盖 **5 / 6** 主图精确 R1：
 
@@ -474,7 +498,32 @@ if map_slug is not None:
     )
 ```
 
-### 3. 单核单线程端到端延迟明细
+### 3. 无底图 `160×160` 队友燕尾标检测（`TeammateDart160Inferencer`）
+
+```python
+import cv2
+from replay import TeammateDart160Inferencer, crop_minimap_160
+
+dart_engine = TeammateDart160Inferencer(model_dir="path/to/weights", strict=False)
+full_frame = cv2.imread("inmatch.png", cv2.IMREAD_COLOR)
+
+# 方式一：全屏多画幅自动裁剪（支持 16:9 / 16:10 / 21:9 / 4:3 / 4K / 黑边自适应）
+preds = dart_engine.predict_full_frame(
+    full_frame,
+    mate1_hue_deg=176.0,
+    mate2_hue_deg=38.0,
+    aspect="auto",
+    bars="auto",
+    is_rot=False,
+)
+
+# 方式二：直接传入已裁出的小地图（非 160x160 自动缩放）
+mm_160 = crop_minimap_160(full_frame, aspect="4:3-stretch", bars=None)
+preds_mm = dart_engine.predict_frame(mm_160, mate1_hue_deg=176.0, mate2_hue_deg=None, is_rot=True, heading_deg=125.0)
+# 返回 {0: [{slot, dx, dy, r_px, prob, u_160, v_160, dx_160, dy_160, p_slot, p_shape}, ...], 1: [...]}
+```
+
+### 4. 单核单线程端到端延迟明细
 
 测试平台为 Intel i7-13650HX，固定 `threads=1`，耗时包含色盲前端张量化、网络前向、合法性头与向量化语法 DFA 解码全流程：
 
@@ -495,20 +544,20 @@ if map_slug is not None:
 
 ```text
 config/              # map_calibration.json：官方 6 张大逃杀主图坐标、5/6 精确 R1 首圈半径与季节/昼夜变体元数据
-replay/              # 零 PyTorch 赛后全景复盘引擎（13 个单职责模块：局内 HUD、锁相、指南针、里程计、多图配准、盲认、M 键、安全区、血甲、阵型、速诊）
+replay/              # 零 PyTorch 赛后全景复盘引擎（15 个单职责模块：局内 HUD、锁相、指南针、里程计、多图配准、盲认、M 键、安全区、全队血甲三态、v1/v2 队友定位、阵型、速诊）
 replay/assets/       # minimap_layout.json（7 画幅坐标标定）与 ring_phase_templates.npz（1,140 B 圈号 1–6 纯内核模板）
-preprocess/          # 纯 OCR 裁剪与门控（HUD 6 锚点、四边不对称黑边、总结页 summary_gate）+ 5 个旧复盘路径薄兼容转发层
+preprocess/          # 纯 OCR 裁剪与门控（HUD 6 锚点、动态伤害右斜边 damage_locator、四边不对称黑边、总结页 summary_gate）+ 5 个旧复盘路径薄兼容转发层
 preprocess/assets/   # hud_layout.json、12 张 HUD 梯度模板与 2 张总结页前缀模板
-model/               # 主力无循环纯 4D ConvCTCv2（含 v2.3-slim [16,32,64,80]）/ ConvCTC（保留历史 v1 CRNN 基线）、动态宽分桶、4.7× 向量化 DFA 解码与双后端推理器
+model/               # 主力无循环纯 4D ConvCTCv2（含 v2.3-slim）/ ConvCTC、v1/v2 双槽置换等变队友检测网络与 ONNX 导出器、动态宽分桶与双后端推理器
 stream/              # 零 PyTorch 流式引擎：InkMaskDiff 门控、按宽分桶、错峰心跳、跨帧 Logit EMA、双水位棘轮与交火分段
 data_pipeline/       # 离线双模型造标、五域连通分量零泄漏划分、真实负样本挖掘、难例回炉与全维评测套件
-tests/               # 覆盖预处理、总结页门控、色盲前端、动态分桶与向量化解码、流式 EMA 及 replay/ 复盘全链路的 70 项单元测试
+tests/               # 覆盖预处理、总结页门控、色盲前端、动态分桶与向量化解码、流式 EMA 及 replay/ 复盘全链路的 92 项单元测试
 docs/images/         # v2.3-slim 双线分层架构图、全链路实测基准图及历代工程配图
 docs/reports/        # v1 / v1.1 / v2.0 / v2.1 / v2.2 / v2.3-slim 机器可读评测 JSON 与 P2 小地图连续轨迹调研报告
 CHANGELOG.md         # 完整版本演进脉络、实测指标对比与贡献者分工记录
 ```
 
-测试按模块拆分为 [tests/test_replay_fullmap.py](tests/test_replay_fullmap.py)、[tests/test_replay_register.py](tests/test_replay_register.py)、[tests/test_replay_safe_zone.py](tests/test_replay_safe_zone.py)、[tests/test_replay_micro_hud.py](tests/test_replay_micro_hud.py)、[tests/test_inmatch_replay.py](tests/test_inmatch_replay.py) 以及 [tests/test_preprocess.py](tests/test_preprocess.py)、[tests/test_summary_gate.py](tests/test_summary_gate.py)、[tests/test_model.py](tests/test_model.py)、[tests/test_stream.py](tests/test_stream.py)，全量 **70 项单元测试**在 Python 3.12 与零 PyTorch Python 3.14 环境均 `70 / 70 PASS`：
+测试按模块拆分为 [tests/test_replay_fullmap.py](tests/test_replay_fullmap.py)、[tests/test_replay_register.py](tests/test_replay_register.py)、[tests/test_replay_safe_zone.py](tests/test_replay_safe_zone.py)、[tests/test_replay_micro_hud.py](tests/test_replay_micro_hud.py)、[tests/test_replay_teammate_heatmap.py](tests/test_replay_teammate_heatmap.py)、[tests/test_replay_teammate_dart160.py](tests/test_replay_teammate_dart160.py)、[tests/test_inmatch_replay.py](tests/test_inmatch_replay.py) 以及 [tests/test_preprocess.py](tests/test_preprocess.py)、[tests/test_summary_gate.py](tests/test_summary_gate.py)、[tests/test_model.py](tests/test_model.py)、[tests/test_stream.py](tests/test_stream.py)，全量 **92 项单元测试**在 Python 3.12 与零 PyTorch Python 3.14 环境均通过：
 
 ```bash
 python3 -m unittest discover -s tests -v

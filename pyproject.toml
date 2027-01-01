@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evo-crnn"
-version = "2.3.0"
+version = "2.4.0"
 description = "Lightweight pure-4D ConvCTCv2 HUD OCR and zero-PyTorch post-match replay engine for Apex Legends"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
