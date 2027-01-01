@@ -1141,10 +1141,11 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
 .rmap-canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
 .rmap-canvas:active { cursor: grabbing; }
 .rmap-hud-tl { position: absolute; top: 8px; left: 8px; display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none; }
-.rmap-hud-bl { position: absolute; bottom: 8px; left: 8px; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px;
-  padding: 4px 9px; border-radius: 5px; font-size: 11px; max-width: calc(100% - 16px);
+.rmap-hud-bl { position: absolute; bottom: 8px; left: 8px; display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 4px;
+  padding: 3px 8px; border-radius: 5px; font-size: 11px; max-width: calc(100% - 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   font-variant-numeric: tabular-nums; background: color-mix(in srgb, var(--card) 86%, transparent);
   border: 1px solid var(--border); color: var(--text); pointer-events: none; }
+.rmap-hud-bl > span { flex: 0 0 auto; }
 .rmap-hud-bl[hidden] { display: none; }
 .rmap-bl-sep { color: var(--muted); }
 .rmap-bl-in { color: var(--good); font-weight: 600; }
@@ -1343,8 +1344,8 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
 }
 .rmap-pregame-overlay.is-hidden { opacity: 0; pointer-events: none; }
 .rmap-pregame-card {
-  max-width: 356px;
-  width: 92%;
+  container-type: inline-size;
+  width: min(368px, 94%);
   padding: 15px 16px;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -1356,20 +1357,22 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 .rmap-pregame-steps {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
+  display: flex;
+  flex-wrap: nowrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
   padding: 4px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.03);
 }
 .rmap-pregame-step {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 5px 6px;
+  display: block;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  max-width: 100%;
+  padding: 5px 8px;
   border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
@@ -1377,6 +1380,8 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
   line-height: 1.2;
   color: rgba(203, 213, 225, 0.56);
   text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   user-select: none;
   transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
@@ -1478,6 +1483,26 @@ html:has(.rec-watch) .side-holiday-lights span { animation: none; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 窄容器切换为两行两列 避免步骤胶囊挤压裁切 */
+@container (inline-size < 316px) {
+  .rmap-pregame-steps {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-radius: 12px;
+    gap: 4px;
+    padding: 4px;
+  }
+  .rmap-pregame-step {
+    padding: 4px 6px;
+    font-size: 10px;
+  }
+  .rmap-pregame-roster {
+    gap: 6px;
+  }
+  .rmap-pregame-member {
+    padding: 7px 4px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .rmap-pregame-overlay,

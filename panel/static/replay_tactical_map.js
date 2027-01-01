@@ -283,15 +283,19 @@
       var phaseSig = phases.map(function (ph) {
         return (ph.phase || ph.key || "") + ":" + (ph.label || "");
       }).join(",");
-      var structSig = phaseSig + "|" + members.length;
+      var orderSig = rawMembers.filter(Boolean).map(function (p) {
+        return (p.is_self ? "1" : "0") + ":" + (p.slot != null ? p.slot : "") + ":" + (p.legend_zh || p.legend || "") + ":" + (p.name || "");
+      }).join(",");
+      var structSig = phaseSig + "|" + members.length + "|" + orderSig;
       if (!state.pregameDom || state.lastPregameSig !== structSig) {
         state.lastPregameSig = structSig;
         var card = makeEl("div", "rmap-pregame-card");
         var stepsWrap = makeEl("div", "rmap-pregame-steps");
-        stepsWrap.style.gridTemplateColumns = "repeat(" + Math.max(1, phases.length) + ", minmax(0, 1fr))";
         var stepEls = phases.map(function (ph) {
           var lbl = (typeof ph.label === "string" && ph.label.trim()) ? ph.label.trim() : (ph.phase || ph.key || "");
-          var stEl = makeEl("span", "rmap-pregame-step", lbl);
+          var displayLbl = lbl === "小队与捍卫者展示" ? "小队与捍卫者" : lbl;
+          var stEl = makeEl("span", "rmap-pregame-step", displayLbl);
+          stEl.title = lbl;
           stepsWrap.appendChild(stEl);
           return stEl;
         });

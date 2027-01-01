@@ -679,8 +679,8 @@
         ctx.restore();
       }
 
-      // 统一绘制非视角队友状态外环与失联透明度
-      for (var ti = 0; ti < validTmPts.length; ti++) {
+      // 仅本人存活视角激活时绘制本人侧队友圆点 防止观战期与观战队友标记重叠出现四点
+      for (var ti = 0; showSelfPlayhead && ti < validTmPts.length; ti++) {
         var tItem = validTmPts[ti];
         var tp = tItem.px;
         var tKey = "tm-" + tItem.slot;
@@ -1131,21 +1131,19 @@
         if (spectatePose) {
           var spLegFallback = spectatePose.slot != null ? slotMeta(spectatePose.slot).label : "队友";
           var spLegTxt = escapeHtml(spectatePose.legend_zh || spLegFallback);
-          var spStateSuffix = spectatePose.state === "estimated"
-            ? "（位置估算）"
-            : (spectatePose.state === "lost_hold" ? "（定位消失）" : "");
-          blParts.push('<span class="rmap-bl-spectate">观战视角（' + spLegTxt + "）" + spStateSuffix + "</span>");
+          // 估算与失锁徽章由左上角统一展示 底栏仅保留精简单行遥测
+          blParts.push('<span class="rmap-bl-spectate">观战 ' + spLegTxt + "</span>");
           if (spectatePose.xy && evalZone && Number.isFinite(evalZone.r)) {
             var spEdgeNorm = evalZone.r - Math.hypot(spectatePose.xy[0] - evalZone.cx, spectatePose.xy[1] - evalZone.cy);
             var spPrefix = evalRound != null ? ("R" + evalRound + " ") : "";
             if (sp.mapSpanMeters) {
               var spEdgeM = Math.round(Math.abs(spEdgeNorm) * sp.mapSpanMeters);
               blParts.push(spEdgeNorm >= 0
-                ? '<span class="rmap-bl-in">' + spPrefix + "安全区内 · 距边 " + spEdgeM + "m</span>"
-                : '<span class="rmap-bl-out">' + spPrefix + "圈外 " + spEdgeM + "m</span>");
+                ? '<span class="rmap-bl-in">' + spPrefix + "内 " + spEdgeM + "m</span>"
+                : '<span class="rmap-bl-out">' + spPrefix + "外 " + spEdgeM + "m</span>");
             } else {
               blParts.push(spEdgeNorm >= 0
-                ? '<span class="rmap-bl-in">' + spPrefix + "安全区内</span>"
+                ? '<span class="rmap-bl-in">' + spPrefix + "圈内</span>"
                 : '<span class="rmap-bl-out">' + spPrefix + "圈外</span>");
             }
           }
@@ -1166,9 +1164,9 @@
               if (blSm.state === "lost_hold") {
                 var blSmOor = spOorBySlot[blSm.slot] || null;
                 if (blSmOor && blSmOor.bearing_deg != null && Number.isFinite(Number(blSmOor.bearing_deg))) {
-                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blSm.meta.label) + " 定位消失 · " + compassDir(Number(blSmOor.bearing_deg)) + "方向</span>");
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blSm.meta.label) + " 失锁·" + compassDir(Number(blSmOor.bearing_deg)) + "</span>");
                 } else {
-                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blSm.meta.label) + " 定位消失</span>");
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blSm.meta.label) + " 失锁</span>");
                 }
                 continue;
               }
@@ -1180,9 +1178,9 @@
               }
               if (blSm.state === "estimated") {
                 if (blSmDistM != null && Number.isFinite(blSmDistM)) {
-                  blParts.push("<span>" + escapeHtml(blSm.meta.label) + " ~" + blSmDistM + "m（估算）</span>");
+                  blParts.push("<span>" + escapeHtml(blSm.meta.label) + " ~" + blSmDistM + "m</span>");
                 } else {
-                  blParts.push("<span>" + escapeHtml(blSm.meta.label) + " 位置估算</span>");
+                  blParts.push("<span>" + escapeHtml(blSm.meta.label) + " 估算</span>");
                 }
               } else if (blSmDistM != null && Number.isFinite(blSmDistM)) {
                 blParts.push("<span>" + escapeHtml(blSm.meta.label) + " " + blSmDistM + "m</span>");
@@ -1196,22 +1194,22 @@
                 if (blOorSlot === Number(spectatePose.slot) || spHandledSlots[blOorSlot]) continue;
                 var blOorMeta = slotMeta(blOorSlot);
                 if (blOor.bearing_deg != null && Number.isFinite(Number(blOor.bearing_deg))) {
-                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blOorMeta.label) + "在" + compassDir(Number(blOor.bearing_deg)) + "方向 · 视野外</span>");
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blOorMeta.label) + " 视野外·" + compassDir(Number(blOor.bearing_deg)) + "</span>");
                 } else {
-                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blOorMeta.label) + "在视野外</span>");
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(blOorMeta.label) + " 视野外</span>");
                 }
               }
             }
           }
           if (spectatePose.heading_deg != null) {
-            blParts.push("<span>朝向 " + Math.round(spectatePose.heading_deg) + "° " + compassDir(spectatePose.heading_deg) + "</span>");
+            blParts.push("<span>" + Math.round(spectatePose.heading_deg) + "° " + compassDir(spectatePose.heading_deg) + "</span>");
           }
         } else {
           if (pose) {
             // 仅在真正复活过或观战间隔时显示阶段提示 避免普通局全程写开局阶段
             if (pose.segment_id > 0) {
-              var segTag = pose.segment_id === 1 ? "复活后" : ("第 " + pose.segment_id + " 次复活");
-              blParts.push("<span>" + segTag + (pose.state === "gap" ? "（观战间隔）" : "") + "</span>");
+              var segTag = pose.segment_id === 1 ? "复活后" : ("复活#" + pose.segment_id);
+              blParts.push("<span>" + segTag + (pose.state === "gap" ? "·间隔" : "") + "</span>");
             } else if (pose.state === "gap") {
               blParts.push("<span>观战间隔</span>");
             }
@@ -1222,12 +1220,12 @@
               if (sp.mapSpanMeters) {
                 var edgeM = Math.round(Math.abs(edgeNorm) * sp.mapSpanMeters);
                 if (edgeNorm >= 0) {
-                  blParts.push('<span class="rmap-bl-in">' + rPrefix + "安全区内 · 距边 " + edgeM + "m</span>");
+                  blParts.push('<span class="rmap-bl-in">' + rPrefix + "内 " + edgeM + "m</span>");
                 } else {
-                  blParts.push('<span class="rmap-bl-out">' + rPrefix + "圈外 " + edgeM + "m</span>");
+                  blParts.push('<span class="rmap-bl-out">' + rPrefix + "外 " + edgeM + "m</span>");
                 }
               } else {
-                blParts.push(edgeNorm >= 0 ? '<span class="rmap-bl-in">' + rPrefix + "安全区内</span>" : '<span class="rmap-bl-out">' + rPrefix + "圈外</span>");
+                blParts.push(edgeNorm >= 0 ? '<span class="rmap-bl-in">' + rPrefix + "圈内</span>" : '<span class="rmap-bl-out">' + rPrefix + "圈外</span>");
               }
             }
             // 合并失联保持态与视野外方位避免重复提示
@@ -1254,18 +1252,18 @@
                 if (vt.state === "lost_hold") {
                   var vtOor = oorBySlot[vt.slot] || null;
                   if (vtOor && vtOor.bearing_deg != null && Number.isFinite(Number(vtOor.bearing_deg))) {
-                    blParts.push('<span class="rmap-bl-out">' + escapeHtml(vt.meta.label) + " 定位消失 · " + compassDir(Number(vtOor.bearing_deg)) + "方向</span>");
+                    blParts.push('<span class="rmap-bl-out">' + escapeHtml(vt.meta.label) + " 失锁·" + compassDir(Number(vtOor.bearing_deg)) + "</span>");
                   } else {
-                    blParts.push('<span class="rmap-bl-out">' + escapeHtml(vt.meta.label) + " 定位消失</span>");
+                    blParts.push('<span class="rmap-bl-out">' + escapeHtml(vt.meta.label) + " 失锁</span>");
                   }
                 } else if (vt.state === "estimated") {
                   var estM = (pose.xy && sp.mapSpanMeters)
                     ? Math.round(Math.hypot(vt.xy[0] - pose.xy[0], vt.xy[1] - pose.xy[1]) * sp.mapSpanMeters)
                     : null;
                   if (estM != null && Number.isFinite(estM)) {
-                    blParts.push("<span>" + escapeHtml(vt.meta.label) + " ~" + estM + "m（估算）</span>");
+                    blParts.push("<span>" + escapeHtml(vt.meta.label) + " ~" + estM + "m</span>");
                   } else {
-                    blParts.push("<span>" + escapeHtml(vt.meta.label) + " 位置估算</span>");
+                    blParts.push("<span>" + escapeHtml(vt.meta.label) + " 估算</span>");
                   }
                 } else {
                   var vtM = null;
@@ -1301,23 +1299,23 @@
                 if (handledSlots[oItem.slot]) continue;
                 var oMeta = slotMeta(oItem.slot);
                 if (rings.recentNearSlots && rings.recentNearSlots[oItem.slot]) {
-                  blParts.push("<span>" + escapeHtml(oMeta.label) + "在附近</span>");
+                  blParts.push("<span>" + escapeHtml(oMeta.label) + " 附近</span>");
                 } else if (oItem.bearing_deg != null && Number.isFinite(Number(oItem.bearing_deg))) {
-                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(oMeta.label) + "在" + compassDir(Number(oItem.bearing_deg)) + "方向 · 视野外</span>");
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(oMeta.label) + " 视野外·" + compassDir(Number(oItem.bearing_deg)) + "</span>");
                 } else {
-                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(oMeta.label) + "在视野外</span>");
+                  blParts.push('<span class="rmap-bl-out">' + escapeHtml(oMeta.label) + " 视野外</span>");
                 }
               }
             } else if (!validTmPts.length && rings.spreadInfo && rings.spreadInfo.out_of_range_count > 0 && rings.spreadInfo.nearest_mate_m == null) {
               // 旧版无分槽位视野外字段时保持原有状态文案
               if (rings.mateNearRecently) {
-                blParts.push("<span>队友在附近</span>");
+                blParts.push("<span>队友附近</span>");
               } else {
-                blParts.push('<span class="rmap-bl-out">队友在视野外</span>');
+                blParts.push('<span class="rmap-bl-out">队友视野外</span>');
               }
             }
             if (pose.heading_deg != null) {
-              blParts.push("<span>朝向 " + Math.round(pose.heading_deg) + "° " + compassDir(pose.heading_deg) + "</span>");
+              blParts.push("<span>" + Math.round(pose.heading_deg) + "° " + compassDir(pose.heading_deg) + "</span>");
             }
           }
         }
