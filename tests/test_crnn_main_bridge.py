@@ -19,7 +19,10 @@ import crnn_runtime as cr
 import hud as hud_mod
 import ocr
 import replay_crops
+import summary_page
+import teammates
 import xp_page
+from replay_vision import summary_gate
 
 
 class _FakeOcrEngine:
@@ -81,6 +84,7 @@ class TestCrnnMainBridge(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.cfg_hud = ocr.load_config(hud_mod.CONFIG_NAME, "zh-CN")
+        cls.cfg_sum = ocr.load_config(summary_page.CONFIG_NAME, "zh-CN")
         cls.cfg_xp_cn = ocr.load_config(xp_page.CONFIG_NAME, "zh-CN")
         cls.cfg_xp_tw = ocr.load_config(xp_page.CONFIG_NAME, "zh-TW")
         cls.cfg_xp_en = ocr.load_config(xp_page.CONFIG_NAME, "en")
@@ -349,6 +353,316 @@ class TestCrnnMainBridge(unittest.TestCase):
             self.assertEqual(eng_xp.calls, 4)
             self.assertEqual(rp_val, 10)
             spy_log_xp.assert_called_once_with("xp_rp", "rp_delta", -28, None, 10, None)
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+
+    def test_summary_gate_templates_and_universal_bars(self):
+        """校验总结页顶栏模板可用性与通用黑边检测"""
+        self.assertTrue(summary_gate.get_shared_summary_top_anchor().available)
+
+        full_frame = np.full((1080, 1920, 3), 120, dtype=np.uint8)
+        self.assertIsNone(summary_gate.detect_bars_universal(full_frame))
+
+        letterbox = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        letterbox[135:945, :, :] = 120
+        lb_bars = summary_gate.detect_bars_universal(letterbox)
+        self.assertIsNotNone(lb_bars)
+        self.assertAlmostEqual(lb_bars[0], 0.0, places=3)
+        self.assertAlmostEqual(lb_bars[1], 135 / 1080, places=3)
+        self.assertAlmostEqual(lb_bars[2], 0.0, places=3)
+        self.assertAlmostEqual(lb_bars[3], 135 / 1080, places=3)
+
+        pillarbox = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        pillarbox[:, 240:1680, :] = 120
+        pb_bars = summary_gate.detect_bars_universal(pillarbox)
+        self.assertIsNotNone(pb_bars)
+        self.assertAlmostEqual(pb_bars[0], 240 / 1920, places=3)
+        self.assertAlmostEqual(pb_bars[1], 0.0, places=3)
+        self.assertAlmostEqual(pb_bars[2], 240 / 1920, places=3)
+        self.assertAlmostEqual(pb_bars[3], 0.0, places=3)
+
+    def test_summary_read_primary_sliding_suppression_memo_and_fallback(self):
+        """校验总结页主推理 缓存复用 滑入抑制 单字段回退与影子模式"""
+        img = np.full((1080, 1920, 3), 64, dtype=np.uint8)
+        piece = np.full((24, 64, 3), 128, dtype=np.uint8)
+        all_names = (
+            "summary_placement",
+            "summary_squad_kills",
+            "summary_kda",
+            "summary_damage",
+            "summary_survival_time",
+            "summary_revives",
+            "summary_respawns",
+        )
+        all_crops = {k: piece for k in all_names}
+        ok_map = {
+            "summary_placement": ("4", 0.98, False),
+            "summary_squad_kills": ("9", 0.97, False),
+            "summary_kda": ("3/1/2", 0.99, False),
+            "summary_damage": ("1234", 0.96, False),
+            "summary_survival_time": ("12:34", 0.95, False),
+            "summary_revives": ("1", 0.94, False),
+            "summary_respawns": ("0", 0.93, False),
+        }
+        fake_crnn = _FakeCrnn(ok_map)
+        eng_ok = _FakeOcrEngine()
+        memo: dict = {}
+
+        with mock.patch.object(summary_gate, "crop_summary_gated", return_value=(all_crops, {})):
+            res, probs = summary_page.read_summary(eng_ok, img, self.cfg_sum, memo=memo, crnn=fake_crnn)
+
+        self.assertEqual(eng_ok.calls, 0)
+        self.assertEqual(probs, [])
+        self.assertTrue(all(r["status"] == "ok" for r in res.values()))
+        self.assertEqual(res["kda"]["value"], (3, 1, 2))
+        self.assertEqual(res["damage"]["value"], 1234)
+        self.assertEqual(res["survival_time"]["value"], "12:34")
+        self.assertEqual(res["placement"]["value"], 4)
+        self.assertEqual(res["squad_kills"]["value"], 9)
+        self.assertEqual(res["revives"]["value"], 1)
+        self.assertEqual(res["respawns"]["value"], 0)
+
+        # 同图同缓存二次读取命中复用 不重复调用主推理器
+        calls_after_first = fake_crnn.calls
+        with mock.patch.object(summary_gate, "crop_summary_gated", return_value=(all_crops, {})):
+            res_reused, _ = summary_page.read_summary(eng_ok, img, self.cfg_sum, memo=memo, crnn=fake_crnn)
+        self.assertEqual(eng_ok.calls, 0)
+        self.assertEqual(fake_crnn.calls, calls_after_first)
+        self.assertTrue(all(r.get("reused") is True for r in res_reused.values()))
+
+        # 右缘截断与滑入期门控抑制时不唤醒旧引擎
+        sup_crops = {k: piece for k in all_names if k not in ("summary_placement", "summary_squad_kills")}
+        sup_skipped = {"summary_placement": "edge_clipped", "summary_squad_kills": "placement_sliding"}
+        eng_sup = _FakeOcrEngine()
+        with mock.patch.object(summary_gate, "crop_summary_gated", return_value=(sup_crops, sup_skipped)):
+            res_sup, _ = summary_page.read_summary(eng_sup, img, self.cfg_sum, memo={}, crnn=_FakeCrnn(ok_map))
+        self.assertEqual(eng_sup.calls, 0)
+        self.assertEqual(res_sup["placement"]["status"], "not_found")
+        self.assertEqual(res_sup["squad_kills"]["status"], "not_found")
+        self.assertEqual(res_sup["damage"]["status"], "ok")
+
+        # 缺失前缀连续前两次压制 第三次才允许回退旧引擎
+        np_crops = {k: piece for k in all_names if k != "summary_placement"}
+        np_skipped = {"summary_placement": "no_prefix"}
+        memo_np: dict = {}
+        eng_np = _FakeOcrEngine(default_text="7", default_score=0.99)
+        with mock.patch.object(summary_gate, "crop_summary_gated", return_value=(np_crops, np_skipped)):
+            r1, _ = summary_page.read_summary(eng_np, img, self.cfg_sum, memo=memo_np, crnn=_FakeCrnn(ok_map))
+            self.assertEqual(eng_np.calls, 0)
+            self.assertEqual(r1["placement"]["status"], "not_found")
+            r2, _ = summary_page.read_summary(eng_np, img, self.cfg_sum, memo=memo_np, crnn=_FakeCrnn(ok_map))
+            self.assertEqual(eng_np.calls, 0)
+            self.assertEqual(r2["placement"]["status"], "not_found")
+            r3, _ = summary_page.read_summary(eng_np, img, self.cfg_sum, memo=memo_np, crnn=_FakeCrnn(ok_map))
+            self.assertEqual(eng_np.calls, 1)
+            self.assertEqual(r3["placement"]["value"], 7)
+
+        # 仅伤害字段拒识时只回退伤害到旧引擎 其余六项保留主推理结果
+        dmg_rej_map = {**ok_map, "summary_damage": ("", 0.0, True)}
+        eng_dmg_fb = _FakeOcrEngine(default_text="555", default_score=0.99)
+        with mock.patch.object(summary_gate, "crop_summary_gated", return_value=(all_crops, {})):
+            res_fb, _ = summary_page.read_summary(eng_dmg_fb, img, self.cfg_sum, memo={}, crnn=_FakeCrnn(dmg_rej_map))
+        self.assertEqual(eng_dmg_fb.calls, 1)
+        self.assertEqual(res_fb["damage"]["value"], 555)
+        self.assertEqual(res_fb["kda"]["value"], (3, 1, 2))
+        self.assertEqual(res_fb["placement"]["value"], 4)
+
+        # 传入自定义区域覆盖时完全跳过主推理器
+        crnn_skip = _FakeCrnn(ok_map)
+        eng_roi = _FakeOcrEngine(default_text="1", default_score=0.99)
+        summary_page.read_summary(
+            eng_roi, img, self.cfg_sum, roi_overrides={"damage": (748, 472, 180, 46)}, crnn=crnn_skip
+        )
+        self.assertEqual(crnn_skip.calls, 0)
+
+        # 影子模式返回旧引擎结果并在数值差异时记录比对日志
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        os.environ[cr.ENV_MAIN_CRNN] = "shadow"
+        try:
+            eng_sh = _FakeOcrEngine(default_text="5", default_score=0.99)
+            with (
+                mock.patch.object(summary_gate, "crop_summary_gated", return_value=(all_crops, {})),
+                mock.patch.object(bridge, "log_crnn_ab_diff") as spy_log,
+            ):
+                res_sh, _ = summary_page.read_summary(eng_sh, img, self.cfg_sum, crnn=_FakeCrnn(ok_map))
+            self.assertEqual(eng_sh.calls, 7)
+            self.assertEqual(res_sh["damage"]["value"], 5)
+            self.assertTrue(
+                any(
+                    c.args[:3] == ("summary", "damage", 1234) and c.args[4] == 5
+                    for c in spy_log.call_args_list
+                )
+            )
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+
+    def test_teammates_read_primary_empty_slot_wildcard_and_fallback(self):
+        """校验队友主推理 空槽位跳过 外卡跳过 单字段回退与覆盖跳过"""
+        img = np.full((1080, 1920, 3), 64, dtype=np.uint8)
+        piece = np.full((24, 64, 3), 128, dtype=np.uint8)
+        left_fields = ("kda", "damage", "survival_time", "revives", "respawns")
+        crops_left = {f"summary_left_{f}": piece for f in left_fields}
+        skipped_right = {f"summary_right_{f}": "empty_teammate_slot" for f in left_fields}
+        tm_map = {
+            "summary_left_kda": ("2/1/3", 0.98, False),
+            "summary_left_damage": ("888", 0.97, False),
+            "summary_left_survival_time": ("08:45", 0.96, False),
+            "summary_left_revives": ("1", 0.95, False),
+            "summary_left_respawns": ("0", 0.94, False),
+        }
+        # 仅名字与编号调用旧引擎 右侧返回空文本避免生成幽灵队友
+        eng_ok = _FakeOcrEngine(
+            texts_by_call=[("AlphaMate", 0.99), ("01234567890123456", 0.99), ("", 0.0), ("", 0.0)]
+        )
+        with mock.patch.object(summary_gate, "crop_teammates_gated", return_value=(crops_left, skipped_right)):
+            mates = teammates.read_teammates(eng_ok, img, self.cfg_sum, crnn=_FakeCrnn(tm_map))
+
+        self.assertEqual(eng_ok.calls, 4)
+        self.assertEqual(len(mates), 1)
+        left = mates[0]
+        self.assertEqual(left["slot"], "left")
+        self.assertEqual((left["kills"], left["assists"], left["knockdowns"]), (2, 1, 3))
+        self.assertEqual(left["damage"], 888)
+        self.assertEqual(left["survival_time"], 525)
+        self.assertEqual(left["revives"], 1)
+        self.assertEqual(left["respawns"], 0)
+
+        # 外卡模式跳过急救与重生两项
+        crnn_wc = _FakeCrnn(tm_map)
+        crops_wc = {f"summary_left_{f}": piece for f in ("kda", "damage", "survival_time")}
+        eng_wc = _FakeOcrEngine(
+            texts_by_call=[("AlphaMate", 0.99), ("01234567890123456", 0.99), ("", 0.0), ("", 0.0)]
+        )
+        with mock.patch.object(summary_gate, "crop_teammates_gated", return_value=(crops_wc, skipped_right)):
+            mates_wc = teammates.read_teammates(eng_wc, img, self.cfg_sum, mode="wildcard", crnn=crnn_wc)
+        self.assertNotIn("summary_left_revives", crnn_wc.last_fields)
+        self.assertNotIn("summary_left_respawns", crnn_wc.last_fields)
+        self.assertIsNone(mates_wc[0]["revives"])
+        self.assertIsNone(mates_wc[0]["respawns"])
+
+        # 左侧仅伤害拒识时只有伤害回退旧引擎
+        tm_dmg_rej = {**tm_map, "summary_left_damage": ("", 0.0, True)}
+        eng_fb = _FakeOcrEngine(
+            texts_by_call=[("999", 0.99), ("AlphaMate", 0.99), ("01234567890123456", 0.99), ("", 0.0), ("", 0.0)]
+        )
+        with mock.patch.object(summary_gate, "crop_teammates_gated", return_value=(crops_left, skipped_right)):
+            mates_fb = teammates.read_teammates(eng_fb, img, self.cfg_sum, crnn=_FakeCrnn(tm_dmg_rej))
+        self.assertEqual(eng_fb.calls, 5)
+        self.assertEqual(mates_fb[0]["damage"], 999)
+        self.assertEqual((mates_fb[0]["kills"], mates_fb[0]["assists"], mates_fb[0]["knockdowns"]), (2, 1, 3))
+
+        # 传入自定义区域覆盖时跳过主推理器
+        crnn_roi = _FakeCrnn(tm_map)
+        eng_roi = _FakeOcrEngine(default_text="", default_score=0.0)
+        teammates.read_teammates(
+            eng_roi, img, self.cfg_sum, roi_overrides={"damage": (748, 472, 180, 46)}, crnn=crnn_roi
+        )
+        self.assertEqual(crnn_roi.calls, 0)
+
+    def test_xp_read_xp_primary_s31_gate_dual_lock_and_trilingual(self):
+        """校验经验明细主推理 三语兼容 旧版布局保护 双代数锁与影子模式"""
+        img = np.full((1080, 1920, 3), 64, dtype=np.uint8)
+        base_map = {
+            "xp_rp_shown": ("12", 0.98, False),
+            "xp_combat_total": ("30", 0.97, False),
+            "xp_bonus_total": ("2", 0.96, False),
+            "xp_placement_total": ("-20", 0.98, False),
+            "xp_kills_count": ("2", 0.97, False),
+            "xp_kills_pts": ("20", 0.97, False),
+            "xp_assists_count": ("1", 0.96, False),
+            "xp_assists_pts": ("10", 0.96, False),
+            "xp_placement_rank": ("11", 0.98, False),
+            "xp_placement_pts": ("20", 0.97, False),
+            "xp_entry_fee": ("-40", 0.98, False),
+            "xp_progress": ("707", 0.97, False),
+        }
+
+        for lang_tag, cfg, next_txt in (
+            ("zh-CN", self.cfg_xp_cn, "43 RP ▶ 黄金 IV"),
+            ("zh-TW", self.cfg_xp_tw, "43 RP ▶ 黃金 IV"),
+            ("en", self.cfg_xp_en, "43 RP ▶ GOLD IV"),
+        ):
+            eng = _FakeOcrEngine(texts_by_call=[(next_txt, 0.99)])
+            fake_crnn = _FakeCrnn(base_map)
+            res, probs = xp_page.read_xp(eng, img, cfg, crnn=fake_crnn)
+            self.assertEqual(eng.calls, 1, lang_tag)
+            self.assertEqual(fake_crnn.calls, 1, lang_tag)
+            self.assertEqual(probs, [], lang_tag)
+            self.assertEqual(res["placement"], 11, lang_tag)
+            self.assertEqual(res["kills"], 2, lang_tag)
+            self.assertEqual(res["assists"], 1, lang_tag)
+            self.assertEqual(res["rp_delta"], 12, lang_tag)
+            self.assertEqual(res["rank_progress"], 707, lang_tag)
+
+        # 旧赛季布局下禁用主推理进度裁片 防止误读零起点并由旧引擎兜底
+        eng_s30_cn = _FakeOcrEngine(
+            texts_by_call=[("下一段位：白金 II", 0.99), ("0 排位点数", 0.99), ("120 排位点数", 0.99)]
+        )
+        crnn_s30_cn = _FakeCrnn(base_map)
+        res_s30_cn, _ = xp_page.read_xp(eng_s30_cn, img, self.cfg_xp_cn, crnn=crnn_s30_cn)
+        self.assertNotIn("xp_progress", crnn_s30_cn.last_fields)
+        self.assertEqual(res_s30_cn["rank_progress"], 120)
+
+        eng_s30_en = _FakeOcrEngine(
+            texts_by_call=[("NEXT RANK: PLATINUM I", 0.99), ("306 RP", 0.99)]
+        )
+        crnn_s30_en = _FakeCrnn(base_map)
+        res_s30_en, _ = xp_page.read_xp(eng_s30_en, img, self.cfg_xp_en, crnn=crnn_s30_en)
+        self.assertNotIn("xp_progress", crnn_s30_en.last_fields)
+        self.assertEqual(res_s30_en["rank_progress"], 306)
+
+        # 第二重代数锁失配时同时丢弃名次与参赛花费交由旧引擎重读
+        bad_lock_map = {**base_map, "xp_placement_pts": ("5", 0.97, False)}
+        eng_lock_fb = _FakeOcrEngine(
+            texts_by_call=[("43 RP ▶ 黄金 IV", 0.99), ("第11 20 RP", 0.99), ("-40 RP", 0.99)]
+        )
+        res_lock, probs_lock = xp_page.read_xp(eng_lock_fb, img, self.cfg_xp_cn, crnn=_FakeCrnn(bad_lock_map))
+        self.assertEqual(eng_lock_fb.calls, 3)
+        self.assertEqual(res_lock["placement"], 11)
+        self.assertEqual(res_lock["raw"]["entry_fee"], "-40 RP")
+        self.assertEqual(probs_lock, [])
+
+        # 显式传入自定义区域框时完全跳过主推理器
+        crnn_roi = _FakeCrnn(base_map)
+        eng_roi = _FakeOcrEngine(default_text="", default_score=0.0)
+        xp_page.read_xp(
+            eng_roi, img, self.cfg_xp_cn, field_rois={"rp_shown": (830, 214, 170, 50)}, crnn=crnn_roi
+        )
+        self.assertEqual(crnn_roi.calls, 0)
+
+        # 影子模式保留旧引擎结果并按明细字段记录差异日志
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        os.environ[cr.ENV_MAIN_CRNN] = "shadow"
+        try:
+            eng_sh = _FakeOcrEngine(
+                texts_by_call=[
+                    ("+20", 0.99),
+                    ("707 RP", 0.99),
+                    ("43 RP ▶ 黄金 IV", 0.99),
+                    ("38 RP", 0.99),
+                    ("2 RP", 0.99),
+                    ("-20 RP", 0.99),
+                    ("2 20 RP", 0.99),
+                    ("1 10 RP", 0.99),
+                    ("第11 20 RP", 0.99),
+                    ("-40 RP", 0.99),
+                ]
+            )
+            with mock.patch.object(bridge, "log_crnn_ab_diff") as spy_log:
+                res_sh, _ = xp_page.read_xp(eng_sh, img, self.cfg_xp_cn, crnn=_FakeCrnn(base_map))
+            self.assertEqual(res_sh["rp_delta"], 20)
+            self.assertTrue(
+                any(
+                    c.args[:3] == ("xp_detail", "rp_shown", 12) and c.args[4] == 20
+                    for c in spy_log.call_args_list
+                )
+            )
         finally:
             if old_env is None:
                 os.environ.pop(cr.ENV_MAIN_CRNN, None)

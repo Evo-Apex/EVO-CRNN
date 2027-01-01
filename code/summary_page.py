@@ -155,10 +155,47 @@ def _read_piece(engine, piece, name, spec, cfg, *, strict=False):
     return out
 
 
-def read_summary(engine, img, cfg, save_crops=False, memo=None, roi_overrides=None):
+def read_summary(engine, img, cfg, save_crops=False, memo=None, roi_overrides=None, *, crnn=None):
     """memo：同一次停在总结页时传同一个字典，没变的项不再识别（见 read_field）。"""
+    mode, inf = "off", None
+    crnn_main_bridge = None
+    if not roi_overrides and not save_crops:
+        import crnn_main_bridge as _bridge
+
+        crnn_main_bridge = _bridge
+        mode, inf = crnn_main_bridge.resolve_main_crnn(engine, crnn=crnn)
+        if mode == "primary" and inf is not None:
+            # 主模式优先批量识别 单字段缺失或拒识时单独回退
+            import crnn_postmatch_bridge
+
+            partial, fallback_fields = crnn_postmatch_bridge.read_summary_via_crnn(
+                img, cfg, inf, memo=memo
+            )
+            results = {}
+            for name, spec in cfg["fields"].items():
+                if name in partial and name not in fallback_fields:
+                    results[name] = partial[name]
+                else:
+                    results[name] = read_field(engine, img, name, spec, cfg, save_crops, memo, roi_overrides)
+            return results, summary_problems(results)
+
     results = {name: read_field(engine, img, name, spec, cfg, save_crops, memo, roi_overrides)
                for name, spec in cfg["fields"].items()}
+    if not roi_overrides and not save_crops and mode == "shadow" and inf is not None and crnn_main_bridge is not None:
+        # 影子模式保留旧引擎结果 仅记录数值差异
+        import crnn_postmatch_bridge
+
+        partial, _ = crnn_postmatch_bridge.read_summary_via_crnn(img, cfg, inf, memo=None)
+        for name, cr_row in partial.items():
+            if name in results and cr_row.get("status") == "ok" and cr_row.get("value") != results[name].get("value"):
+                crnn_main_bridge.log_crnn_ab_diff(
+                    "summary",
+                    name,
+                    cr_row["value"],
+                    cr_row.get("score"),
+                    results[name].get("value"),
+                    results[name].get("score"),
+                )
     return results, summary_problems(results)
 
 

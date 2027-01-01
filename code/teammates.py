@@ -80,7 +80,7 @@ def _read_with_margin(read, box, derived, *, name=False):
     return None
 
 
-def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=None):
+def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=None, crnn=None):
     """返回队友列表（左边的在前），每人一个字典：slot（left / right）、name、player_id、kills、assists、knockdowns、
     damage、survival_time（秒）、revives、respawns，读不准的为 None；problems：哪几项没读准（写日志用）；
     patched：哪几项是在 fallback 那一帧上补到的（写日志用）。
@@ -95,6 +95,29 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
     team, name_cfg = cfg["teammates"], load_config(NAME_CONFIG)
     skip = set(skip_fields(cfg, mode))
     frames = [img] if fallback is None else [img, fallback]
+    crnn_mode, inf = "off", None
+    crnn_main_bridge = None
+    crnn_postmatch_bridge = None
+    frame_crnn = {}
+    if not roi_overrides:
+        import crnn_main_bridge as _bridge
+
+        crnn_main_bridge = _bridge
+        crnn_mode, inf = crnn_main_bridge.resolve_main_crnn(engine, crnn=crnn)
+        if crnn_mode in ("primary", "shadow") and inf is not None:
+            import crnn_postmatch_bridge as _pm_bridge
+
+            crnn_postmatch_bridge = _pm_bridge
+
+    def get_frame_crnn(frame):
+        # 按帧懒加载共享推理结果 两张卡片共用一次批处理
+        key = id(frame)
+        if key not in frame_crnn:
+            frame_crnn[key] = crnn_postmatch_bridge.read_teammates_numeric_via_crnn(
+                frame, cfg, inf, skip=skip
+            )
+        return frame_crnn[key]
+
     # 补读帧尺寸不同时，不能直接照搬当前截图的像素坐标。
     boxes = (derive_teammate_rois(
         roi_overrides, img.shape[1::-1], cfg,
@@ -114,7 +137,14 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
                 continue
             spec = {**cfg["fields"][name], "roi": shift(cfg["fields"][name]["roi"], dx)}
 
-            def field(frame, name=name, spec=spec):
+            def field(frame, name=name, spec=spec, slot=slot):
+                if crnn_mode == "primary" and crnn_postmatch_bridge is not None:
+                    vals_map, fb_map, empty_slots = get_frame_crnn(frame)
+                    if slot in empty_slots:
+                        # 空槽位跳过数字字段识别 避免唤醒旧引擎
+                        return None
+                    if name in vals_map.get(slot, {}) and name not in fb_map.get(slot, set()):
+                        return vals_map[slot][name]
                 box = pixel_roi(frame, name)
 
                 def read(roi):
@@ -131,6 +161,14 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
                 return _read_with_margin(read, box, prefix + name not in (roi_overrides or {}))
 
             values[name], index = first_read(frames, field)
+            if crnn_mode == "shadow" and crnn_postmatch_bridge is not None and crnn_main_bridge is not None:
+                # 影子模式保留旧引擎数值 仅记录非空差异
+                vals_map, _, _ = get_frame_crnn(img)
+                cr_val = vals_map.get(slot, {}).get(name)
+                if cr_val is not None and cr_val != values[name]:
+                    crnn_main_bridge.log_crnn_ab_diff(
+                        "teammates", f"{slot}_{name}", cr_val, None, values[name], None
+                    )
             if values[name] is None:
                 problems.append(spec["label"])
             elif index:
