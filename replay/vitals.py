@@ -111,6 +111,78 @@ def _circular_hue_median_deg(hues_deg: Sequence[float]) -> float | None:
     return float((mean_ang + float(np.median(offsets))) % 360.0)
 
 
+# 闭合色板常量 覆盖常规与红绿蓝三种色盲合法队友色相并排除导播纯绿与双红污染
+_WARM_HUE_RANGE: tuple[float, float] = (24.0, 66.0)
+_CYAN_BLUE_HUE_RANGE: tuple[float, float] = (155.0, 235.0)
+_YELLOW_GREEN_HUE_RANGE: tuple[float, float] = (66.0, 92.0)
+_MIN_TEAMMATE_HUE_SEP_DEG: float = 26.0
+
+
+def _norm_valid_hue_deg(hue: float | None) -> float | None:
+    if hue is None or isinstance(hue, bool):
+        return None
+    val = float(hue)
+    if not math.isfinite(val):
+        return None
+    return val % 360.0
+
+
+def _is_warm_teammate_hue(hue_deg: float) -> bool:
+    return _WARM_HUE_RANGE[0] <= hue_deg <= _WARM_HUE_RANGE[1]
+
+
+def _is_companion_teammate_hue(hue_deg: float) -> bool:
+    return (
+        (_CYAN_BLUE_HUE_RANGE[0] <= hue_deg <= _CYAN_BLUE_HUE_RANGE[1])
+        or (_YELLOW_GREEN_HUE_RANGE[0] < hue_deg <= _YELLOW_GREEN_HUE_RANGE[1])
+        or (hue_deg >= 305.0 or hue_deg <= 12.0)
+    )
+
+
+def validate_or_fallback_teammate_hues(
+    h0: float | None,
+    h1: float | None,
+    *,
+    default: tuple[float, float] = (176.0, 38.0),
+) -> tuple[tuple[float, float], bool, str]:
+    """校验双队友色相是否满足闭合色板物理守卫 异常时回退默认先验并返回原因码"""
+    def_out = (float(default[0]) % 360.0, float(default[1]) % 360.0)
+    v0 = _norm_valid_hue_deg(h0)
+    v1 = _norm_valid_hue_deg(h1)
+
+    if v0 is None and v1 is None:
+        return def_out, True, "missing_hue"
+
+    # 任一槽位缺失或非有限数时 合法单槽按互补默认补齐 否则整体回退
+    if v0 is None or v1 is None:
+        kept = v0 if v0 is not None else v1
+        assert kept is not None
+        if _is_warm_teammate_hue(kept):
+            fill = def_out[0] if _is_companion_teammate_hue(def_out[0]) else (
+                def_out[1] if _is_companion_teammate_hue(def_out[1]) else 176.0
+            )
+        elif _is_companion_teammate_hue(kept):
+            fill = def_out[1] if _is_warm_teammate_hue(def_out[1]) else (
+                def_out[0] if _is_warm_teammate_hue(def_out[0]) else 38.0
+            )
+        else:
+            return def_out, True, "out_of_palette"
+        return ((kept, fill) if v0 is not None else (fill, kept)), True, "partial_missing_hue"
+
+    # 双槽色相过近或同色时判定为战队边框污染并回退默认色板
+    if _hue_dist_deg(v0, v1) < _MIN_TEAMMATE_HUE_SEP_DEG:
+        return def_out, True, "duplicate_hue"
+
+    # 常规与全部色盲双队友色相必为恰好一暖黄橙槽配一合法伴随槽
+    pair_ok = (
+        (_is_warm_teammate_hue(v0) and _is_companion_teammate_hue(v1))
+        or (_is_warm_teammate_hue(v1) and _is_companion_teammate_hue(v0))
+    )
+    if not pair_ok:
+        return def_out, True, "out_of_palette"
+    return (v0, v1), False, "ok"
+
+
 def _last_run_hit_5(on_1d: np.ndarray) -> int:
     """五点整数滑窗定位水平亮条最右有效像素下标 未命中返回负一"""
     n = on_1d.shape[0]

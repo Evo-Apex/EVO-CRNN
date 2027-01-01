@@ -127,6 +127,7 @@ from .vitals import (
     SquadVitalsTick,
     extract_squad_vitals_1d,
     solve_vitals_timeline,
+    validate_or_fallback_teammate_hues,
 )
 
 __all__ = [
@@ -236,5 +237,6 @@ __all__ = [
     "solve_teammate_spread_timeline",
     "solve_vitals_timeline",
     "unsqueeze_crop_to_base_aspect",
+    "validate_or_fallback_teammate_hues",
     "wrap_deg",
 ]

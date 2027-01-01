@@ -18,6 +18,7 @@ from replay.teammate_spread import (
     extract_minimap_teammate_blobs_96,
     solve_teammate_spread_timeline,
 )
+from replay import validate_or_fallback_teammate_hues
 from replay.vitals import SquadVitalsTick, extract_squad_vitals_1d, solve_vitals_timeline
 
 
@@ -389,6 +390,105 @@ class TestInMatchMicroHud(unittest.TestCase):
         cv2.circle(mm_rot, (int(round(47.5 + 36.5)), 48), 2, (165, 195, 45), -1)
         rot_blobs = extract_minimap_teammate_blobs_96(mm_rot, is_rot=True)
         self.assertTrue(any(bl.clamped for bl in rot_blobs))
+
+    def test_validate_or_fallback_teammate_hues_palette_guard(self) -> None:
+        # 常规与反序以及红绿蓝三种色盲合法双队友色相必须原样放行
+        valid_pairs = [
+            ((176.0, 38.0), (176.0, 38.0)),
+            ((38.0, 176.0), (38.0, 176.0)),
+            ((72.0, 38.0), (72.0, 38.0)),
+            ((38.0, 82.0), (38.0, 82.0)),
+            ((340.0, 42.0), (340.0, 42.0)),
+            ((355.0, 40.0), (355.0, 40.0)),
+            ((5.0, 40.0), (5.0, 40.0)),
+            ((210.0, 40.0), (210.0, 40.0)),
+            ((40.0, 228.0), (40.0, 228.0)),
+            ((155.0, 24.0), (155.0, 24.0)),
+            ((235.0, 66.0), (235.0, 66.0)),
+            ((305.0, 45.0), (305.0, 45.0)),
+            ((318.75, 60.0), (318.75, 60.0)),
+            ((325.0, 45.0), (325.0, 45.0)),
+            ((12.0, 45.0), (12.0, 45.0)),
+            ((92.0, 38.0), (92.0, 38.0)),
+            # 负角与超三百六十度输入须先规整到标准圆周角
+            ((-184.0, 398.0), (176.0, 38.0)),
+            ((-20.0, 402.0), (340.0, 42.0)),
+            ((360.0, 38.0), (0.0, 38.0)),
+        ]
+        for (h0, h1), expected in valid_pairs:
+            out, fell_back, reason = validate_or_fallback_teammate_hues(h0, h1)
+            self.assertFalse(fell_back, msg=f"pair={(h0, h1)} fell_back reason={reason}")
+            self.assertEqual(reason, "ok")
+            self.assertAlmostEqual(out[0], expected[0], places=6)
+            self.assertAlmostEqual(out[1], expected[1], places=6)
+
+        # 导播污染同色色相与双相近色必须触发重复色相回退
+        dup_cases = [
+            (32.0, 32.0),
+            (35.0, 50.0),
+            (350.0, 10.0),
+            (72.0, 60.0),
+        ]
+        for h0, h1 in dup_cases:
+            out, fell_back, reason = validate_or_fallback_teammate_hues(h0, h1)
+            self.assertEqual(out, (176.0, 38.0), msg=f"dup={(h0, h1)}")
+            self.assertTrue(fell_back)
+            self.assertEqual(reason, "duplicate_hue")
+
+        # 导播单色系污染及双红双蓝双绿双暖等非法组合必须整体回退默认色板
+        invalid_pairs = [
+            (110.0, 75.0),
+            (8.0, 340.0),
+            (10.0, 330.0),
+            (170.0, 210.0),
+            (100.0, 135.0),
+            (120.0, 38.0),
+            (25.0, 65.0),
+            (25.0, 66.0),
+            (66.0, 38.0),
+            (280.0, 38.0),
+        ]
+        for h0, h1 in invalid_pairs:
+            out, fell_back, reason = validate_or_fallback_teammate_hues(h0, h1)
+            self.assertEqual(out, (176.0, 38.0), msg=f"invalid={(h0, h1)}")
+            self.assertTrue(fell_back)
+            self.assertEqual(reason, "out_of_palette")
+
+        # 双槽均缺失或非有限数必须直接回退默认先验
+        for h0, h1 in [
+            (None, None),
+            (float("nan"), None),
+            (float("inf"), float("-inf")),
+            (None, float("nan")),
+        ]:
+            out, fell_back, reason = validate_or_fallback_teammate_hues(h0, h1)
+            self.assertEqual(out, (176.0, 38.0))
+            self.assertTrue(fell_back)
+            self.assertEqual(reason, "missing_hue")
+
+        # 仅单槽有效且落在合法单槽色带时保留该槽并按互补默认补齐
+        partial_cases = [
+            ((38.0, None), (38.0, 176.0)),
+            ((None, 38.0), (176.0, 38.0)),
+            ((66.0, None), (66.0, 176.0)),
+            ((176.0, None), (176.0, 38.0)),
+            ((None, 210.0), (38.0, 210.0)),
+            ((72.0, float("nan")), (72.0, 38.0)),
+            ((340.0, float("inf")), (340.0, 38.0)),
+            ((-184.0, None), (176.0, 38.0)),
+        ]
+        for (h0, h1), expected in partial_cases:
+            out, fell_back, reason = validate_or_fallback_teammate_hues(h0, h1)
+            self.assertEqual(out, expected, msg=f"partial={(h0, h1)}")
+            self.assertTrue(fell_back)
+            self.assertEqual(reason, "partial_missing_hue")
+
+        # 单槽有效但自身处于非法导播色带时必须整体回退默认色板
+        for h0, h1 in [(110.0, None), (None, 280.0), (18.0, float("nan")), (None, 140.0)]:
+            out, fell_back, reason = validate_or_fallback_teammate_hues(h0, h1)
+            self.assertEqual(out, (176.0, 38.0), msg=f"bad_partial={(h0, h1)}")
+            self.assertTrue(fell_back)
+            self.assertEqual(reason, "out_of_palette")
 
 
 if __name__ == "__main__":
