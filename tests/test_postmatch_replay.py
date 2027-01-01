@@ -2409,14 +2409,18 @@ class TestPostMatchReplay(unittest.TestCase):
             self.assertEqual(slots_map[0].state, "live")
             self.assertEqual(slots_map[1].state, "live")
 
-        # 四秒内遮挡使用卡尔曼外推 超过四秒后立即丢弃
+        # 四秒内遮挡使用卡尔曼外推 超过四秒后转入丢锁保持
         for i in (5, 6, 7, 8):
             slots_map = {m.slot: m for m in pts[i].mates}
             self.assertIn(0, slots_map)
             self.assertEqual(slots_map[0].state, "estimated")
             self.assertEqual(slots_map[0].source, "kalman")
         for i in (9, 10):
-            self.assertNotIn(0, {m.slot for m in pts[i].mates})
+            slots_map = {m.slot: m for m in pts[i].mates}
+            self.assertIn(0, slots_map)
+            self.assertEqual(slots_map[0].state, "lost_hold")
+            self.assertEqual(slots_map[0].source, "hold")
+            self.assertIsNone(slots_map[0].dist_m)
 
         # 槽位零倒地遮挡期间冻结在最后位置且状态为倒地
         s0_14 = {m.slot: m for m in pts[14].mates}[0]
@@ -2428,8 +2432,9 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertAlmostEqual(s0_15.xy[0], s0_14.xy[0], delta=0.002)
         self.assertAlmostEqual(s0_15.xy[1], s0_14.xy[1], delta=0.002)
 
-        # 槽位一阵亡后不得出现在存活列表与超距方位列表中
+        # 槽位一阵亡后不得出现在存活列表与超距方位列表中并记录阵亡槽位
         for i in range(11, n_frames):
+            self.assertIn(1, pts[i].dead_slots)
             self.assertNotIn(1, {m.slot for m in pts[i].mates})
             self.assertNotIn(1, {o.slot for o in pts[i].oor_slots})
 
@@ -3343,6 +3348,324 @@ class TestPostMatchReplay(unittest.TestCase):
         far_out = rtel._stabilize_knocked_self_positions(far_samples, [{"t": 31.0, "type": "knocked"}], map_span_meters=2288.84)
         self.assertIsNone(far_out[1]["minimap_xy"])
         self.assertEqual(far_out[1]["minimap_state"], "lost")
+
+    def test_spectate_bridge_widened_8s_estimated_and_16s_lost_hold(self):
+        """校验观战轨迹八秒估算桥接 十五秒保持桥接 瞬移与超长断档拒接"""
+        import replay_trajectory as rtraj
+
+        span_m = 2000.0
+        mid_mm160 = np.full((160, 160, 3), 77, dtype=np.uint8)
+        mid_mm96 = np.full((96, 96, 3), 55, dtype=np.uint8)
+
+        # 八秒位移二十米应标为估算并保留中间槽位小地图图像
+        pts_8 = [
+            {"t": 0.0, "xy": [0.500, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+            {"t": 8.0, "xy": [0.510, 0.500], "state": "locked", "heading_deg": 20.0, "conf": 0.9},
+        ]
+        ctx_8 = [
+            {"t": 0.0, "mm_bgr_160": None, "mm_bgr_96": None, "sz4k": 664.0, "heading_deg": 0.0},
+            {"t": 8.0, "mm_bgr_160": None, "mm_bgr_96": None, "sz4k": 664.0, "heading_deg": 20.0},
+        ]
+        chunk_8 = [
+            {"t": 0.0, "mm_bgr_160": None, "mm_bgr_96": None},
+            {"t": 4.0, "mm_bgr_160": mid_mm160, "mm_bgr_96": mid_mm96},
+            {"t": 8.0, "mm_bgr_160": None, "mm_bgr_96": None},
+        ]
+        br_p8, br_c8 = rtraj._bridge_spectate_track_gaps(
+            pts_8, ctx_8, [0, 2], chunk_8, [0.0, 4.0, 8.0], [0.0, 10.0, 20.0], [object(), object(), object()], None, None, span_m
+        )
+        mids_8 = [p for p in br_p8 if 0.0 < float(p["t"]) < 8.0]
+        self.assertGreater(len(mids_8), 0)
+        self.assertTrue(all(p["state"] == "estimated" for p in mids_8))
+        mid_ctx_4 = next(c for c in br_c8 if abs(float(c["t"]) - 4.0) < 1e-6)
+        self.assertIs(mid_ctx_4["mm_bgr_160"], mid_mm160)
+
+        # 十五秒位移四十五米应桥接为丢锁保持态
+        pts_15 = [
+            {"t": 0.0, "xy": [0.500, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+            {"t": 15.0, "xy": [0.5225, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+        ]
+        ctx_15 = [
+            {"t": 0.0, "mm_bgr_160": None, "mm_bgr_96": None, "sz4k": 664.0, "heading_deg": 0.0},
+            {"t": 15.0, "mm_bgr_160": None, "mm_bgr_96": None, "sz4k": 664.0, "heading_deg": 0.0},
+        ]
+        chunk_15 = [{"t": 0.0}, {"t": 15.0}]
+        br_p15, _ = rtraj._bridge_spectate_track_gaps(
+            pts_15, ctx_15, [0, 1], chunk_15, [0.0, 15.0], [0.0, 0.0], [object(), object()], None, None, span_m
+        )
+        mids_15 = [p for p in br_p15 if 0.0 < float(p["t"]) < 15.0]
+        self.assertGreater(len(mids_15), 0)
+        self.assertTrue(all(p["state"] == "lost_hold" for p in mids_15))
+
+        # 八秒瞬移两百米超过速度上限禁止桥接
+        pts_tp = [
+            {"t": 0.0, "xy": [0.500, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+            {"t": 8.0, "xy": [0.600, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+        ]
+        br_ptp, _ = rtraj._bridge_spectate_track_gaps(
+            pts_tp, ctx_8, [0, 1], [{"t": 0.0}, {"t": 8.0}], [0.0, 8.0], [0.0, 0.0], [object(), object()], None, None, span_m
+        )
+        self.assertEqual(len(br_ptp), 2)
+
+        # 二十二秒断档超出二十秒上限禁止桥接
+        pts_22 = [
+            {"t": 0.0, "xy": [0.500, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+            {"t": 22.0, "xy": [0.510, 0.500], "state": "locked", "heading_deg": 0.0, "conf": 0.9},
+        ]
+        br_p22, _ = rtraj._bridge_spectate_track_gaps(
+            pts_22, ctx_15, [0, 1], [{"t": 0.0}, {"t": 22.0}], [0.0, 22.0], [0.0, 0.0], [object(), object()], None, None, span_m
+        )
+        self.assertEqual(len(br_p22), 2)
+
+    def test_teammates_16s_tunnel_lost_hold_and_dead_slots(self):
+        """校验十四秒隧道桥接 存活队友保持 方位保留与阵亡立即清除"""
+        import replay_teammates as rt
+        from replay_vision.atlas import MapTrackPoint
+
+        span_m = 2000.0
+        ts = [0.0, 4.0, 8.0, 14.0]
+        track_pts = [
+            MapTrackPoint(t=tv, segment_id=0, minimap_xy=(0.50, 0.50), minimap_conf=0.95, minimap_state="ok")
+            for tv in ts
+        ]
+        mate_states = [("alive", None)] * len(ts)
+        tunnel_in = []
+        for idx, tv in enumerate(ts):
+            if idx == 0:
+                mates = [rt.TeammateSlotFix(slot=0, xy=(0.50, 0.50), dist_m=0.0, state="live", source="dart160_v2")]
+            elif idx == 3:
+                mates = [rt.TeammateSlotFix(slot=0, xy=(0.53, 0.50), dist_m=60.0, state="live", source="dart160_v2")]
+            else:
+                mates = []
+            tunnel_in.append(
+                rt.TeammateTrackPoint(
+                    t=tv,
+                    segment_id=0,
+                    nearest_mate_m=mates[0].dist_m if mates else None,
+                    max_mate_m=mates[0].dist_m if mates else None,
+                    tracked_mates=len(mates),
+                    out_of_range_count=0,
+                    mates_xy=[m.xy for m in mates],
+                    mates=mates,
+                    oor_slots=[],
+                )
+            )
+        bridged = rt._bridge_teammate_gps_tunnels(tunnel_in, track_pts, mate_states, span_m)
+        for idx in (1, 2):
+            self.assertEqual(bridged[idx].tracked_mates, 1)
+            self.assertEqual(bridged[idx].mates[0].state, "estimated")
+            self.assertEqual(bridged[idx].mates[0].source, "tunnel")
+
+        # 存活缺失帧保持坐标且不计入跟踪计数 阵亡帧立即清除并记录阵亡槽位
+        hold_states = [("alive", None), ("alive", None), ("dead", None), ("alive", None)]
+        hold_in = [
+            rt.TeammateTrackPoint(
+                t=0.0,
+                segment_id=0,
+                nearest_mate_m=40.0,
+                max_mate_m=40.0,
+                tracked_mates=1,
+                out_of_range_count=0,
+                mates_xy=[(0.48, 0.50)],
+                mates=[rt.TeammateSlotFix(slot=0, xy=(0.48, 0.50), dist_m=40.0, state="live", source="dart160_v2")],
+                oor_slots=[],
+                dead_slots=(),
+            ),
+            rt.TeammateTrackPoint(
+                t=1.0,
+                segment_id=0,
+                nearest_mate_m=None,
+                max_mate_m=None,
+                tracked_mates=0,
+                out_of_range_count=1,
+                mates_xy=[],
+                mates=[],
+                oor_slots=[rt.TeammateOorBearing(slot=0, bearing_deg=90.0)],
+                dead_slots=(),
+            ),
+            rt.TeammateTrackPoint(
+                t=2.0,
+                segment_id=0,
+                nearest_mate_m=None,
+                max_mate_m=None,
+                tracked_mates=0,
+                out_of_range_count=0,
+                mates_xy=[],
+                mates=[],
+                oor_slots=[],
+                dead_slots=(0,),
+            ),
+            rt.TeammateTrackPoint(
+                t=3.0,
+                segment_id=0,
+                nearest_mate_m=None,
+                max_mate_m=None,
+                tracked_mates=0,
+                out_of_range_count=0,
+                mates_xy=[],
+                mates=[],
+                oor_slots=[],
+                dead_slots=(),
+            ),
+        ]
+        held = rt._hold_surviving_teammates(hold_in, hold_states, track_pts)
+        self.assertEqual(len(held[1].mates), 1)
+        self.assertEqual(held[1].mates[0].state, "lost_hold")
+        self.assertEqual(held[1].mates[0].source, "hold")
+        self.assertIsNone(held[1].mates[0].dist_m)
+        self.assertEqual(held[1].tracked_mates, 0)
+        self.assertIsNone(held[1].nearest_mate_m)
+        self.assertEqual(len(held[1].oor_slots), 1)
+        self.assertEqual(held[1].oor_slots[0].slot, 0)
+        self.assertEqual(held[2].mates, [])
+        self.assertEqual(held[2].dead_slots, (0,))
+        self.assertEqual(held[3].mates, [])
+
+    def test_spectate_cross_track_handoff_and_no_fabrication(self):
+        """校验观战跨段十五秒内种子衔接与超窗零伪造"""
+        import replay_spectate_mates as rsm
+        from replay_vision.teammate_dart160 import TeammateDart160Inferencer
+
+        class _EmptyDart(TeammateDart160Inferencer):
+            def __init__(self):
+                self._thresholds = {"t_birth": 0.44, "t_birth_2f": 0.28, "t_keep": 0.15, "ctr_birth_margin": 0.12}
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            def predict_frame(self, *args, **kwargs):
+                return {}
+
+        map_calib = {"span_meters": 2288.84, "minimap_sz4k_tiers": [664, 830]}
+        mm160 = np.full((160, 160, 3), 64, dtype=np.uint8)
+        mm96 = np.full((96, 96, 3), 64, dtype=np.uint8)
+        meta = {"teammates_legend_zh": ["命脉", "寻血猎犬"]}
+
+        # 两秒切换时第二段继承第一段被观战槽位一坐标为丢锁保持且不伪造距离
+        tracks_near = [
+            {
+                "track_id": 0,
+                "legend": "bloodhound",
+                "legend_zh": "寻血猎犬",
+                "points": [
+                    {"t": 516.0, "xy": [0.40, 0.56], "state": "locked", "conf": 0.9, "heading_deg": 0.0},
+                    {"t": 518.0, "xy": [0.42, 0.58], "state": "locked", "conf": 0.9, "heading_deg": 0.0},
+                ],
+            },
+            {
+                "track_id": 1,
+                "legend": "lifeline",
+                "legend_zh": "命脉",
+                "points": [
+                    {"t": 520.0, "xy": [0.50, 0.50], "state": "locked", "conf": 0.9, "heading_deg": 0.0},
+                    {"t": 522.0, "xy": [0.51, 0.50], "state": "locked", "conf": 0.9, "heading_deg": 0.0},
+                ],
+            },
+        ]
+        ctx_near = {
+            0: [{"t": 516.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0},
+                {"t": 518.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}],
+            1: [{"t": 520.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0},
+                {"t": 522.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}],
+        }
+        out_near = rsm.enrich_spectate_tracks_with_dart160(
+            tracks_near,
+            ctx_near,
+            map_calib,
+            match_meta=meta,
+            slot_hues=[120.0, 35.0],
+            minimap_rotate=False,
+            dart160_inferencer=_EmptyDart(),
+        )
+        self.assertEqual(out_near[0]["slot"], 1)
+        self.assertEqual(out_near[1]["slot"], 0)
+        for pt in out_near[1]["points"]:
+            mates = pt.get("mates") or []
+            self.assertEqual(len(mates), 1)
+            self.assertEqual(mates[0]["slot"], 1)
+            self.assertEqual(mates[0]["state"], "lost_hold")
+            self.assertEqual(mates[0]["source"], "hold")
+            self.assertIsNone(mates[0]["dist_m"])
+            self.assertEqual(mates[0]["xy"], [0.42, 0.58])
+
+        # 断档超过十五秒且无任何实测观测时禁止伪造幽灵队友
+        tracks_far = [
+            tracks_near[0],
+            {
+                "track_id": 1,
+                "legend": "lifeline",
+                "legend_zh": "命脉",
+                "points": [
+                    {"t": 540.0, "xy": [0.50, 0.50], "state": "locked", "conf": 0.9, "heading_deg": 0.0},
+                    {"t": 542.0, "xy": [0.51, 0.50], "state": "locked", "conf": 0.9, "heading_deg": 0.0},
+                ],
+            },
+        ]
+        ctx_far = {
+            0: ctx_near[0],
+            1: [{"t": 540.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0},
+                {"t": 542.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}],
+        }
+        out_far = rsm.enrich_spectate_tracks_with_dart160(
+            tracks_far,
+            ctx_far,
+            map_calib,
+            match_meta=meta,
+            slot_hues=[120.0, 35.0],
+            minimap_rotate=False,
+            dart160_inferencer=_EmptyDart(),
+        )
+        self.assertTrue(all(not p.get("mates") for p in out_far[1]["points"]))
+
+    def test_spatial_model_js_spectate_gap_and_dead_slots_hold(self):
+        """校验前端空间模型八秒估算 十五秒保持与阵亡槽位隐藏"""
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node 不可用")
+        model_path = Path(__file__).resolve().parent.parent / "panel" / "static" / "replay_spatial_model.js"
+        js = (
+            "const fs = require('fs');"
+            "const vm = require('vm');"
+            "const assert = require('assert');"
+            f"const src = fs.readFileSync({json.dumps(str(model_path))}, 'utf8');"
+            "const sandbox = { window: {} };"
+            "vm.runInNewContext(src, sandbox);"
+            "const M = sandbox.window.EvoReplaySpatialModel;"
+            "const sp8 = { spectateChains: [{ track_id: 0, slot: 0, t_start: 10, t_end: 18, legend: 'lifeline', legend_zh: '命脉', points: ["
+            "  { t: 10, xy: [0.40, 0.50], heading_deg: 0, state: 'locked', mates: [{ slot: 1, xy: [0.42, 0.50], dist_m: 40, state: 'live', source: 'dart160_spectate' }], oor_slots: [] },"
+            "  { t: 18, xy: [0.42, 0.50], heading_deg: 20, state: 'locked', mates: [{ slot: 1, xy: [0.44, 0.50], dist_m: 42, state: 'live', source: 'dart160_spectate' }], oor_slots: [] }"
+            "] }] };"
+            "const p8 = M.findSpectatePoseAt(sp8, 14);"
+            "assert.ok(p8);"
+            "assert.strictEqual(p8.state, 'estimated');"
+            "assert.strictEqual(p8.mates.length, 1);"
+            "assert.strictEqual(p8.mates[0].slot, 1);"
+            "const sp15 = { spectateChains: [{ track_id: 1, slot: 0, t_start: 10, t_end: 25, legend: 'lifeline', legend_zh: '命脉', points: ["
+            "  { t: 10, xy: [0.40, 0.50], heading_deg: 0, state: 'locked', mates: [{ slot: 1, xy: [0.42, 0.50], dist_m: 40, state: 'live', source: 'dart160_spectate' }], oor_slots: [] },"
+            "  { t: 25, xy: [0.45, 0.50], heading_deg: 0, state: 'locked', mates: [{ slot: 1, xy: [0.47, 0.50], dist_m: 44, state: 'live', source: 'dart160_spectate' }], oor_slots: [] }"
+            "] }] };"
+            "const p15 = M.findSpectatePoseAt(sp15, 17);"
+            "assert.ok(p15);"
+            "assert.strictEqual(p15.state, 'lost_hold');"
+            "assert.strictEqual(p15.mates.length, 1);"
+            "assert.strictEqual(p15.mates[0].state, 'lost_hold');"
+            "assert.strictEqual(p15.mates[0].dist_m, null);"
+            "const spTm = { spreadPts: ["
+            "  { t: 10, segment_id: 0, mates: [{ slot: 0, xy: [0.30, 0.40], dist_m: 30, state: 'live', source: 'dart160_v2' }, { slot: 1, xy: [0.60, 0.40], dist_m: 50, state: 'live', source: 'dart160_v2' }], dead_slots: [] },"
+            "  { t: 20, segment_id: 0, mates: [], dead_slots: [1] }"
+            "], allAnchors: [] };"
+            "const tm = M.interpolateTeammatesAt(spTm, 20, 0);"
+            "assert.strictEqual(tm.teammateSlots.length, 1);"
+            "assert.strictEqual(tm.teammateSlots[0].slot, 0);"
+            "assert.strictEqual(tm.teammateSlots[0].state, 'lost_hold');"
+            "assert.strictEqual(tm.teammateSlots[0].dist_m, null);"
+        )
+        proc = subprocess.run([node_bin, "-e", js], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 def main() -> int:

@@ -107,6 +107,71 @@ def _probe_spectate_slot_with_dart160(
     return None
 
 
+def _apply_spectate_other_hold(
+    pts_out: list[dict[str, Any]],
+    spec_slot: int,
+    prev_track_end: dict[int, tuple[float, list[float]]],
+) -> None:
+    """对观战段内另一存活队友执行最后位置保持并支持跨段衔接"""
+    if not pts_out:
+        return
+    other_slot = 1 - spec_slot
+    has_in_track_obs = any(
+        any(m.get("slot") == other_slot and m.get("state") != "lost_hold" for m in (p.get("mates") or ()))
+        or any(o.get("slot") == other_slot for o in (p.get("oor_slots") or ()))
+        for p in pts_out
+    )
+    seed_xy: list[float] | None = None
+    if other_slot in prev_track_end:
+        prev_t, prev_xy = prev_track_end[other_slot]
+        if 0.0 <= float(pts_out[0]["t"]) - prev_t <= 15.0:
+            seed_xy = [round(float(prev_xy[0]), 5), round(float(prev_xy[1]), 5)]
+    # 仅在段内有过观测或十五秒内跨段有种子坐标时才保持另一槽位
+    if has_in_track_obs or seed_xy is not None:
+        cur_hold_xy = seed_xy
+        for p in pts_out:
+            mates_list = list(p.get("mates") or [])
+            real_other = next(
+                (m for m in mates_list if m.get("slot") == other_slot and m.get("state") != "lost_hold"),
+                None,
+            )
+            if real_other is not None:
+                rxy = real_other.get("xy")
+                if isinstance(rxy, (list, tuple)) and len(rxy) >= 2:
+                    cur_hold_xy = [round(float(rxy[0]), 5), round(float(rxy[1]), 5)]
+            elif cur_hold_xy is not None and not any(m.get("slot") == other_slot for m in mates_list):
+                mates_list.append(
+                    {
+                        "slot": other_slot,
+                        "xy": [round(float(cur_hold_xy[0]), 5), round(float(cur_hold_xy[1]), 5)],
+                        "dist_m": None,
+                        "state": "lost_hold",
+                        "source": "hold",
+                    }
+                )
+                p["mates"] = mates_list
+    # 记录本段结束时刻被观战槽位与另一槽位的最后真实坐标供下段衔接
+    last_xy = pts_out[-1].get("xy")
+    if isinstance(last_xy, (list, tuple)) and len(last_xy) >= 2:
+        prev_track_end[spec_slot] = (
+            float(pts_out[-1]["t"]),
+            [round(float(last_xy[0]), 5), round(float(last_xy[1]), 5)],
+        )
+    for p in reversed(pts_out):
+        real_other = next(
+            (m for m in (p.get("mates") or ()) if m.get("slot") == other_slot and m.get("state") != "lost_hold"),
+            None,
+        )
+        if real_other is not None:
+            rxy = real_other.get("xy")
+            if isinstance(rxy, (list, tuple)) and len(rxy) >= 2:
+                prev_track_end[other_slot] = (
+                    float(p["t"]),
+                    [round(float(rxy[0]), 5), round(float(rxy[1]), 5)],
+                )
+            break
+
+
 def enrich_spectate_tracks_with_dart160(
     spectate_tracks: Sequence[Mapping[str, Any]],
     spectate_frame_ctx: Mapping[int, Sequence[Mapping[str, Any]]] | None,
@@ -177,6 +242,7 @@ def enrich_spectate_tracks_with_dart160(
         prepared.append((tr_out, pts_out, ctx_list, tid, spec_slot))
 
     out_tracks: list[dict[str, Any]] = []
+    prev_track_end: dict[int, tuple[float, list[float]]] = {}
     for tr_out, pts_out, ctx_list, tid, spec_slot in prepared:
         # 同局短观战段复用已确认的同传奇槽位归属
         if spec_slot is None and legend_to_slot:
@@ -269,6 +335,7 @@ def enrich_spectate_tracks_with_dart160(
                     frames_bgr_160=frames_160,
                     dart160_inferencer=dart_inf,
                     heatmap_inferencer=False,
+                    hold_surviving=False,
                 )
                 any_mates = False
                 for i, sp in enumerate(solved_pts):
@@ -296,5 +363,7 @@ def enrich_spectate_tracks_with_dart160(
                         ]
                 if any_mates:
                     tr_out["teammate_detector"] = "dart160_v2"
+        if spec_slot in (0, 1):
+            _apply_spectate_other_hold(pts_out, spec_slot, prev_track_end)
         out_tracks.append(tr_out)
     return out_tracks

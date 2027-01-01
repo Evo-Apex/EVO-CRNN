@@ -176,6 +176,7 @@ class TeammateTrackPoint:
     mates_xy: list[tuple[float, float]]
     mates: list[TeammateSlotFix]
     oor_slots: list[TeammateOorBearing]
+    dead_slots: tuple[int, ...] = ()
 
 
 def encode_minimap_crcb_48(mm_bgr_96: np.ndarray | None) -> np.ndarray | None:
@@ -671,8 +672,9 @@ def _bridge_teammate_gps_tunnels(
     mate_states: Sequence[tuple[str | None, str | None]],
     span_m: float,
     *,
-    max_gap_sec: float = 10.0,
+    max_gap_sec: float = 16.0,
     max_speed_m_s: float = 14.0,
+    allow_skydive_gap: bool = False,
 ) -> list[TeammateTrackPoint]:
     """对同段短时缺失队友执行双向锚定隧道平滑估算 显著抑制地图闪烁"""
     n = len(out_points)
@@ -703,7 +705,7 @@ def _bridge_teammate_gps_tunnels(
                 continue
             if any(mate_states[k][s] == "dead" for k in range(ia + 1, ib)):
                 continue
-            if any(track_points[k].minimap_state in ("lost", "skydive") for k in range(ia + 1, ib)):
+            if not allow_skydive_gap and any(track_points[k].minimap_state in ("lost", "skydive") for k in range(ia + 1, ib)):
                 continue
             xa, ya = mates_by_frame[ia][s].xy
             xb, yb = mates_by_frame[ib][s].xy
@@ -736,11 +738,73 @@ def _bridge_teammate_gps_tunnels(
                 segment_id=old.segment_id,
                 nearest_mate_m=round(min(dists), 1) if dists else None,
                 max_mate_m=round(max(dists), 1) if dists else None,
-                tracked_mates=len(mates),
+                tracked_mates=sum(1 for m in mates if m.state != "lost_hold"),
                 out_of_range_count=len(oors),
                 mates_xy=[m.xy for m in mates],
                 mates=mates,
                 oor_slots=oors,
+                dead_slots=old.dead_slots,
+            )
+        )
+    return rebuilt
+
+
+def _hold_surviving_teammates(
+    out_points: list[TeammateTrackPoint],
+    mate_states: Sequence[tuple[str | None, str | None]],
+    track_points: Sequence[MapTrackPoint] | None = None,
+) -> list[TeammateTrackPoint]:
+    """对同段存活队友保持最后已知位置 不污染距离与跟踪帧计数"""
+    if not out_points:
+        return out_points
+    mates_by_frame: list[dict[int, TeammateSlotFix]] = [
+        {m.slot: m for m in pt.mates} for pt in out_points
+    ]
+    last_fix: dict[int, tuple[int, tuple[float, float]]] = {}
+    changed = False
+    for i, old in enumerate(out_points):
+        seg = int(old.segment_id)
+        ms_i = mate_states[i] if i < len(mate_states) else (None, None)
+        mm_blocked = bool(
+            track_points is not None
+            and i < len(track_points)
+            and track_points[i].minimap_state in ("lost", "skydive")
+        )
+        # 队友阵亡立即清除保持 丢锁时保留超距方位角且不计入距离
+        for s in (0, 1):
+            if ms_i[s] == "dead":
+                last_fix.pop(s, None)
+            elif s in mates_by_frame[i]:
+                if mates_by_frame[i][s].state != "lost_hold":
+                    last_fix[s] = (seg, mates_by_frame[i][s].xy)
+            elif s in last_fix and last_fix[s][0] == seg and not mm_blocked:
+                mates_by_frame[i][s] = TeammateSlotFix(
+                    slot=s,
+                    xy=last_fix[s][1],
+                    dist_m=None,
+                    state="lost_hold",
+                    source="hold",
+                )
+                changed = True
+    if not changed:
+        return out_points
+    rebuilt: list[TeammateTrackPoint] = []
+    for i, old in enumerate(out_points):
+        mates = [mates_by_frame[i][s] for s in sorted(mates_by_frame[i])]
+        oors = list(old.oor_slots)
+        dists = [m.dist_m for m in mates if m.dist_m is not None]
+        rebuilt.append(
+            TeammateTrackPoint(
+                t=old.t,
+                segment_id=old.segment_id,
+                nearest_mate_m=round(min(dists), 1) if dists else None,
+                max_mate_m=round(max(dists), 1) if dists else None,
+                tracked_mates=sum(1 for m in mates if m.state != "lost_hold"),
+                out_of_range_count=len(oors),
+                mates_xy=[m.xy for m in mates],
+                mates=mates,
+                oor_slots=oors,
+                dead_slots=old.dead_slots,
             )
         )
     return rebuilt
@@ -767,6 +831,7 @@ def solve_teammate_tracks_atlas(
     heatmap_inferencer: TeammateHeatmapInferencer | bool | None = None,
     heatmap_model_dir: str | Path | None = None,
     heatmap_model_path: str | Path | None = None,
+    hold_surviving: bool = True,
 ) -> tuple[list[TeammateTrackPoint], list[float | None]]:
     """按无底图燕尾标 残差热图与纯视觉三级回退联合大地图锚点和卡尔曼滤波重建队友轨迹"""
     frame_len = len(frames_bgr_96) if len(frames_bgr_96) else (len(frames_bgr_160) if frames_bgr_160 is not None else 0)
@@ -1181,6 +1246,7 @@ def solve_teammate_tracks_atlas(
             k0 = (_SRC_RANK.get(mates[0].source, 0), _ST_RANK.get(mates[0].state, 0))
             k1 = (_SRC_RANK.get(mates[1].source, 0), _ST_RANK.get(mates[1].state, 0))
             mates = [mates[0] if k0 >= k1 else mates[1]]
+        dead_slots_i = tuple(s for s in (0, 1) if mate_states[i][s] == "dead")
         dists = [m.dist_m for m in mates if m.dist_m is not None]
         out_points.append(TeammateTrackPoint(
             t=round(t_cur, 3), segment_id=seg,
@@ -1188,7 +1254,11 @@ def solve_teammate_tracks_atlas(
             max_mate_m=round(max(dists), 1) if dists else None,
             tracked_mates=len(mates), out_of_range_count=len(oor_slots),
             mates_xy=[m.xy for m in mates], mates=mates, oor_slots=oor_slots,
+            dead_slots=dead_slots_i,
         ))
     if use_neural:
         out_points = _bridge_teammate_gps_tunnels(out_points, track_points, mate_states, span_m)
+    # 两条路径统一执行存活队友最后位置保持
+    if hold_surviving:
+        out_points = _hold_surviving_teammates(out_points, mate_states, track_points)
     return out_points, slot_hues

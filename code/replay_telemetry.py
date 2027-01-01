@@ -1308,7 +1308,12 @@ def synthesize_micro_hud_analytics(
             oor_n = sum(1 for p in spread_objs if p.out_of_range_count > 0 and p.tracked_mates == 0)
             pts_compact: list[dict[str, Any]] = []
             for p in spread_objs:
-                if not (p.tracked_mates > 0 or p.out_of_range_count > 0):
+                if not (
+                    p.tracked_mates > 0
+                    or p.out_of_range_count > 0
+                    or bool(getattr(p, "mates", None))
+                    or bool(getattr(p, "dead_slots", None))
+                ):
                     continue
                 row_p: dict[str, Any] = {
                     "t": round(float(p.t), 2),
@@ -1319,6 +1324,9 @@ def synthesize_micro_hud_analytics(
                     "out_of_range_count": int(p.out_of_range_count),
                     "mates_xy": [[round(float(x), 5), round(float(y), 5)] for x, y in p.mates_xy],
                 }
+                dead_slots_p = getattr(p, "dead_slots", None)
+                if dead_slots_p:
+                    row_p["dead_slots"] = [int(s) for s in dead_slots_p]
                 mates_detail = getattr(p, "mates", None)
                 if mates_detail:
                     row_p["mates"] = [

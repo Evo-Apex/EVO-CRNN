@@ -335,13 +335,15 @@ def _bridge_spectate_track_gaps(
         pa, pb = pts[k], pts[k + 1]
         ta, tb = float(pa["t"]), float(pb["t"])
         dt = tb - ta
-        if not (0.4 < dt <= 6.0):
+        if not (0.4 < dt <= 20.0):
             continue
         xa, ya = float(pa["xy"][0]), float(pa["xy"][1])
         xb, yb = float(pb["xy"][0]), float(pb["xy"][1])
         dist_m = math.hypot(xb - xa, yb - ya) * span_m
         if dist_m / dt > 14.0:
             continue
+        # 超过十二秒的桥接标为丢锁保持 避免伪装成短时平滑估算
+        bridge_state = "estimated" if dt <= 12.0 else "lost_hold"
         ha = float(pa["heading_deg"]) if pa.get("heading_deg") is not None else None
         hb = float(pb["heading_deg"]) if pb.get("heading_deg") is not None else None
         ia, ib = chunk_idxs[k], chunk_idxs[k + 1]
@@ -365,7 +367,7 @@ def _bridge_spectate_track_gaps(
                 {
                     "t": round(t_val, 3),
                     "xy": [round(ix, 4), round(iy, 4)],
-                    "state": "estimated",
+                    "state": bridge_state,
                     "heading_deg": hdg_round,
                     "conf": 0.0,
                 },
