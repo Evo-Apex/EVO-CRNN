@@ -615,6 +615,53 @@ def _parse_teammate_slot_1d(
     return None, None, None
 
 
+def _extract_swatch_hue_deg(
+    sw_std: np.ndarray,
+    sw_hsv: np.ndarray,
+    y0: int,
+    y1: int,
+    mate_state: str | None,
+    read_teammates: bool,
+) -> float | None:
+    """双层色标色相提取 存活态放行低饱和色盲粉紫并屏蔽下方升级横幅与倒地红闪"""
+    if read_teammates and mate_state != "alive":
+        return None
+    sub = sw_std[y0:y1, :]
+    cmax = np.maximum(np.maximum(sub[:, :, 0], sub[:, :, 1]), sub[:, :, 2])
+    cmin = np.minimum(np.minimum(sub[:, :, 0], sub[:, :, 1]), sub[:, :, 2])
+    ch = cmax.astype(np.int16) - cmin.astype(np.int16)
+    h_cv = sw_hsv[y0:y1, :, 0]
+    h_deg = h_cv.astype(np.float32) * 2.0
+
+    if not read_teammates:
+        # 未读队友状态时保守排除红闪区间 防止倒地告警污染色相
+        non_red = (h_cv >= 14) & (h_cv <= 166)
+        ys, xs = np.where((ch >= 55) & (cmax >= 110) & non_red)
+        if len(xs) >= 18:
+            h_med = _circular_hue_median_deg(h_deg[ys, xs].tolist())
+            return round(float(h_med), 1) if h_med is not None else None
+        return None
+
+    # 第一层优先采样高饱和鲜明边框 存活态已排除倒地红闪故放行全色环
+    ys, xs = np.where((ch >= 55) & (cmax >= 110))
+    if len(xs) >= 18:
+        h_med = _circular_hue_median_deg(h_deg[ys, xs].tolist())
+        return round(float(h_med), 1) if h_med is not None else None
+
+    # 第二层兜底低饱和色盲淡紫淡粉边框 取色度最高的四十五个像素抑制背景串色
+    ys2, xs2 = np.where((ch >= 18) & (cmax >= 95))
+    if len(xs2) >= 18:
+        ch_vals = ch[ys2, xs2]
+        if len(ch_vals) > 45:
+            top_idx = np.argpartition(ch_vals, -45)[-45:]
+            h_sel = h_deg[ys2[top_idx], xs2[top_idx]]
+        else:
+            h_sel = h_deg[ys2, xs2]
+        h_med = _circular_hue_median_deg(h_sel.tolist())
+        return round(float(h_med), 1) if h_med is not None else None
+    return None
+
+
 def extract_squad_vitals_1d(
     frame_bgr: np.ndarray,
     *,
@@ -685,21 +732,9 @@ def extract_squad_vitals_1d(
         if sw.size > 0 and sw.shape[0] >= 30 and sw.shape[1] >= 8:
             sw_std = sw if (sw.shape[0] == 118 and sw.shape[1] == 22) else cv2.resize(sw, (22, 118), interpolation=cv2.INTER_LINEAR)
             sw_hsv = cv2.cvtColor(sw_std, cv2.COLOR_BGR2HSV)
-            for idx_m, (y0, y1) in enumerate(((0, 54), (64, 118))):
-                sub = sw_std[y0:y1, :]
-                cmax = np.maximum(np.maximum(sub[:, :, 0], sub[:, :, 1]), sub[:, :, 2])
-                cmin = np.minimum(np.minimum(sub[:, :, 0], sub[:, :, 1]), sub[:, :, 2])
-                ch = cmax.astype(np.int16) - cmin.astype(np.int16)
-                h_cv = sw_hsv[y0:y1, :, 0]
-                # 排除倒地流血红闪色相 仅采有效高饱和队友身份边框像素
-                non_red = (h_cv >= 14) & (h_cv <= 166)
-                ys, xs = np.where((ch >= 55) & (cmax >= 110) & non_red)
-                if len(xs) >= 18:
-                    hue_val = round(float(np.median(h_cv[ys, xs])) * 2.0, 1)
-                    if idx_m == 0:
-                        mate1_hue = hue_val
-                    else:
-                        mate2_hue = hue_val
+            # 纵向收窄至四至四十四与六十八至一百零八行 避开卡片底部青色升级提示条
+            mate1_hue = _extract_swatch_hue_deg(sw_std, sw_hsv, 4, 44, mate1_state, read_teammates)
+            mate2_hue = _extract_swatch_hue_deg(sw_std, sw_hsv, 68, 108, mate2_state, read_teammates)
 
     return SquadVitalsTick(
         t=round(float(t_sec), 3),

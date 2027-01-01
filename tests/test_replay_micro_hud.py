@@ -262,6 +262,43 @@ class TestInMatchMicroHud(unittest.TestCase):
         assert f_sums[0].trade_ratio is not None
         self.assertGreater(f_sums[0].trade_ratio, 1.2)
 
+    def test_colorblind_muted_mauve_swatch_and_non_alive_guard(self) -> None:
+        # 模拟三色盲低饱和灰粉边框与卡片底部青色升级横幅 须准确采出灰粉而非误采青色
+        fr = _render_synthetic_hud_frame(
+            hp_pct=100,
+            shield_val=75,
+            mate1_hp=100,
+            mate2_hp=100,
+            mate1_swatch_bgr=(136, 114, 146),
+            mate2_swatch_bgr=(45, 225, 225),
+        )
+        # 在队友一卡片底部写入高饱和青色升级提示条 模拟二级升级横幅污染场景
+        fr[836:844, 54:76] = (230, 215, 40)
+        tk = extract_squad_vitals_1d(fr, t_sec=60.0, aspect="16:9", bars=None, read_teammates=True, sample_swatches=True)
+        self.assertTrue(tk.valid)
+        self.assertIsNotNone(tk.mate1_hue)
+        self.assertIsNotNone(tk.mate2_hue)
+        assert tk.mate1_hue is not None and tk.mate2_hue is not None
+        # 灰粉像素色相在三百至三百六十度之间 绝不能被下方一百八十度青条污染
+        self.assertTrue(tk.mate1_hue >= 300.0 or tk.mate1_hue <= 15.0, msg=f"mate1_hue={tk.mate1_hue}")
+        self.assertLessEqual(abs(tk.mate2_hue - 60.0), 10.0, msg=f"mate2_hue={tk.mate2_hue}")
+
+        # 队友倒地红闪或阵亡绿卡时必须跳过色标采样 避免错误色相写入全局中位
+        fr_kd = _render_synthetic_hud_frame(
+            hp_pct=100,
+            shield_val=75,
+            mate1_hp=0,
+            mate1_state="knocked",
+            mate1_swatch_bgr=(20, 25, 230),
+            mate2_hp=0,
+            mate2_state="dead",
+            mate2_swatch_bgr=(40, 210, 50),
+        )
+        tk_kd = extract_squad_vitals_1d(fr_kd, t_sec=61.0, aspect="16:9", bars=None, read_teammates=True, sample_swatches=True)
+        self.assertTrue(tk_kd.valid)
+        self.assertIsNone(tk_kd.mate1_hue)
+        self.assertIsNone(tk_kd.mate2_hue)
+
     def test_teammate_blobs_kinematic_ping_stripping_and_clamping(self) -> None:
         calib = resolve_map_calib(load_map_calibration(), "worlds_edge")
         span_m = float(calib["span_meters"])

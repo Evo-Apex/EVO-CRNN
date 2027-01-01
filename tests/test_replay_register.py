@@ -10,7 +10,7 @@ import numpy as np
 
 from replay.atlas import FullMapAnchor, MapAnchor, MapAtlasPyramid, load_map_calibration, resolve_map_calib
 from replay.map_identifier import identify_map_from_minimap
-from replay.minimap_register import is_minimap_steady_96, register_vo_mosaic_to_map
+from replay.minimap_register import _smooth_anchor_scales, is_minimap_steady_96, register_vo_mosaic_to_map
 from replay.minimap_vo import VoStep, estimate_trajectory_odometry
 from replay.safe_zone_solver import infer_ring_windows_from_clock
 from replay.track_fusion import fuse_vo_and_anchors
@@ -447,6 +447,27 @@ class TestReplayRegister(unittest.TestCase):
         self.assertIsNotNone(trk[8].minimap_xy)
         self.assertEqual(trk[11].minimap_state, "lost")
         self.assertIsNone(trk[11].minimap_xy)
+
+    def test_smooth_anchor_scales_no_early_ratchet_lock(self) -> None:
+        # 首帧单点偏低六百六十四不得通过双元素均值七百四十八锁死后续全部八百三十二锚点
+        ancs_first_dip = [
+            MapAnchor(t=float(i * 30.0), segment_id=0, xy=(0.5, 0.5), conf=0.8, source="minimap_global", frame_idx=i, sz4k=(664.0 if i == 0 else 832.0))
+            for i in range(20)
+        ]
+        sm1 = _smooth_anchor_scales(ancs_first_dip)
+        self.assertTrue(all(a.sz4k == 832.0 for a in sm1), msg=[a.sz4k for a in sm1])
+
+        # 前中期偶发连续两帧跌落六百六十四不得锁死中段 且后半程真实缩圈五百一十二须正常保留并防反弹
+        raw_sz = [832.0] * 4 + [664.0, 664.0] + [832.0] * 8 + [640.0, 640.0, 512.0, 512.0, 640.0, 512.0]
+        ancs_mix = [
+            MapAnchor(t=float(i * 30.0), segment_id=0, xy=(0.5, 0.5), conf=0.8, source="minimap_global", frame_idx=i, sz4k=sv)
+            for i, sv in enumerate(raw_sz)
+        ]
+        sm2 = _smooth_anchor_scales(ancs_mix)
+        self.assertEqual(sm2[8].sz4k, 832.0)
+        self.assertEqual(sm2[12].sz4k, 832.0)
+        self.assertLessEqual(float(sm2[-1].sz4k or 999.0), 512.0)
+        self.assertLessEqual(float(sm2[-2].sz4k or 999.0), 512.0)
 
 
 if __name__ == "__main__":
