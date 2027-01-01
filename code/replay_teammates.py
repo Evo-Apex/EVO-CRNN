@@ -371,6 +371,19 @@ class _KalmanSlot2D:
         return float(min(1.0, max(0.0, self.x[0]))), float(min(1.0, max(0.0, self.x[1])))
 
 
+def _jump_tp_req(kf_obj: _KalmanSlot2D, cand: dict[str, Any], gap_s: float, span_m: float, base_req: float) -> tuple[float, float]:
+    """按隐含速度分档计算跨门控跳变所需置信度"""
+    jump_m = math.hypot(float(cand["wx"]) - kf_obj.x[0], float(cand["wy"]) - kf_obj.x[1]) * span_m
+    v_imp = jump_m / max(0.5, gap_s)
+    if v_imp <= 16.0:
+        return 0.0, v_imp
+    if v_imp <= 55.0:
+        return max(0.55, base_req), v_imp
+    if jump_m > 120.0:
+        return 0.78, v_imp
+    return max(0.55, base_req), v_imp
+
+
 def _parse_fullmap_anchors(fullmap_anchors: Sequence[Any] | None) -> list[dict[str, Any]]:
     """统一解析数据类与字典格式的大地图锚点并跳过观战帧"""
     parsed: list[dict[str, Any]] = []
@@ -1145,13 +1158,26 @@ def solve_teammate_tracks_atlas(
                         ]
                         if in_gate:
                             pick = in_gate[0]
-                            kf.update(float(pick["wx"]), float(pick["wy"]), t_cur, kf.r_mm, prob=float(pick["prob"]))
+                            top_c = cands_s[0]
+                            # 门内候选较弱且门外出现远强于门内的新生主峰时跳出伪锁
+                            req_escape = max(
+                                t_birth + (ctr_margin if float(top_c["r_px"]) < ctr_guard_r else 0.0),
+                                float(pick["prob"]) + 0.22,
+                            )
+                            if top_c is not pick and float(pick["prob"]) < 0.30 and float(top_c["prob"]) >= req_escape:
+                                kf.init_pos(float(top_c["wx"]), float(top_c["wy"]), t_cur, kf.r_mm, prob=float(top_c["prob"]))
+                            else:
+                                kf.update(float(pick["wx"]), float(pick["wy"]), t_cur, kf.r_mm, prob=float(pick["prob"]))
                             pending_birth[s] = None
                             emit_xy, emit_st = kf.xy(), ("knocked" if m_state == "knocked" else "live")
                             emit_src = emit_src or neural_src
                         else:
                             top_c = cands_s[0]
-                            req_jump = t_birth + (ctr_margin if float(top_c["r_px"]) < ctr_guard_r else 0.0)
+                            ctr_add = ctr_margin if float(top_c["r_px"]) < ctr_guard_r else 0.0
+                            req_jump = t_birth + ctr_add
+                            # 按隐含速度分档拦截物理不可能瞬移跳变
+                            req_tp, _ = _jump_tp_req(kf, top_c, gap_prev, span_m, req_jump)
+                            req_jump = max(req_jump, req_tp)
                             if float(top_c["prob"]) >= req_jump and (gap_prev > 2.2 or float(top_c["prob"]) >= 0.65):
                                 kf.init_pos(float(top_c["wx"]), float(top_c["wy"]), t_cur, kf.r_mm, prob=float(top_c["prob"]))
                                 pending_birth[s] = None
@@ -1162,24 +1188,43 @@ def solve_teammate_tracks_atlas(
                         top_c = cands_s[0]
                         p_top = float(top_c["prob"])
                         ctr_add = ctr_margin if float(top_c["r_px"]) < ctr_guard_r else 0.0
-                        if p_top >= (t_birth + ctr_add):
+                        req_1f = t_birth + ctr_add
+                        req_tp, v_imp = (
+                            _jump_tp_req(kf, top_c, gap_prev, span_m, req_1f)
+                            if (kf.initialized and 4.0 < gap_prev <= 12.0)
+                            else (0.0, 0.0)
+                        )
+                        if p_top >= max(req_1f, req_tp):
                             kf.init_pos(float(top_c["wx"]), float(top_c["wy"]), t_cur, kf.r_mm, prob=p_top)
                             pending_birth[s] = None
                             emit_xy, emit_st = kf.xy(), ("knocked" if m_state == "knocked" else "live")
                             emit_src = emit_src or neural_src
                         elif p_top >= (t_birth_2f + ctr_add):
                             pb = pending_birth[s]
+                            disp_2f_m = (
+                                math.hypot(float(top_c["wx"]) - float(pb["wx"]), float(top_c["wy"]) - float(pb["wy"])) * span_m
+                                if pb is not None
+                                else 1e9
+                            )
                             if (
                                 pb is not None
                                 and int(pb["seg"]) == seg
                                 and 0.05 <= (t_cur - float(pb["t"])) <= 3.0
-                                and math.hypot(float(top_c["wx"]) - float(pb["wx"]), float(top_c["wy"]) - float(pb["wy"])) * span_m <= 30.0
+                                and disp_2f_m <= 30.0
                             ):
-                                kf.init_pos(float(top_c["wx"]), float(top_c["wy"]), t_cur, kf.r_mm, prob=max(p_top, float(pb["prob"])))
-                                kf.meas_count = 2
-                                pending_birth[s] = None
-                                emit_xy, emit_st = kf.xy(), ("knocked" if m_state == "knocked" else "live")
-                                emit_src = emit_src or neural_src
+                                # 拦截边缘静态假峰两帧低置信诞生
+                                is_edge_static = (float(top_c["r_px"]) >= 33.0 or float(top_c.get("dist_m", 0.0)) >= 160.0) and disp_2f_m < 4.0
+                                pb_max = max(p_top, float(pb["prob"]))
+                                edge_block = is_edge_static and pb_max < req_1f
+                                tp_block = kf.initialized and 4.0 < gap_prev <= 12.0 and v_imp > 16.0 and pb_max < req_tp
+                                if edge_block or tp_block:
+                                    pending_birth[s] = {"t": t_cur, "seg": seg, "wx": float(top_c["wx"]), "wy": float(top_c["wy"]), "prob": p_top}
+                                else:
+                                    kf.init_pos(float(top_c["wx"]), float(top_c["wy"]), t_cur, kf.r_mm, prob=pb_max)
+                                    kf.meas_count = 2
+                                    pending_birth[s] = None
+                                    emit_xy, emit_st = kf.xy(), ("knocked" if m_state == "knocked" else "live")
+                                    emit_src = emit_src or neural_src
                             else:
                                 pending_birth[s] = {"t": t_cur, "seg": seg, "wx": float(top_c["wx"]), "wy": float(top_c["wy"]), "prob": p_top}
             else:

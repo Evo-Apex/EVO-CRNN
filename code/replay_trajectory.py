@@ -380,14 +380,14 @@ def _bridge_spectate_track_gaps(
                 },
             )
 
-        # 优先采用丢失槽位的真实时间戳与小地图图像 保留空洞超过一点八秒时的每秒插值
+        # 仅在真实丢帧或间隔超过常规两秒步长时才插入桥接点 避免把正常两秒锁定帧污染成估算态
         mid_slots = [idx_m for idx_m in range(ia + 1, ib) if ta < float(c_ts[idx_m]) < tb]
         if mid_slots:
             prev_t = ta
             for idx_m in mid_slots:
                 tm = float(c_ts[idx_m])
-                if tm - prev_t > 1.8:
-                    steps = max(2, int(round(tm - prev_t)))
+                if tm - prev_t > 2.6:
+                    steps = max(2, int(round((tm - prev_t) / 2.0)))
                     for s_i in range(1, steps):
                         ep, ec = _make_est(prev_t + (tm - prev_t) * (s_i / steps), None)
                         out_pts.append(ep)
@@ -396,14 +396,14 @@ def _bridge_spectate_track_gaps(
                 out_pts.append(ep)
                 out_ctx.append(ec)
                 prev_t = tm
-            if tb - prev_t > 1.8:
-                steps = max(2, int(round(tb - prev_t)))
+            if tb - prev_t > 2.6:
+                steps = max(2, int(round((tb - prev_t) / 2.0)))
                 for s_i in range(1, steps):
                     ep, ec = _make_est(prev_t + (tb - prev_t) * (s_i / steps), None)
                     out_pts.append(ep)
                     out_ctx.append(ec)
-        elif dt > 1.8:
-            steps = max(2, int(round(dt)))
+        elif dt > 2.6:
+            steps = max(2, int(round(dt / 2.0)))
             for s_i in range(1, steps):
                 ep, ec = _make_est(ta + dt * (s_i / steps), None)
                 out_pts.append(ep)
