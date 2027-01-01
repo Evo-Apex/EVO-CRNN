@@ -12,7 +12,13 @@ from typing import Any, Mapping, Sequence
 import cv2
 import numpy as np
 
-from inmatch_micro_hud import SquadVitalsTick, _circular_hue_median_deg, _hue_dist_deg
+from evo_log import EVO_LOGW
+from inmatch_micro_hud import (
+    SquadVitalsTick,
+    _circular_hue_median_deg,
+    _hue_dist_deg,
+    validate_or_fallback_teammate_hues,
+)
 from paths import CONFIG_DIR, DATA_DIR
 from replay_vision.atlas import (
     MapAnchor,
@@ -331,6 +337,7 @@ class _KalmanSlot2D:
         self.x = np.zeros(4, dtype=np.float64)
         self.p = _EYE4 * 1e-2
         self.last_step_t = self.last_meas_t = -1e9
+        self.last_meas_xy: tuple[float, float] | None = None
 
     def _clamp_vel(self) -> None:
         spd = math.hypot(float(self.x[2]), float(self.x[3]))
@@ -342,6 +349,7 @@ class _KalmanSlot2D:
         self.x[:] = (wx, wy, 0.0, 0.0)
         self.p = np.diag([r_var, r_var, (6.0 / self.span_m) ** 2, (6.0 / self.span_m) ** 2])
         self.initialized, self.meas_count, self.max_prob, self.last_step_t, self.last_meas_t = True, 1, float(prob), t, t
+        self.last_meas_xy = (float(wx), float(wy))
 
     def predict(self, t: float) -> None:
         dt = max(0.0, t - self.last_step_t)
@@ -366,14 +374,16 @@ class _KalmanSlot2D:
         if prob > self.max_prob:
             self.max_prob = float(prob)
         self.last_meas_t = t
+        self.last_meas_xy = (float(wx), float(wy))
 
     def xy(self) -> tuple[float, float]:
         return float(min(1.0, max(0.0, self.x[0]))), float(min(1.0, max(0.0, self.x[1])))
 
 
 def _jump_tp_req(kf_obj: _KalmanSlot2D, cand: dict[str, Any], gap_s: float, span_m: float, base_req: float) -> tuple[float, float]:
-    """按隐含速度分档计算跨门控跳变所需置信度"""
-    jump_m = math.hypot(float(cand["wx"]) - kf_obj.x[0], float(cand["wy"]) - kf_obj.x[1]) * span_m
+    """按上一帧已确认位置与隐含速度分档计算跨门控跳变所需置信度"""
+    px, py = kf_obj.last_meas_xy if kf_obj.last_meas_xy is not None else (float(kf_obj.x[0]), float(kf_obj.x[1]))
+    jump_m = math.hypot(float(cand["wx"]) - px, float(cand["wy"]) - py) * span_m
     v_imp = jump_m / max(0.5, gap_s)
     if v_imp <= 16.0:
         return 0.0, v_imp
@@ -766,39 +776,47 @@ def _hold_surviving_teammates(
     out_points: list[TeammateTrackPoint],
     mate_states: Sequence[tuple[str | None, str | None]],
     track_points: Sequence[MapTrackPoint] | None = None,
+    *,
+    max_hold_sec: float = 4.0,
 ) -> list[TeammateTrackPoint]:
-    """对同段存活队友保持最后已知位置 不污染距离与跟踪帧计数"""
+    """对同段存活队友在四秒内保持最后已知位置 不污染距离与跟踪帧计数"""
     if not out_points:
         return out_points
+    hold_cap_s = min(4.0, max(0.0, float(max_hold_sec)))
     mates_by_frame: list[dict[int, TeammateSlotFix]] = [
         {m.slot: m for m in pt.mates} for pt in out_points
     ]
-    last_fix: dict[int, tuple[int, tuple[float, float]]] = {}
+    last_fix: dict[int, tuple[int, float, tuple[float, float]]] = {}
     changed = False
     for i, old in enumerate(out_points):
         seg = int(old.segment_id)
+        t_cur = float(old.t)
         ms_i = mate_states[i] if i < len(mate_states) else (None, None)
         mm_blocked = bool(
             track_points is not None
             and i < len(track_points)
             and track_points[i].minimap_state in ("lost", "skydive")
         )
-        # 队友阵亡立即清除保持 丢锁时保留超距方位角且不计入距离
+        # 队友阵亡立即清除保持 超出时长上限停止保持 丢锁时保留超距方位角且不计入距离
         for s in (0, 1):
             if ms_i[s] == "dead":
                 last_fix.pop(s, None)
             elif s in mates_by_frame[i]:
                 if mates_by_frame[i][s].state != "lost_hold":
-                    last_fix[s] = (seg, mates_by_frame[i][s].xy)
+                    last_fix[s] = (seg, t_cur, mates_by_frame[i][s].xy)
             elif s in last_fix and last_fix[s][0] == seg and not mm_blocked:
-                mates_by_frame[i][s] = TeammateSlotFix(
-                    slot=s,
-                    xy=last_fix[s][1],
-                    dist_m=None,
-                    state="lost_hold",
-                    source="hold",
-                )
-                changed = True
+                gap_h = t_cur - last_fix[s][1]
+                if 0.0 <= gap_h <= hold_cap_s:
+                    mates_by_frame[i][s] = TeammateSlotFix(
+                        slot=s,
+                        xy=last_fix[s][2],
+                        dist_m=None,
+                        state="lost_hold",
+                        source="hold",
+                    )
+                    changed = True
+                elif gap_h > hold_cap_s:
+                    last_fix.pop(s, None)
     if not changed:
         return out_points
     rebuilt: list[TeammateTrackPoint] = []
@@ -867,12 +885,11 @@ def solve_teammate_tracks_atlas(
     if mate_hues_deg:
         for s in range(min(2, len(mate_hues_deg))):
             if mate_hues_deg[s] is not None:
-                slot_hues[s] = float(mate_hues_deg[s]) % 360.0
+                slot_hues[s] = float(mate_hues_deg[s])
     elif vitals_ticks:
         slot_hues[0] = _circular_hue_median_deg([float(tk.mate1_hue) for tk in vitals_ticks if tk.mate1_hue is not None])
         slot_hues[1] = _circular_hue_median_deg([float(tk.mate2_hue) for tk in vitals_ticks if tk.mate2_hue is not None])
-    eff_hues = [float(slot_hues[s]) for s in (0, 1) if slot_hues[s] is not None]
-    eff_origins = [s for s in (0, 1) if slot_hues[s] is not None]
+    eff_hues = [float(slot_hues[s]) % 360.0 for s in (0, 1) if slot_hues[s] is not None and math.isfinite(float(slot_hues[s]))]
 
     has_frames_160 = bool(frames_bgr_160 is not None and any(f is not None for f in frames_bgr_160[:n]))
     dart_inf: TeammateDart160Inferencer | None = None
@@ -897,6 +914,40 @@ def solve_teammate_tracks_atlas(
         return [], slot_hues
 
     use_neural = use_dart160 or use_heatmap
+    # 神经推理前校验队友色相并拦截导播异常色相
+    if use_neural and (slot_hues[0] is not None or slot_hues[1] is not None):
+        raw_h0, raw_h1 = slot_hues[0], slot_hues[1]
+        val_hues, fell_back, hue_reason = validate_or_fallback_teammate_hues(
+            raw_h0, raw_h1, default=(176.0, 38.0)
+        )
+        if raw_h0 is not None and raw_h1 is not None:
+            if fell_back:
+                EVO_LOGW(
+                    "replay_teammates",
+                    f"队友色相异常回退默认先验 原因 {hue_reason} 原始 {raw_h0} {raw_h1} 回退 {val_hues[0]} {val_hues[1]}",
+                )
+            slot_hues = [val_hues[0], val_hues[1]]
+        elif hue_reason != "partial_missing_hue":
+            EVO_LOGW(
+                "replay_teammates",
+                f"单槽队友色相异常回退默认先验 原因 {hue_reason} 原始 {raw_h0} {raw_h1} 回退 {val_hues[0]} {val_hues[1]}",
+            )
+            slot_hues = [
+                val_hues[0] if raw_h0 is not None else None,
+                val_hues[1] if raw_h1 is not None else None,
+            ]
+        else:
+            slot_hues = [
+                (float(raw_h0) % 360.0) if raw_h0 is not None else None,
+                (float(raw_h1) % 360.0) if raw_h1 is not None else None,
+            ]
+    else:
+        slot_hues = [
+            (float(h) % 360.0) if (h is not None and math.isfinite(float(h))) else None
+            for h in slot_hues
+        ]
+    eff_hues = [float(slot_hues[s]) for s in (0, 1) if slot_hues[s] is not None]
+    eff_origins = [s for s in (0, 1) if slot_hues[s] is not None]
     neural_src = "dart160_v2" if use_dart160 else "heatmap_p2"
     # 燕尾标 v2 将中心诞生守卫半径收紧至三点六像素 对应一百六十画布六像素自箭头区
     ctr_guard_r = 3.6 if use_dart160 else 6.5
@@ -1077,7 +1128,8 @@ def solve_teammate_tracks_atlas(
             clamped_all[i] = clmp
 
     _filter_static_screen_watermarks(raw_obs, track_points, span_m)
-    if use_heatmap:
+    # 神经检测模式统一启用静态世界图标剔除 压制收割机等固定误锁
+    if use_neural:
         _filter_static_world_icons(raw_obs, track_points, mate_states, fm_parsed, span_m)
     pos_dts = [float(track_points[k].t - track_points[k - 1].t) for k in range(1, n) if (track_points[k].t - track_points[k - 1].t) > 0.05]
     accepted = (
@@ -1191,10 +1243,13 @@ def solve_teammate_tracks_atlas(
                         req_1f = t_birth + ctr_add
                         req_tp, v_imp = (
                             _jump_tp_req(kf, top_c, gap_prev, span_m, req_1f)
-                            if (kf.initialized and 4.0 < gap_prev <= 12.0)
+                            if kf.initialized
                             else (0.0, 0.0)
                         )
-                        if p_top >= max(req_1f, req_tp):
+                        # 失锁重起轨隐含速度超四十五米每秒时要求双帧一致或高置信度
+                        reacq_fast = kf.initialized and v_imp > 45.0
+                        req_1f_eff = max(req_1f, req_tp if (4.0 < gap_prev <= 12.0 or reacq_fast) else 0.0, 0.58 if reacq_fast else 0.0)
+                        if p_top >= req_1f_eff:
                             kf.init_pos(float(top_c["wx"]), float(top_c["wy"]), t_cur, kf.r_mm, prob=p_top)
                             pending_birth[s] = None
                             emit_xy, emit_st = kf.xy(), ("knocked" if m_state == "knocked" else "live")
@@ -1206,17 +1261,24 @@ def solve_teammate_tracks_atlas(
                                 if pb is not None
                                 else 1e9
                             )
+                            max_disp_2f = 25.0 if reacq_fast else 30.0
                             if (
                                 pb is not None
                                 and int(pb["seg"]) == seg
                                 and 0.05 <= (t_cur - float(pb["t"])) <= 3.0
-                                and disp_2f_m <= 30.0
+                                and disp_2f_m <= max_disp_2f
                             ):
-                                # 拦截边缘静态假峰两帧低置信诞生
-                                is_edge_static = (float(top_c["r_px"]) >= 33.0 or float(top_c.get("dist_m", 0.0)) >= 160.0) and disp_2f_m < 4.0
+                                # 拦截边缘静态假峰两帧低置信诞生 放宽位移容差覆盖收割机抖动
+                                is_edge_static = (float(top_c["r_px"]) >= 33.0 or float(top_c.get("dist_m", 0.0)) >= 160.0) and disp_2f_m < 9.0
                                 pb_max = max(p_top, float(pb["prob"]))
                                 edge_block = is_edge_static and pb_max < req_1f
-                                tp_block = kf.initialized and 4.0 < gap_prev <= 12.0 and v_imp > 16.0 and pb_max < req_tp
+                                tp_block = (
+                                    kf.initialized
+                                    and not reacq_fast
+                                    and 4.0 < gap_prev <= 12.0
+                                    and v_imp > 16.0
+                                    and pb_max < req_tp
+                                )
                                 if edge_block or tp_block:
                                     pending_birth[s] = {"t": t_cur, "seg": seg, "wx": float(top_c["wx"]), "wy": float(top_c["wy"]), "prob": p_top}
                                 else:

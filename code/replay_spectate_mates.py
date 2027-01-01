@@ -7,7 +7,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from inmatch_micro_hud import SquadVitalsTick, _circular_hue_median_deg
+from evo_log import EVO_LOGW
+from inmatch_micro_hud import SquadVitalsTick, _circular_hue_median_deg, validate_or_fallback_teammate_hues
 from replay_teammates import load_teammate_dart160_inferencer, solve_teammate_tracks_atlas
 from replay_vision.atlas import MapAnchor, MapAtlasPyramid, MapTrackPoint
 from replay_vision.minimap_vo import VoStep
@@ -74,6 +75,15 @@ def _probe_spectate_slot_with_dart160(
     """用燕尾标模型抽检观战小地图帧 根据另一存活队友出现比例反推当前被观战槽位"""
     if len(slot_hues) < 2 or slot_hues[0] is None or slot_hues[1] is None:
         return None
+    # 抽检前校验队友色相 异常时回退默认先验
+    (h0, h1), fell_back, hue_reason = validate_or_fallback_teammate_hues(
+        slot_hues[0], slot_hues[1], default=(176.0, 38.0)
+    )
+    if fell_back:
+        EVO_LOGW(
+            "replay_spectate_mates",
+            f"观战抽检色相异常回退默认先验 原因 {hue_reason} 原始 {slot_hues[0]} {slot_hues[1]} 回退 {h0} {h1}",
+        )
     valid_idxs = [i for i, c in enumerate(ctx_list) if c.get("mm_bgr_160") is not None]
     if not valid_idxs:
         return None
@@ -88,8 +98,8 @@ def _probe_spectate_slot_with_dart160(
         c = ctx_list[idx]
         peaks = dart_inf.predict_frame(
             c["mm_bgr_160"],
-            slot_hues[0],
-            slot_hues[1],
+            h0,
+            h1,
             is_rot=is_rot,
             heading_deg=c.get("heading_deg"),
             min_prob=min_prob,
@@ -111,25 +121,37 @@ def _apply_spectate_other_hold(
     pts_out: list[dict[str, Any]],
     spec_slot: int,
     prev_track_end: dict[int, tuple[float, list[float]]],
+    *,
+    prev_spec_slot: int | None = None,
+    max_hold_sec: float = 4.0,
 ) -> None:
-    """对观战段内另一存活队友执行最后位置保持并支持跨段衔接"""
+    """对同观战槽位上下文内另一存活队友在四秒内保持最后位置"""
     if not pts_out:
         return
+    hold_cap_s = min(4.0, max(0.0, float(max_hold_sec)))
     other_slot = 1 - spec_slot
+    # 禁止跨观战目标或槽位切换沿用旧段坐标 仅在同槽位短窗内延续
+    same_slot_ctx = prev_spec_slot is None or prev_spec_slot == spec_slot
+    if not same_slot_ctx:
+        prev_track_end.clear()
     has_in_track_obs = any(
         any(m.get("slot") == other_slot and m.get("state") != "lost_hold" for m in (p.get("mates") or ()))
         or any(o.get("slot") == other_slot for o in (p.get("oor_slots") or ()))
         for p in pts_out
     )
     seed_xy: list[float] | None = None
-    if other_slot in prev_track_end:
+    seed_t: float | None = None
+    if same_slot_ctx and other_slot in prev_track_end:
         prev_t, prev_xy = prev_track_end[other_slot]
-        if 0.0 <= float(pts_out[0]["t"]) - prev_t <= 15.0:
+        if 0.0 <= float(pts_out[0]["t"]) - prev_t <= hold_cap_s:
             seed_xy = [round(float(prev_xy[0]), 5), round(float(prev_xy[1]), 5)]
-    # 仅在段内有过观测或十五秒内跨段有种子坐标时才保持另一槽位
+            seed_t = float(prev_t)
+    # 同段内保持时长同样受四秒上限约束
     if has_in_track_obs or seed_xy is not None:
         cur_hold_xy = seed_xy
+        cur_hold_t = seed_t
         for p in pts_out:
+            t_cur = float(p["t"])
             mates_list = list(p.get("mates") or [])
             real_other = next(
                 (m for m in mates_list if m.get("slot") == other_slot and m.get("state") != "lost_hold"),
@@ -139,24 +161,37 @@ def _apply_spectate_other_hold(
                 rxy = real_other.get("xy")
                 if isinstance(rxy, (list, tuple)) and len(rxy) >= 2:
                     cur_hold_xy = [round(float(rxy[0]), 5), round(float(rxy[1]), 5)]
-            elif cur_hold_xy is not None and not any(m.get("slot") == other_slot for m in mates_list):
-                mates_list.append(
-                    {
-                        "slot": other_slot,
-                        "xy": [round(float(cur_hold_xy[0]), 5), round(float(cur_hold_xy[1]), 5)],
-                        "dist_m": None,
-                        "state": "lost_hold",
-                        "source": "hold",
-                    }
-                )
-                p["mates"] = mates_list
-    # 记录本段结束时刻被观战槽位与另一槽位的最后真实坐标供下段衔接
+                    cur_hold_t = t_cur
+            elif (
+                cur_hold_xy is not None
+                and cur_hold_t is not None
+                and not any(m.get("slot") == other_slot for m in mates_list)
+            ):
+                gap_h = t_cur - cur_hold_t
+                if 0.0 <= gap_h <= hold_cap_s:
+                    mates_list.append(
+                        {
+                            "slot": other_slot,
+                            "xy": [round(float(cur_hold_xy[0]), 5), round(float(cur_hold_xy[1]), 5)],
+                            "dist_m": None,
+                            "state": "lost_hold",
+                            "source": "hold",
+                        }
+                    )
+                    p["mates"] = mates_list
+                elif gap_h > hold_cap_s:
+                    cur_hold_xy = None
+                    cur_hold_t = None
+    # 记录本段结束时刻被观战槽位与另一槽位的最后真实坐标供同槽位短窗衔接
     last_xy = pts_out[-1].get("xy")
     if isinstance(last_xy, (list, tuple)) and len(last_xy) >= 2:
         prev_track_end[spec_slot] = (
             float(pts_out[-1]["t"]),
             [round(float(last_xy[0]), 5), round(float(last_xy[1]), 5)],
         )
+    else:
+        prev_track_end.pop(spec_slot, None)
+    found_other = False
     for p in reversed(pts_out):
         real_other = next(
             (m for m in (p.get("mates") or ()) if m.get("slot") == other_slot and m.get("state") != "lost_hold"),
@@ -169,7 +204,10 @@ def _apply_spectate_other_hold(
                     float(p["t"]),
                     [round(float(rxy[0]), 5), round(float(rxy[1]), 5)],
                 )
+                found_other = True
             break
+    if not found_other and not seed_xy:
+        prev_track_end.pop(other_slot, None)
 
 
 def enrich_spectate_tracks_with_dart160(
@@ -194,7 +232,7 @@ def enrich_spectate_tracks_with_dart160(
     if slot_hues:
         for s in range(min(2, len(slot_hues))):
             if slot_hues[s] is not None:
-                eff_slot_hues[s] = float(slot_hues[s]) % 360.0
+                eff_slot_hues[s] = float(slot_hues[s])
     elif vitals_ticks:
         eff_slot_hues[0] = _circular_hue_median_deg(
             [float(tk.mate1_hue) for tk in vitals_ticks if getattr(tk, "mate1_hue", None) is not None]
@@ -202,6 +240,19 @@ def enrich_spectate_tracks_with_dart160(
         eff_slot_hues[1] = _circular_hue_median_deg(
             [float(tk.mate2_hue) for tk in vitals_ticks if getattr(tk, "mate2_hue", None) is not None]
         )
+
+    # 观战模型推理前统一校验色相 异常时记录告警并回退默认先验
+    raw_h0, raw_h1 = eff_slot_hues[0], eff_slot_hues[1]
+    if raw_h0 is not None or raw_h1 is not None:
+        val_hues, fell_back, hue_reason = validate_or_fallback_teammate_hues(
+            raw_h0, raw_h1, default=(176.0, 38.0)
+        )
+        if fell_back:
+            EVO_LOGW(
+                "replay_spectate_mates",
+                f"观战队友色相异常回退默认先验 原因 {hue_reason} 原始 {raw_h0} {raw_h1} 回退 {val_hues[0]} {val_hues[1]}",
+            )
+        eff_slot_hues = [val_hues[0], val_hues[1]]
 
     dart_inf: TeammateDart160Inferencer | None = None
     if dart160_inferencer is False:
@@ -243,6 +294,7 @@ def enrich_spectate_tracks_with_dart160(
 
     out_tracks: list[dict[str, Any]] = []
     prev_track_end: dict[int, tuple[float, list[float]]] = {}
+    prev_spec_slot: int | None = None
     for tr_out, pts_out, ctx_list, tid, spec_slot in prepared:
         # 同局短观战段复用已确认的同传奇槽位归属
         if spec_slot is None and legend_to_slot:
@@ -252,6 +304,9 @@ def enrich_spectate_tracks_with_dart160(
                     spec_slot = legend_to_slot[lk]
                     break
         tr_out["slot"] = spec_slot
+        # 切换观战目标或中断槽位上下文时立即清空跨段保持坐标
+        if spec_slot not in (0, 1) or (prev_spec_slot is not None and spec_slot != prev_spec_slot):
+            prev_track_end.clear()
 
         if (
             spec_slot in (0, 1)
@@ -364,6 +419,9 @@ def enrich_spectate_tracks_with_dart160(
                 if any_mates:
                     tr_out["teammate_detector"] = "dart160_v2"
         if spec_slot in (0, 1):
-            _apply_spectate_other_hold(pts_out, spec_slot, prev_track_end)
+            _apply_spectate_other_hold(pts_out, spec_slot, prev_track_end, prev_spec_slot=prev_spec_slot)
+            prev_spec_slot = spec_slot
+        else:
+            prev_spec_slot = None
         out_tracks.append(tr_out)
     return out_tracks

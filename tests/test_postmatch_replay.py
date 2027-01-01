@@ -3553,8 +3553,8 @@ class TestPostMatchReplay(unittest.TestCase):
         mm96 = np.full((96, 96, 3), 64, dtype=np.uint8)
         meta = {"teammates_legend_zh": ["命脉", "寻血猎犬"]}
 
-        # 两秒切换时第二段继承第一段被观战槽位一坐标为丢锁保持且不伪造距离
-        tracks_near = [
+        # 跨槽位观战切换时严禁沿用旧段槽位一坐标
+        tracks_switch = [
             {
                 "track_id": 0,
                 "legend": "bloodhound",
@@ -3574,35 +3574,58 @@ class TestPostMatchReplay(unittest.TestCase):
                 ],
             },
         ]
-        ctx_near = {
+        ctx_switch = {
             0: [{"t": 516.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0},
                 {"t": 518.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}],
             1: [{"t": 520.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0},
                 {"t": 522.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}],
         }
-        out_near = rsm.enrich_spectate_tracks_with_dart160(
-            tracks_near,
-            ctx_near,
+        out_switch = rsm.enrich_spectate_tracks_with_dart160(
+            tracks_switch,
+            ctx_switch,
             map_calib,
             match_meta=meta,
             slot_hues=[120.0, 35.0],
             minimap_rotate=False,
             dart160_inferencer=_EmptyDart(),
         )
-        self.assertEqual(out_near[0]["slot"], 1)
-        self.assertEqual(out_near[1]["slot"], 0)
-        for pt in out_near[1]["points"]:
-            mates = pt.get("mates") or []
-            self.assertEqual(len(mates), 1)
-            self.assertEqual(mates[0]["slot"], 1)
-            self.assertEqual(mates[0]["state"], "lost_hold")
-            self.assertEqual(mates[0]["source"], "hold")
-            self.assertIsNone(mates[0]["dist_m"])
-            self.assertEqual(mates[0]["xy"], [0.42, 0.58])
+        self.assertEqual(out_switch[0]["slot"], 1)
+        self.assertEqual(out_switch[1]["slot"], 0)
+        self.assertTrue(all(not p.get("mates") for p in out_switch[1]["points"]))
 
-        # 断档超过十五秒且无任何实测观测时禁止伪造幽灵队友
+        # 同槽位短窗四秒内允许保持上一帧真实坐标 超出四秒停止保持
+        pts_same = [
+            {
+                "t": 100.0,
+                "xy": [0.50, 0.50],
+                "mates": [{"slot": 1, "xy": [0.42, 0.58], "dist_m": 40.0, "state": "live", "source": "dart160_spectate"}],
+            },
+            {"t": 102.0, "xy": [0.51, 0.50], "mates": []},
+            {"t": 104.0, "xy": [0.52, 0.50], "mates": []},
+            {"t": 104.5, "xy": [0.53, 0.50], "mates": []},
+        ]
+        prev_end: dict[int, tuple[float, list[float]]] = {}
+        rsm._apply_spectate_other_hold(pts_same, 0, prev_end, prev_spec_slot=0)
+        self.assertEqual(pts_same[1]["mates"][0]["state"], "lost_hold")
+        self.assertEqual(pts_same[1]["mates"][0]["xy"], [0.42, 0.58])
+        self.assertEqual(pts_same[2]["mates"][0]["state"], "lost_hold")
+        self.assertEqual(pts_same[3]["mates"], [])
+
+        # 同槽位跨段两秒内衔接上一秒真实坐标
+        pts_next = [
+            {"t": 102.0, "xy": [0.51, 0.50], "mates": []},
+            {"t": 104.0, "xy": [0.52, 0.50], "mates": []},
+            {"t": 104.5, "xy": [0.53, 0.50], "mates": []},
+        ]
+        rsm._apply_spectate_other_hold(pts_next, 0, prev_end, prev_spec_slot=0)
+        self.assertEqual(pts_next[0]["mates"][0]["state"], "lost_hold")
+        self.assertEqual(pts_next[0]["mates"][0]["xy"], [0.42, 0.58])
+        self.assertEqual(pts_next[1]["mates"][0]["state"], "lost_hold")
+        self.assertEqual(pts_next[2]["mates"], [])
+
+        # 断档超过四秒且无任何实测观测时禁止伪造幽灵队友
         tracks_far = [
-            tracks_near[0],
+            tracks_switch[0],
             {
                 "track_id": 1,
                 "legend": "lifeline",
@@ -3614,7 +3637,7 @@ class TestPostMatchReplay(unittest.TestCase):
             },
         ]
         ctx_far = {
-            0: ctx_near[0],
+            0: ctx_switch[0],
             1: [{"t": 540.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0},
                 {"t": 542.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}],
         }
@@ -3921,6 +3944,131 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertEqual(m_tp_rej.state, "lost_hold")
         self.assertIsNone(m_tp_rej.dist_m)
         self.assertAlmostEqual(float(m_tp_rej.xy[0]), 0.50, delta=1e-4)
+
+    def test_018_p1_hue_guard_hold_cap_reacq_and_static_jitter(self):
+        """校验色相回退 四秒保持上限 重起轨速度门控与边缘静态抖动过滤"""
+        import inmatch_micro_hud as imh
+        import replay_spectate_mates as rsm
+        import replay_teammates as rt
+        from replay_vision import minimap_vo as mvo
+        from replay_vision.atlas import MapTrackPoint
+        from replay_vision.teammate_dart160 import TeammateDart160Inferencer
+
+        # 三组导播污染色相统一回退标准先验 合法常规色板放行
+        for bad_pair in ((32.0, 32.0), (110.0, 75.0), (8.0, 340.0)):
+            out_h, fell, _ = imh.validate_or_fallback_teammate_hues(bad_pair[0], bad_pair[1], default=(176.0, 38.0))
+            self.assertTrue(fell)
+            self.assertEqual(out_h, (176.0, 38.0))
+        ok_h, ok_fell, _ = imh.validate_or_fallback_teammate_hues(176.0, 38.0, default=(176.0, 38.0))
+        self.assertFalse(ok_fell)
+        self.assertEqual(ok_h, (176.0, 38.0))
+
+        # 观战推理色相异常时记录告警并改用回退先验调用模型
+        seen_hues = []
+
+        class _SpyDart(TeammateDart160Inferencer):
+            def __init__(self):
+                self._thresholds = {"t_birth": 0.44, "t_birth_2f": 0.28, "t_keep": 0.15, "ctr_birth_margin": 0.12}
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            def predict_frame(self, img, h0, h1, **kwargs):
+                seen_hues.append((h0, h1))
+                return {}
+
+        mm160 = np.full((160, 160, 3), 64, dtype=np.uint8)
+        mm96 = np.full((96, 96, 3), 64, dtype=np.uint8)
+        tracks = [{"track_id": 0, "legend": "lifeline", "legend_zh": "命脉", "points": [{"t": 10.0, "xy": [0.5, 0.5], "state": "locked", "conf": 0.9, "heading_deg": 0.0}]}]
+        ctx = {0: [{"t": 10.0, "mm_bgr_160": mm160, "mm_bgr_96": mm96, "sz4k": 664.0, "heading_deg": 0.0}]}
+        from unittest import mock
+
+        with mock.patch.object(rsm, "EVO_LOGW") as spy_warn:
+            rsm.enrich_spectate_tracks_with_dart160(
+                tracks, ctx, {"span_meters": 2288.84, "minimap_sz4k_tiers": [664.0]},
+                match_meta={"teammates_legend_zh": ["命脉", "寻血猎犬"]}, slot_hues=[32.0, 32.0],
+                minimap_rotate=False, dart160_inferencer=_SpyDart(),
+            )
+        self.assertGreaterEqual(spy_warn.call_count, 1)
+        self.assertGreaterEqual(len(seen_hues), 1)
+        self.assertTrue(all(32.0 not in pair and 38.0 in pair for pair in seen_hues))
+
+        # 队友保持时长严格截断在四秒内
+        tpts = [MapTrackPoint(t=t, segment_id=1, minimap_xy=(0.5, 0.5), minimap_conf=0.9, minimap_state="locked") for t in (0.0, 2.0, 4.0, 4.5)]
+        obs_pts = [
+            rt.TeammateTrackPoint(
+                t=0.0, segment_id=1, nearest_mate_m=10.0, max_mate_m=10.0, tracked_mates=1,
+                out_of_range_count=0, mates_xy=[(0.5, 0.5)],
+                mates=[rt.TeammateSlotFix(slot=0, xy=(0.5, 0.5), dist_m=10.0, state="live", source="dart160_v2")],
+                oor_slots=[], dead_slots=(),
+            ),
+            rt.TeammateTrackPoint(
+                t=2.0, segment_id=1, nearest_mate_m=None, max_mate_m=None, tracked_mates=0,
+                out_of_range_count=0, mates_xy=[], mates=[], oor_slots=[], dead_slots=(),
+            ),
+            rt.TeammateTrackPoint(
+                t=4.0, segment_id=1, nearest_mate_m=None, max_mate_m=None, tracked_mates=0,
+                out_of_range_count=0, mates_xy=[], mates=[], oor_slots=[], dead_slots=(),
+            ),
+            rt.TeammateTrackPoint(
+                t=4.5, segment_id=1, nearest_mate_m=None, max_mate_m=None, tracked_mates=0,
+                out_of_range_count=0, mates_xy=[], mates=[], oor_slots=[], dead_slots=(),
+            ),
+        ]
+        held = rt._hold_surviving_teammates(obs_pts, [("live", None)] * 4, tpts)
+        self.assertEqual(held[1].mates[0].state, "lost_hold")
+        self.assertEqual(held[2].mates[0].state, "lost_hold")
+        self.assertEqual(held[3].mates, [])
+
+        # 边缘静态假峰抖动小于九米且低置信时不得诞生
+        class _SeqDart(TeammateDart160Inferencer):
+            thresholds = {"t_birth": 0.44, "t_birth_2f": 0.28, "t_keep": 0.15, "ctr_birth_margin": 0.12}
+
+            def __init__(self, seq):
+                self._net = object()
+                self._seq = list(seq)
+                self._i = 0
+
+            def predict_frame(self, *args, **kwargs):
+                out = self._seq[min(self._i, len(self._seq) - 1)]
+                self._i += 1
+                return out
+
+        def _run_seq(times, seq):
+            tp = [MapTrackPoint(t=t, segment_id=1, minimap_xy=(0.5, 0.5), minimap_conf=0.9, minimap_state="locked") for t in times]
+            vo = [mvo.VoStep(t=t, segment_id=1, dx_px=0.0, dy_px=0.0, cum_x_px=0.0, cum_y_px=0.0, method="klt", state="locked", confidence=0.9, inliers=20, psr=5.0, dt=2.0, heading_deg=0.0, minimap_rotate=False) for t in times]
+            out, _ = rt.solve_teammate_tracks_atlas(
+                [None] * len(times), tp, vo, {"span_meters": 2288.84, "minimap_sz4k_tiers": [664.0]},
+                minimap_rotate=False, mate_hues_deg=[72.0, None], frames_bgr_160=[mm160] * len(times),
+                dart160_inferencer=_SeqDart(seq), heatmap_inferencer=False,
+            )
+            return out
+
+        m_per_px = ((664.0 / 4096.0) / 96.0) * 2288.84
+        # 抖动约六米 小于九米阈值
+        pts_jit = _run_seq(
+            [0.0, 2.0],
+            [
+                {0: [{"dx": 20.0, "dy": 33.5, "r_px": 39.0, "prob": 0.34}], 1: []},
+                {0: [{"dx": 20.0 + 6.0 / m_per_px, "dy": 33.5, "r_px": 39.0, "prob": 0.33}], 1: []},
+            ],
+        )
+        self.assertEqual(pts_jit[0].mates, [])
+        self.assertEqual(pts_jit[1].mates, [])
+
+        # 失锁重起轨速度超四十五米每秒且单帧置信度不足零点五八时拒绝吸附
+        dx_110 = 110.0 / m_per_px
+        pts_reacq = _run_seq(
+            [0.0, 2.0],
+            [
+                {0: [{"dx": 0.0, "dy": 0.0, "r_px": 5.0, "prob": 0.70}], 1: []},
+                {0: [{"dx": dx_110, "dy": 0.0, "r_px": dx_110, "prob": 0.50}], 1: []},
+            ],
+        )
+        m_reacq = {m.slot: m for m in pts_reacq[1].mates}[0]
+        self.assertEqual(m_reacq.state, "lost_hold")
+        self.assertIsNone(m_reacq.dist_m)
 
 
 def main() -> int:
