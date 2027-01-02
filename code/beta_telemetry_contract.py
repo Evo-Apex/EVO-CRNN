@@ -9,7 +9,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
-CONTRACT_ID = "evo-beta-0.9.0b3-telemetry-v1.1"
+CONTRACT_ID = "evo-beta-0.9.0b3-telemetry-v1.2"
 TARGET_VERSION = "0.9.0b3"
 ALLOWED_BETA_HOST = "evo-beta.akare.space"
 ALLOWED_BETA_PATH_PREFIX = "/beta/0.9.0b3/"
@@ -20,6 +20,7 @@ DEFAULT_TELEMETRY_URL = "https://evo-beta.akare.space/beta/0.9.0b3/telemetry"
 CHECKIN_MAX_BYTES = 2048
 TELEMETRY_MAX_BYTES = 8192
 MODEL_ID_MAX_LEN = 32
+HW_LABEL_MAX_LEN = 64
 OVERLAYS_MAX_ITEMS = 12
 FORBIDDEN_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 
@@ -113,6 +114,10 @@ SHA8_OR_NONE_RE = re.compile(r"^(none|[0-9a-f]{8})$", re.ASCII)
 UTC_ISO8601_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$", re.ASCII)
 RES_PX_RE = re.compile(r"^(unknown|\d{3,4}x\d{3,4})$", re.ASCII)
 MODEL_ID_RE = re.compile(r"^(none|bundled|unknown|v[0-9]{1,2}(\.[0-9]{1,2}){0,2}(-[a-z0-9]{1,12}){0,3})$", re.ASCII)
+HW_LABEL_RE = re.compile(r"^[A-Za-z0-9 ._()+/:,-]{1,64}$", re.ASCII)
+_HW_LABEL_STRIP_RE = re.compile(r"[^A-Za-z0-9 ._()+/:,-]+")
+_CPU_AT_TAIL_RE = re.compile(r"\s*@.*$")
+_CPU_TRAILING_WORD_RE = re.compile(r"\s+(?:CPU|Processor)\s*$", re.IGNORECASE)
 
 ENUM_MAP: dict[str, frozenset[str]] = {
     "version": VERSION_ENUM,
@@ -143,6 +148,15 @@ FORMAT_REGEXES: dict[str, re.Pattern[str]] = {
     "utc_iso8601": UTC_ISO8601_RE,
     "res_px": RES_PX_RE,
     "model_id": MODEL_ID_RE,
+    "hw_label": HW_LABEL_RE,
+}
+
+_SYS_FIELDS: dict[str, dict[str, Any]] = {
+    "os_name": {"type": "string", "required": False, "nullable": True, "format": "hw_label"},
+    "gpu_name": {"type": "string", "required": False, "nullable": True, "format": "hw_label"},
+    "cpu_name": {"type": "string", "required": False, "nullable": True, "format": "hw_label"},
+    "cpu_cores": {"type": "integer", "required": False, "nullable": True, "min": 1, "max": 256},
+    "ram_gb": {"type": "integer", "required": False, "nullable": True, "min": 1, "max": 1024},
 }
 
 CHECKIN_FIELDS: dict[str, dict[str, Any]] = {
@@ -164,6 +178,7 @@ CHECKIN_FIELDS: dict[str, dict[str, Any]] = {
     "dart160_sha8": {"type": "string", "required": False, "format": "sha8_or_none"},
     "last_mem_mb": {"type": "number", "required": False, "nullable": True, "min": 0, "max": 65536},
     "last_match_ok": {"type": "boolean", "required": False, "nullable": True},
+    "sys": {"type": "object", "required": False, "nullable": True, "fields": _SYS_FIELDS},
 }
 
 _MEM_PART_FIELDS: dict[str, dict[str, Any]] = {
@@ -315,6 +330,7 @@ TELEMETRY_FIELDS: dict[str, dict[str, Any]] = {
             "jump_gt80_cnt": {"type": "integer", "required": False, "min": 0, "max": 10000},
         },
     },
+    "sys": {"type": "object", "required": False, "nullable": True, "fields": _SYS_FIELDS},
 }
 
 _GAME_MODE_ALIASES: dict[str, str] = {
@@ -868,6 +884,49 @@ def normalize_window_mode(raw: Any) -> str:
     if "window" in text or "窗口" in text:
         return "windowed"
     return "unknown"
+
+
+def normalize_hw_label(raw: Any, *, strip_at_tail: bool = False) -> str | None:
+    """将硬件或系统标签清洗为纯 ASCII 且最长六十四字符的合规文本"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    # 剥离 Intel 品牌串尾部主频段或替换违禁字符 保证绝对通过 hw_label 校验
+    if strip_at_tail:
+        text = _CPU_AT_TAIL_RE.sub("", text)
+        text = _CPU_TRAILING_WORD_RE.sub("", text)
+    text = _HW_LABEL_STRIP_RE.sub(" ", text)
+    text = " ".join(text.split())
+    if len(text) > HW_LABEL_MAX_LEN:
+        text = text[:HW_LABEL_MAX_LEN].rstrip()
+    if not text or not HW_LABEL_RE.fullmatch(text):
+        return None
+    return text
+
+
+def normalize_sys(raw: Any) -> dict[str, Any] | None:
+    """将硬件环境字典清洗为仅含五项白名单字段的合规对象"""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    os_name = normalize_hw_label(raw.get("os_name"))
+    if os_name is not None:
+        out["os_name"] = os_name
+    gpu_name = normalize_hw_label(raw.get("gpu_name"))
+    if gpu_name is not None:
+        out["gpu_name"] = gpu_name
+    cpu_name = normalize_hw_label(raw.get("cpu_name"), strip_at_tail=True)
+    if cpu_name is not None:
+        out["cpu_name"] = cpu_name
+    raw_cores = raw.get("cpu_cores")
+    if _is_strict_int(raw_cores) and 1 <= raw_cores <= 256:
+        out["cpu_cores"] = raw_cores
+    raw_ram = raw.get("ram_gb")
+    if _is_strict_int(raw_ram) and 1 <= raw_ram <= 1024:
+        out["ram_gb"] = raw_ram
+    return out or None
 
 
 def utc_iso_now(dt: datetime | float | int | None = None) -> str:

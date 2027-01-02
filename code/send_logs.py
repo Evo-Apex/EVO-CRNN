@@ -222,12 +222,14 @@ def collect_info():
         import beta_pass
 
         if beta_pass.is_gate_enabled():
-            tid_fn = getattr(beta_pass, "current_tester_id", None)
-            tid = tid_fn() if callable(tid_fn) else None
+            tid = beta_pass.active_tester_id()
             if isinstance(tid, str) and tid:
                 evo_info["tester_id"] = tid
-            rev_fn = getattr(beta_pass, "current_config_rev", None)
-            rev = rev_fn() if callable(rev_fn) else None
+            decision = beta_pass.get_active_decision()
+            manifest = decision.manifest if decision is not None else None
+            if manifest is None:
+                manifest = beta_pass.load_subprocess_manifest()
+            rev = getattr(manifest, "config_rev", None) if manifest is not None else None
             if isinstance(rev, int) and not isinstance(rev, bool):
                 evo_info["config_rev"] = rev
     except Exception:

@@ -617,11 +617,132 @@ def _check_v11_optional_fields_and_pubkey():
     })
 
 
+def _check_v12_sys_hardware_fields():
+    print("检查契约一点二可选硬件环境分组")
+    sys_ok_obj = {
+        "os_name": "Windows 11 24H2",
+        "gpu_name": "NVIDIA GeForce RTX 4070 SUPER",
+        "cpu_name": "Intel(R) Core(TM) i5-13600KF",
+        "cpu_cores": 20,
+        "ram_gb": 32,
+    }
+    ck12 = _sample_checkin()
+    ck12["sys"] = copy.deepcopy(sys_ok_obj)
+    ck12_ok, ck12_err = contract.validate_checkin_payload(ck12)
+
+    ck12_null = _sample_checkin()
+    ck12_null["sys"] = None
+    ck12_null_ok, _ = contract.validate_checkin_payload(ck12_null)
+
+    tl12 = _sample_telemetry()
+    tl12["sys"] = copy.deepcopy(sys_ok_obj)
+    tl12_ok, tl12_err = contract.validate_telemetry_payload(tl12)
+
+    tl12_null = _sample_telemetry()
+    tl12_null["sys"] = None
+    tl12_null_ok, _ = contract.validate_telemetry_payload(tl12_null)
+
+    bad_sys_cases = [
+        dict(sys_ok_obj, cpu_name="Intel i7 @ 3.80GHz"),
+        dict(sys_ok_obj, gpu_name="NVIDIA\\RTX 4070"),
+        dict(sys_ok_obj, gpu_name="显卡 RTX 4070"),
+        dict(sys_ok_obj, gpu_name="A" * 65),
+        dict(sys_ok_obj, cpu_cores=0),
+        dict(sys_ok_obj, cpu_cores=257),
+        dict(sys_ok_obj, cpu_cores=True),
+        dict(sys_ok_obj, ram_gb=0),
+        dict(sys_ok_obj, ram_gb=1025),
+        dict(sys_ok_obj, ram_gb=False),
+        {**sys_ok_obj, "serial": "ABC123"},
+    ]
+    bad_all_rejected = True
+    for bad_sys in bad_sys_cases:
+        ck_bad = dict(_sample_checkin(), sys=bad_sys)
+        tl_bad = dict(_sample_telemetry(), sys=bad_sys)
+        if contract.validate_checkin_payload(ck_bad)[0] or contract.validate_telemetry_payload(tl_bad)[0]:
+            bad_all_rejected = False
+            break
+
+    # Intel 品牌串带主频 @ 清洗 非 ASCII 过滤 长度截断与未知字段剥离
+    clean_intel = contract.normalize_hw_label("Intel(R) Core(TM) i5-13600KF CPU @ 3.80GHz", strip_at_tail=True)
+    clean_short_intel = contract.normalize_hw_label("Intel i7 @ 3.80GHz", strip_at_tail=True)
+    clean_cn_gpu = contract.normalize_hw_label("显卡 NVIDIA GeForce RTX 4070\\SUPER")
+    clean_long = contract.normalize_hw_label("A" * 80)
+    norm_sys = contract.normalize_sys({
+        "os_name": "Windows 11 24H2",
+        "gpu_name": "显卡 NVIDIA GeForce RTX 4070 SUPER",
+        "cpu_name": "Intel(R) Core(TM) i5-13600KF CPU @ 3.80GHz",
+        "cpu_cores": 20,
+        "ram_gb": 32,
+        "serial": "NO-UPLOAD",
+        "hostname": "MY-PC",
+    })
+    clean_ok = (
+        clean_intel == "Intel(R) Core(TM) i5-13600KF"
+        and clean_short_intel == "Intel i7"
+        and clean_cn_gpu == "NVIDIA GeForce RTX 4070 SUPER"
+        and clean_long == "A" * 64
+        and norm_sys == {
+            "os_name": "Windows 11 24H2",
+            "gpu_name": "NVIDIA GeForce RTX 4070 SUPER",
+            "cpu_name": "Intel(R) Core(TM) i5-13600KF",
+            "cpu_cores": 20,
+            "ram_gb": 32,
+        }
+    )
+
+    # 进程启动期单次缓存不重复采集 局内零开销
+    calls = []
+    def _fake_raw():
+        calls.append(1)
+        return {
+            "os_name": "Windows 10 22H2",
+            "gpu_name": "AMD Radeon RX 6750 GRE",
+            "cpu_name": "Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz",
+            "cpu_cores": 16,
+            "ram_gb": 32,
+        }
+
+    with mock.patch.object(beta_telemetry, "_read_sys_info_raw", side_effect=_fake_raw):
+        s1 = beta_telemetry.collect_sys_info_once(refresh=True)
+        s2 = beta_telemetry.collect_sys_info_once()
+    cache_ok = len(calls) == 1 and s1 == s2 and s1 is not None and s1["cpu_name"] == "Intel(R) Core(TM) i7-10700K"
+    # 恢复为空状态避免污染同进程其他测试
+    beta_telemetry._SYS_INFO_LOADED = False
+    beta_telemetry._SYS_INFO_CACHE = None
+
+    built, b_err = beta_telemetry.build_and_validate_telemetry(
+        tester_id="0123456789abcdef",
+        pass_issued_at="2027-01-02T04:00:00Z",
+        config_rev=1,
+        phase="ongoing",
+        arm="crnn_primary_audit",
+        mode="primary_audit",
+        backend="cv2",
+        match_dur_s=300.0,
+        game_mode="ranked",
+        env={"res": "1920x1080", "aspect": "16:9", "bars": "none", "colorblind": "off", "minimap_rotate": False},
+        mem={"total_avg_mb": 200.0, "total_peak_mb": 240.0},
+        crnn={"attempted": 10, "accepted": 10, "gate_skipped": 0, "low_conf": 0, "algebra_fail": 0, "ocr_fallback": 0, "ocr_calls_total": 0},
+        replay={"map_id": "worlds_edge", "mate_detector": "dart160_v2", "hue_fallback": False},
+        sys={"os_name": "Windows 11 24H2", "gpu_name": "NVIDIA GeForce RTX 4070 SUPER", "cpu_name": "Intel(R) Core(TM) i5-13600KF CPU @ 3.80GHz", "cpu_cores": 20, "ram_gb": 32, "serial": "DROP"},
+    )
+    build_ok = built is not None and not b_err and built.get("sys") == sys_ok_obj
+
+    return _report({
+        "v12 签到与遥测 sys 可选分组与 null 均通过": ck12_ok and not ck12_err and ck12_null_ok and tl12_ok and not tl12_err and tl12_null_ok,
+        "v12 违禁字符超长越界布尔伪装与未知键全部拒绝": bad_all_rejected,
+        "v12 Intel 品牌串剥离 @ 与白名单清洗正确": clean_ok,
+        "v12 启动单次缓存复用且构造器透传通过": cache_ok and build_ok,
+    })
+
+
 def main():
     ok = True
     ok = _check_frozen_contract_parity() and ok
     ok = _check_validators_and_rejections() and ok
     ok = _check_v11_optional_fields_and_pubkey() and ok
+    ok = _check_v12_sys_hardware_fields() and ok
     ok = _check_urls_and_normalizers() and ok
     ok = _check_gate_and_queue() and ok
     ok = _check_primary_audit_runner() and ok

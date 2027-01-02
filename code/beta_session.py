@@ -63,22 +63,84 @@ def _aspect_memory_age_h(db_path: Path | None) -> float | None:
         return None
 
 
+def _resolve_bundled_dart160_path() -> Path | None:
+    """纯标准库查找随包或目录内队友燕尾标权重路径 不引入重型视觉库"""
+    from paths import CONFIG_DIR, DATA_DIR, EXE_DIR
+
+    env_path = os.environ.get("EVO_TEAMMATE_DART160_PATH", "").strip()
+    if env_path:
+        p = Path(env_path).expanduser()
+        if p.is_file():
+            return p
+    cand_dirs: list[Path] = []
+    for env_key in ("EVO_TEAMMATE_DART160_DIR", "EVO_TEAMMATE_HEATMAP_DIR", "EVO_CRNN_MODEL_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            cand_dirs.append(Path(raw).expanduser())
+    cand_dirs.extend((
+        CONFIG_DIR / "crnn_hud",
+        DATA_DIR / "models",
+        EXE_DIR / "models",
+        EXE_DIR / "models" / "evo_crnn",
+        Path(__file__).resolve().parent.parent / "models",
+    ))
+    names = (
+        "teammate_dart160_6ch_40_fp16.onnx",
+        "teammate_dart160_6ch_40_fp16w32.onnx",
+        "teammate_dart160_6ch_40.onnx",
+    )
+    for folder in cand_dirs:
+        if not folder.is_dir():
+            continue
+        for fname in names:
+            cand = folder / fname
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _resolve_bundled_crnn_path() -> Path | None:
+    """纯标准库查找随包或目录内文字识别权重路径 不引入重型视觉库"""
+    import sys
+
+    loaded = sys.modules.get("crnn_runtime")
+    if loaded is not None:
+        return loaded.resolve_model_path()
+    from paths import DATA_DIR, EXE_DIR
+
+    cand_dirs: list[Path] = []
+    env_dir = os.environ.get("EVO_CRNN_MODEL_DIR", "").strip()
+    if env_dir:
+        cand_dirs.append(Path(env_dir).expanduser())
+    cand_dirs.extend((DATA_DIR / "models" / "evo_crnn", EXE_DIR / "models" / "evo_crnn"))
+    names = (
+        "conv_ctc_v2_slim_15ch_bg_dist_zpad.onnx",
+        "conv_ctc_bg_dist_zpad.onnx",
+        "conv_ctc_pca_fast_zpad.onnx",
+    )
+    for folder in cand_dirs:
+        if not folder.is_dir():
+            continue
+        for fname in names:
+            cand = folder / fname
+            if cand.is_file():
+                return cand
+        onnx_list = sorted(folder.glob("*.onnx"))
+        if onnx_list:
+            return onnx_list[0]
+    return None
+
+
 def _resolve_model_ids() -> tuple[str, str, str, str]:
     """查询当前生效的文字与队友检测模型标识和哈希"""
     crnn_fb: Path | None = None
     dart_fb: Path | None = None
     try:
-        import crnn_runtime
-
-        crnn_fb = crnn_runtime.resolve_model_path()
+        crnn_fb = _resolve_bundled_crnn_path()
     except Exception:
         crnn_fb = None
     try:
-        from replay_vision import teammate_dart160
-
-        finder = getattr(teammate_dart160, "resolve_model_path", None)
-        if callable(finder):
-            dart_fb = finder()
+        dart_fb = _resolve_bundled_dart160_path()
     except Exception:
         dart_fb = None
     crnn_id, crnn_sha8 = beta_ota.active_weight_info("crnn", fallback_path=crnn_fb)
@@ -155,6 +217,7 @@ def _build_checkin_payload(
     manifest_source: str | None = None,
     last_mem_mb: float | None = None,
     last_match_ok: bool | None = None,
+    sys_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构造符合契约的签到载荷"""
     crnn_id, crnn_sha8, dart_id, dart_sha8 = _resolve_model_ids()
@@ -183,6 +246,10 @@ def _build_checkin_payload(
         payload["last_mem_mb"] = _round_mb(last_mem_mb)
     if last_match_ok is not None:
         payload["last_match_ok"] = bool(last_match_ok)
+    if sys_info is not None:
+        norm_sys = contract.normalize_sys(sys_info)
+        if norm_sys is not None:
+            payload["sys"] = norm_sys
     return payload
 
 
@@ -217,7 +284,8 @@ class BetaCollectSession:
         self._mem_samples: list[float] = []
         self._last_flush_ts = 0.0
         self._last_env: dict[str, Any] = {}
-        self._last_replay_metrics: dict[str, Any] = {}
+        self._sys_info: dict[str, Any] | None = None
+        self._replay_metrics_by_seq: dict[int, dict[str, Any]] = {}
         self._telemetry_threads: list[threading.Thread] = []
         self._last_mem_mb: float | None = None
         self._last_match_ok: bool | None = None
@@ -225,6 +293,7 @@ class BetaCollectSession:
         if beta_pass.is_gate_enabled():
             self.tester_id = beta_pass.active_tester_id()
             self.manifest = beta_pass.load_subprocess_manifest()
+            self._sys_info = beta_telemetry.collect_sys_info_once()
             if self.tester_id:
                 self.trial_mgr = beta_trial.BetaTrialManager(self.tester_id)
                 self._apply_policy()
@@ -274,6 +343,7 @@ class BetaCollectSession:
             manifest_source=_manifest_source_label(self.manifest, beta_pass.get_active_decision()),
             last_mem_mb=self._last_mem_mb,
             last_match_ok=self._last_match_ok,
+            sys_info=self._sys_info,
         )
 
     def _sync_effective_weights(self, manifest: beta_pass.VerifiedManifest) -> dict[str, Path]:
@@ -283,7 +353,11 @@ class BetaCollectSession:
         if not merged:
             return {}
         with self._ota_lock:
-            return beta_ota.sync_signed_weights(merged, in_match_active=self._in_match_active)
+            return beta_ota.sync_signed_weights(
+                merged,
+                in_match_active=self._in_match_active,
+                is_in_match=lambda: self._in_match_active,
+            )
 
     def _sync_weights_async(self, manifest: beta_pass.VerifiedManifest) -> None:
         if not self._gate_active() or self._in_match_active:
@@ -385,7 +459,7 @@ class BetaCollectSession:
         self._in_match_active = True
         self._match_start_ts = self._clock()
         crnn_diagnostics.current_diagnostics().reset_match(self.match_seq)
-        crnn_main_bridge.reset_ab_dedup(self.match_seq)
+        crnn_main_bridge.reset_ab_dedup()
         if self.active_mode() in _CRNN_MODES and engine is not None:
             unload = getattr(engine, "unload", None)
             if callable(unload):
@@ -395,7 +469,10 @@ class BetaCollectSession:
         self._crnn_load_start = int(crnn_runtime.get_crnn_load_count())
         self._error_cnt_start = evo_log.get_error_count()
         self._mem_samples = []
-        self._last_replay_metrics = {}
+        cutoff = self.match_seq - 1
+        with self._lock:
+            for stale_seq in [k for k in self._replay_metrics_by_seq if k < cutoff]:
+                del self._replay_metrics_by_seq[stale_seq]
         start_mb = _round_mb(mem_mb)
         self._mem_ckpts = {
             "start": start_mb,
@@ -429,9 +506,8 @@ class BetaCollectSession:
         """主暗审模式下暂存唯一一帧总结页供大厅空闲复核"""
         if self.active_mode() != "primary_audit" or frame is None:
             return
-        staged = frame.copy() if hasattr(frame, "copy") else frame
         self.audit_runner.stage(
-            staged,
+            frame,
             cfg=cfg,
             crnn_results=results,
             match_seq=self.match_seq,
@@ -444,8 +520,9 @@ class BetaCollectSession:
     def on_replay_sealed(self, payload: dict, *, match_seq: int | None = None) -> None:
         """提取并输出赛后复盘封存总账日志"""
         metrics = dict((payload or {}).get("replay_metrics") or {})
-        self._last_replay_metrics = metrics
         seq = self.match_seq if match_seq is None else int(match_seq)
+        with self._lock:
+            self._replay_metrics_by_seq[seq] = metrics
         crnn_diagnostics.emit_replay_match({"match_seq": seq, **metrics})
 
     def on_match_committed(
@@ -517,8 +594,8 @@ class BetaCollectSession:
         else:
             dur_s = 0.0
 
-        replay_metrics = dict(self._last_replay_metrics)
-        self._last_replay_metrics = {}
+        with self._lock:
+            replay_metrics = dict(self._replay_metrics_by_seq.pop(seq, None) or {})
 
         sent_payload: dict[str, Any] | None = None
         if self._gate_active() and self.manifest is not None and self.trial_mgr is not None:
@@ -558,12 +635,42 @@ class BetaCollectSession:
                 mem=mem_dict,
                 crnn=crnn_snap,
                 replay=replay_dict,
+                sys=self._sys_info,
             )
+            if payload is None and errors:
+                EVO_LOGW("beta_session", f"单局遥测校验未通过 {errors[:2]}")
             if payload is not None:
                 sent_payload = payload
-                if in_match_active:
-                    beta_telemetry.send_telemetry(payload, in_match_active=True)
-                else:
+            trial_mgr = self.trial_mgr
+            if in_match_active:
+                # 局内结算全部后台落盘 避免阻塞采集主循环
+                def _bg_in_match() -> None:
+                    try:
+                        if payload is not None:
+                            beta_telemetry.send_telemetry(payload, in_match_active=True)
+                        trial_mgr.record_match_result(
+                            duration_s=dur_s,
+                            arm=eff.arm if eff else "unknown",
+                            is_firing_range=is_firing_range,
+                            db_saved=db_saved,
+                        )
+                        with self._lock:
+                            if not self._in_match_active:
+                                self._apply_policy()
+                    except Exception as exc:  # noqa: BLE001
+                        EVO_LOGW("beta_session", f"局内遥测或试验结算后台异常 {exc}")
+
+                tel_thread = threading.Thread(
+                    target=_bg_in_match,
+                    name="evo-beta-telemetry",
+                    daemon=True,
+                )
+                with self._lock:
+                    self._telemetry_threads = [t for t in self._telemetry_threads if t.is_alive()]
+                    self._telemetry_threads.append(tel_thread)
+                tel_thread.start()
+            else:
+                if payload is not None:
                     tel_thread = threading.Thread(
                         target=beta_telemetry.send_telemetry,
                         args=(payload,),
@@ -575,18 +682,16 @@ class BetaCollectSession:
                         self._telemetry_threads = [t for t in self._telemetry_threads if t.is_alive()]
                         self._telemetry_threads.append(tel_thread)
                     tel_thread.start()
-            elif errors:
-                EVO_LOGW("beta_session", f"单局遥测校验未通过 {errors[:2]}")
-            self.trial_mgr.record_match_result(
-                duration_s=dur_s,
-                arm=eff.arm if eff else "unknown",
-                is_firing_range=is_firing_range,
-                db_saved=db_saved,
-            )
-            with self._lock:
-                self._apply_policy()
-            if not in_match_active and self._scheduler is not None:
-                self._scheduler.trigger_async("post_match")
+                trial_mgr.record_match_result(
+                    duration_s=dur_s,
+                    arm=eff.arm if eff else "unknown",
+                    is_firing_range=is_firing_range,
+                    db_saved=db_saved,
+                )
+                with self._lock:
+                    self._apply_policy()
+                if self._scheduler is not None:
+                    self._scheduler.trigger_async("post_match")
 
         self.match_seq += 1
         return {"crnn": crnn_snap, "mem": mem_dict, "telemetry": sent_payload}
@@ -597,7 +702,10 @@ class BetaCollectSession:
 
         def _worker() -> None:
             try:
-                beta_telemetry.flush_telemetry_queue(in_match_active=self._in_match_active)
+                beta_telemetry.flush_telemetry_queue(
+                    in_match_active=self._in_match_active,
+                    is_in_match=lambda: self._in_match_active,
+                )
             finally:
                 self._flush_lock.release()
 
@@ -680,6 +788,7 @@ def start_tray_beta_checkin(*, state: str = "startup") -> threading.Thread | Non
                 trial_done=int(trial_mgr.state.get("trial_done", 0)),
                 eff=eff,
                 manifest_source=_manifest_source_label(manifest, decision),
+                sys_info=beta_telemetry.collect_sys_info_once(),
             )
             ok, updated = beta_ota.post_checkin(
                 payload,

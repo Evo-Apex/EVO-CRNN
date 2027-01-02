@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from beta_telemetry_contract import (
     normalize_overlays,
     normalize_res,
     normalize_sha8,
+    normalize_sys,
     normalize_window_mode,
     utc_iso_now,
     validate_telemetry_payload,
@@ -54,6 +56,87 @@ QUEUE_MAX_ITEMS = 30
 TELEMETRY_TIMEOUT_S = 6.0
 _USER_AGENT = f"Evo/{TARGET_VERSION}"
 _QUEUE_LOCK = threading.Lock()
+_FLUSH_NET_LOCK = threading.Lock()
+_SYS_INFO_LOCK = threading.Lock()
+_SYS_INFO_LOADED = False
+_SYS_INFO_CACHE: dict[str, Any] | None = None
+
+
+def _detect_os_name() -> str | None:
+    """只读通用系统版本标签 不读机器码或用户标识"""
+    import platform
+    import sys as _sys
+
+    if _sys.platform == "win32":
+        try:
+            ver = _sys.getwindowsversion()
+            if ver.major == 10:
+                family = "Windows 11" if ver.build >= 22000 else "Windows 10"
+            else:
+                family = f"Windows {ver.major}.{ver.minor}"
+        except Exception:
+            family = "Windows"
+            ver = None
+        disp = ""
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+                for val_name in ("DisplayVersion", "ReleaseId"):
+                    try:
+                        val, _ = winreg.QueryValueEx(key, val_name)
+                        if isinstance(val, str) and val.strip():
+                            disp = val.strip()
+                            break
+                    except OSError:
+                        continue
+        except Exception:
+            disp = ""
+        if disp:
+            return f"{family} {disp}"
+        if ver is not None and getattr(ver, "build", None):
+            return f"{family} Build {ver.build}"
+        return family
+    sys_name = platform.system().strip()
+    rel = platform.release().strip()
+    return f"{sys_name} {rel}".strip() or None
+
+
+def _read_sys_info_raw() -> dict[str, Any]:
+    """复用进程级 pc_info 硬件画像采集五项通用系统字段"""
+    prof: dict[str, Any] = {}
+    try:
+        import pc_info
+
+        raw_prof = pc_info.profile()
+        if isinstance(raw_prof, dict):
+            prof = raw_prof
+    except Exception:
+        prof = {}
+    return {
+        "os_name": _detect_os_name(),
+        "gpu_name": prof.get("gpu"),
+        "cpu_name": prof.get("cpu"),
+        "cpu_cores": os.cpu_count(),
+        "ram_gb": prof.get("ram_gb"),
+    }
+
+
+def collect_sys_info_once(*, refresh: bool = False) -> dict[str, Any] | None:
+    """进程启动期只采集并缓存一次通用硬件信息 局内零开销复用"""
+    global _SYS_INFO_LOADED, _SYS_INFO_CACHE
+    if _SYS_INFO_LOADED and not refresh:
+        return dict(_SYS_INFO_CACHE) if _SYS_INFO_CACHE is not None else None
+    with _SYS_INFO_LOCK:
+        if _SYS_INFO_LOADED and not refresh:
+            return dict(_SYS_INFO_CACHE) if _SYS_INFO_CACHE is not None else None
+        try:
+            raw = _read_sys_info_raw()
+        except Exception:
+            raw = {}
+        _SYS_INFO_CACHE = normalize_sys(raw)
+        _SYS_INFO_LOADED = True
+        return dict(_SYS_INFO_CACHE) if _SYS_INFO_CACHE is not None else None
 
 
 def make_report_id(tester_id: str, match_seq: int, ended_at: str) -> str:
@@ -275,6 +358,7 @@ def build_and_validate_telemetry(
     mem: dict[str, Any] | None = None,
     crnn: dict[str, Any] | None = None,
     replay: dict[str, Any] | None = None,
+    sys: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """构造单局匿名遥测负载并返回校验结果"""
     norm_phase = _norm_enum(phase, PHASE_ENUM)
@@ -312,6 +396,10 @@ def build_and_validate_telemetry(
         payload["match_saved_ok"] = bool(match_saved_ok)
     if error_cnt is not None:
         payload["error_cnt"] = _to_int_or_raw(error_cnt)
+    if sys is not None:
+        norm_sys = normalize_sys(sys)
+        if norm_sys is not None:
+            payload["sys"] = norm_sys
     ok, errors = validate_telemetry_payload(payload)
     if not ok:
         return None, errors
@@ -403,7 +491,7 @@ def _post_json(
     )
     try:
         if opener is None:
-            resp_ctx = beta_http.urlopen(req, timeout=timeout)
+            resp_ctx = beta_http.urlopen(req, timeout=timeout, max_total_timeout=timeout)
         else:
             resp_ctx = opener(req, timeout=timeout)
         with resp_ctx as resp:
@@ -448,49 +536,71 @@ def flush_telemetry_queue(
     *,
     telemetry_url: str = DEFAULT_TELEMETRY_URL,
     in_match_active: bool = False,
+    is_in_match: Callable[[], bool] | None = None,
     queue_path: Path | str | None = None,
     opener=None,
     max_batch: int = 10,
     timeout: float = TELEMETRY_TIMEOUT_S,
 ) -> int:
     """仅在大厅空闲且门禁开启时按先进先出顺序补发队列记录"""
-    if not beta_pass.is_gate_enabled() or in_match_active:
+    if not beta_pass.is_gate_enabled() or in_match_active or (is_in_match is not None and is_in_match()):
         return 0
     if not is_allowed_beta_url(telemetry_url):
         return 0
     if max_batch <= 0:
         return 0
     target = Path(queue_path) if queue_path is not None else QUEUE_PATH
-    with _QUEUE_LOCK:
-        lines = _read_queue_lines(target)
-        if not lines:
+    with _FLUSH_NET_LOCK:
+        if not beta_pass.is_gate_enabled() or in_match_active or (is_in_match is not None and is_in_match()):
             return 0
+        with _QUEUE_LOCK:
+            snapshot_lines = _read_queue_lines(target)
+        if not snapshot_lines:
+            return 0
+
+        # 仅在队列锁外发送网络请求 并串行化补发流程防止重复投递
         sent = 0
-        remaining: list[str] = []
-        network_failed = False
-        for line in lines:
+        remove_counts: dict[str, int] = {}
+        for line in snapshot_lines:
             try:
                 item = json.loads(line)
             except ValueError:
+                remove_counts[line] = remove_counts.get(line, 0) + 1
                 continue
             if not isinstance(item, dict):
+                remove_counts[line] = remove_counts.get(line, 0) + 1
                 continue
             ok, _ = validate_telemetry_payload(item)
             if not ok:
+                remove_counts[line] = remove_counts.get(line, 0) + 1
                 continue
-            if network_failed or sent >= max_batch:
-                remaining.append(line)
-                continue
+            if sent >= max_batch:
+                break
+            if in_match_active or (is_in_match is not None and is_in_match()):
+                break
             body = _encode_compact_json(item)
             if _post_json(telemetry_url, body, timeout=timeout, opener=opener):
                 sent += 1
+                remove_counts[line] = remove_counts.get(line, 0) + 1
             else:
-                network_failed = True
-                remaining.append(line)
-        try:
-            _write_queue_lines_atomic(target, remaining)
-        except OSError as exc:
-            EVO_LOGW("beta_telemetry", f"更新遥测离线队列失败 {exc}")
+                break
+
+        if remove_counts:
+            with _QUEUE_LOCK:
+                current_lines = _read_queue_lines(target)
+                remaining: list[str] = []
+                for line in current_lines:
+                    drop_n = remove_counts.get(line, 0)
+                    if drop_n > 0:
+                        remove_counts[line] = drop_n - 1
+                        continue
+                    remaining.append(line)
+                if len(remaining) > QUEUE_MAX_ITEMS:
+                    remaining = remaining[-QUEUE_MAX_ITEMS:]
+                try:
+                    _write_queue_lines_atomic(target, remaining)
+                except OSError as exc:
+                    EVO_LOGW("beta_telemetry", f"更新遥测离线队列失败 {exc}")
         return sent
 
 
@@ -506,11 +616,16 @@ def _default_run_audit(job: dict[str, Any], engine: Any) -> dict[str, Any]:
     import summary_page
 
     frame = job["frame"]
+    field_crops = job.get("field_crops")
     cfg = job["cfg"]
     crnn_results = job["crnn_results"] or {}
     match_seq = job["match_seq"]
     scope_fn = getattr(ocr, "caller_scope", None)
     ctx = scope_fn("lobby_audit") if callable(scope_fn) else contextlib.nullcontext()
+    use_precropped = (
+        isinstance(field_crops, dict)
+        and getattr(summary_page.read_field, "__module__", "") == "summary_page"
+    )
 
     audit_agree = 0
     audit_total = 0
@@ -522,7 +637,12 @@ def _default_run_audit(job: dict[str, Any], engine: Any) -> dict[str, Any]:
             if name not in crnn_results:
                 continue
             crnn_val, crnn_conf = _extract_val_and_conf(crnn_results[name])
-            ocr_row = summary_page.read_field(engine, frame, name, spec, cfg, False)
+            if use_precropped and name in field_crops:
+                ocr_row = summary_page._read_piece(engine, field_crops[name], name, spec, cfg)
+            elif frame is not None:
+                ocr_row = summary_page.read_field(engine, frame, name, spec, cfg, False)
+            else:
+                continue
             ocr_val, ocr_conf = _extract_val_and_conf(ocr_row)
             audit_total += 1
             if crnn_val == ocr_val:
@@ -574,13 +694,44 @@ class PrimaryAuditRunner:
         on_complete=None,
         clock=None,
     ) -> None:
-        """暂存唯一一帧赛后总结画面供大厅空闲暗审使用"""
+        """暂存唯一一帧赛后总结微裁片供大厅空闲暗审使用"""
         now = (clock or self._clock)()
+        res_results = dict(crnn_results) if crnn_results is not None else {}
+        field_crops: dict[str, Any] | None = None
+        staged_frame = frame
+        if (
+            frame is not None
+            and hasattr(frame, "shape")
+            and hasattr(frame, "ndim")
+            and isinstance(cfg, dict)
+            and "base_resolution" in cfg
+            and isinstance(cfg.get("fields"), dict)
+        ):
+            try:
+                import summary_page
+
+                # 仅在未替换读取函数时预裁剪微裁片并释放整帧引用
+                if getattr(summary_page.read_field, "__module__", "") == "summary_page":
+                    import ocr
+
+                    crops: dict[str, Any] = {}
+                    for name, spec in cfg["fields"].items():
+                        if name not in res_results or not isinstance(spec, dict) or "roi" not in spec:
+                            continue
+                        piece = ocr.crop(frame, spec["roi"], cfg, spec.get("anchor"))
+                        if piece is not None:
+                            crops[name] = piece.copy()
+                    field_crops = crops
+                    staged_frame = None
+            except Exception:
+                field_crops = None
+                staged_frame = frame
         with self._lock:
             self._job = {
-                "frame": frame,
+                "frame": staged_frame,
+                "field_crops": field_crops,
                 "cfg": cfg,
-                "crnn_results": dict(crnn_results) if crnn_results is not None else {},
+                "crnn_results": res_results,
                 "match_seq": int(match_seq),
                 "lang": lang,
                 "bars": bars,
@@ -595,6 +746,7 @@ class PrimaryAuditRunner:
             had_job = self._job is not None
             if self._job is not None:
                 self._job["frame"] = None
+                self._job["field_crops"] = None
             self._job = None
             return had_job
 
@@ -631,6 +783,7 @@ class PrimaryAuditRunner:
             result = None
         finally:
             job["frame"] = None
+            job["field_crops"] = None
             unload = getattr(engine, "unload", None)
             if callable(unload):
                 unload()

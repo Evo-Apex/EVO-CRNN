@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -42,6 +43,8 @@ _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
 _SHA8_RE = re.compile(r"^(none|[0-9a-f]{8})$")
+_HW_LABEL_RE = re.compile(r"^[A-Za-z0-9 ._()+/:,-]{1,64}$", re.ASCII)
+_SYS_ALLOWED_KEYS = frozenset({"os_name", "gpu_name", "cpu_name", "cpu_cores", "ram_gb"})
 
 _CHECKIN_ALLOWED_KEYS = frozenset({
     "version",
@@ -62,6 +65,7 @@ _CHECKIN_ALLOWED_KEYS = frozenset({
     "dart160_sha8",
     "last_mem_mb",
     "last_match_ok",
+    "sys",
 })
 _CHECKIN_REQUIRED_KEYS = frozenset({
     "version",
@@ -162,6 +166,20 @@ def _fallback_validate_checkin(payload: dict) -> bool:
     if "last_match_ok" in payload and payload["last_match_ok"] is not None:
         if not isinstance(payload["last_match_ok"], bool):
             return False
+    if "sys" in payload and payload["sys"] is not None:
+        sys_obj = payload["sys"]
+        if not isinstance(sys_obj, dict) or not set(sys_obj.keys()).issubset(_SYS_ALLOWED_KEYS):
+            return False
+        for str_key in ("os_name", "gpu_name", "cpu_name"):
+            val = sys_obj.get(str_key)
+            if val is not None and (not isinstance(val, str) or not _HW_LABEL_RE.fullmatch(val)):
+                return False
+        cores = sys_obj.get("cpu_cores")
+        if cores is not None and (isinstance(cores, bool) or not isinstance(cores, int) or not (1 <= cores <= 256)):
+            return False
+        ram = sys_obj.get("ram_gb")
+        if ram is not None and (isinstance(ram, bool) or not isinstance(ram, int) or not (1 <= ram <= 1024)):
+            return False
     return True
 
 
@@ -259,7 +277,7 @@ def _file_sha256_cached(path: Path) -> str | None:
 
 def _default_urlopen(req: urllib.request.Request, *, timeout: float):
     """默认 HTTPS 打开器 复用内测多地址故障转移"""
-    return beta_http.urlopen(req, timeout=timeout)
+    return beta_http.urlopen(req, timeout=timeout, max_total_timeout=timeout)
 
 
 def post_checkin(
@@ -507,8 +525,14 @@ def _dry_run_onnx(kind: str, onnx_path: Path, meta: dict) -> bool:
         else:
             mode = str(meta.get("input_mode") or "1ch_bg_dist_zpad")
             ch = 2 if mode.startswith("2ch") else 1
-            h = int(meta.get("input_height", 32))
-            w = int(meta.get("input_width", 64))
+            raw_h = meta.get("input_height", 32)
+            raw_w = meta.get("input_width", 64)
+            if isinstance(raw_h, bool) or isinstance(raw_w, bool):
+                return False
+            h = int(raw_h)
+            w = int(raw_w)
+            if h < 1 or h > 512 or w < 1 or w > 512:
+                return False
             dummy = np.zeros((1, ch, h, w), dtype=np.float32)
         net.setInput(dummy)
         out = net.forward()
@@ -539,16 +563,34 @@ def merge_effective_weights(policy: dict | None, tester_id: str) -> dict:
     return merged
 
 
+def _invalidate_weight_singleton(kind: str) -> None:
+    """按需清理已加载的模型单例 不触发重型模块急导入"""
+    if kind == "crnn":
+        mod = sys.modules.get("crnn_runtime")
+        reset_fn = getattr(mod, "reset_shared_crnn_inferencer", None) if mod is not None else None
+        if callable(reset_fn):
+            reset_fn()
+    elif kind == "dart160":
+        mod = sys.modules.get("replay_teammates")
+        reset_fn = getattr(mod, "reset_teammate_dart160_cache", None) if mod is not None else None
+        if callable(reset_fn):
+            reset_fn()
+
+
 def sync_signed_weights(
     weights_policy: dict,
     *,
     in_match_active: bool = False,
+    is_in_match: Callable[[], bool] | None = None,
     ota_dir: Path | None = None,
     opener=None,
     dry_run_fn=None,
 ) -> dict[str, Path]:
     """大厅空闲按签名清单五步校验并原子热更模型权重"""
-    if not beta_pass.is_gate_enabled() or in_match_active or not isinstance(weights_policy, dict):
+    def _match_busy() -> bool:
+        return bool(in_match_active or (is_in_match is not None and is_in_match()))
+
+    if not beta_pass.is_gate_enabled() or _match_busy() or not isinstance(weights_policy, dict):
         return {}
 
     target_dir = Path(ota_dir) if ota_dir is not None else OTA_DIR
@@ -558,6 +600,8 @@ def sync_signed_weights(
     runner = dry_run_fn or _dry_run_onnx
 
     for kind in WEIGHT_KINDS:
+        if _match_busy():
+            break
         if kind not in weights_policy:
             continue
         spec = weights_policy.get(kind)
@@ -569,6 +613,7 @@ def sync_signed_weights(
                 latest.pop(kind, None)
                 try:
                     _save_json_atomic(index_path, latest)
+                    _invalidate_weight_singleton(kind)
                 except OSError as exc:
                     EVO_LOGW("beta_ota", f"清除热更权重索引失败 {kind} {exc}")
             continue
@@ -602,9 +647,13 @@ def sync_signed_weights(
                 if cur_path.is_file() and _file_sha256_cached(cur_path) == sha256:
                     continue
 
+        if _match_busy():
+            break
         onnx_bytes = _read_url_bytes(url, limit, opener=opener)
         if onnx_bytes is None:
             continue
+        if _match_busy():
+            break
         meta_limit = min(limit, MAX_META_BYTES)
         meta_bytes = _read_url_bytes(meta_url, meta_limit, opener=opener)
         if meta_bytes is None:
@@ -629,6 +678,8 @@ def sync_signed_weights(
         final_onnx = target_dir / filename
         final_meta = target_dir / meta_filename
         try:
+            if _match_busy():
+                break
             target_dir.mkdir(parents=True, exist_ok=True)
             tmp_onnx.write_bytes(onnx_bytes)
             tmp_meta.write_bytes(meta_bytes)
@@ -649,6 +700,7 @@ def sync_signed_weights(
             active = latest
             _save_json_atomic(index_path, latest)
             updated[kind] = final_onnx
+            _invalidate_weight_singleton(kind)
         except Exception as exc:
             _unlink_quiet(tmp_onnx)
             _unlink_quiet(tmp_meta)
@@ -710,7 +762,12 @@ def active_weight_info(
         if fb.is_file():
             digest = _file_sha256_cached(fb)
             sha8 = digest[:8] if digest else "none"
-            meta = _read_json_dict(fb.with_suffix(fb.suffix + ".meta.json")) or {}
+            meta = _read_json_dict(fb.with_suffix(fb.suffix + ".meta.json"))
+            if meta is None and fb.name.endswith("_fp16.onnx"):
+                meta = _read_json_dict(fb.with_name(fb.name.replace("_fp16.onnx", ".onnx.meta.json")))
+            elif meta is None and fb.name.endswith("_fp16w32.onnx"):
+                meta = _read_json_dict(fb.with_name(fb.name.replace("_fp16w32.onnx", ".onnx.meta.json")))
+            meta = meta or {}
             raw_id = meta.get("release_version")
             model_id = _normalize_model_id(raw_id, default="bundled") if raw_id else "bundled"
             return model_id, sha8

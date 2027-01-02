@@ -1115,5 +1115,11 @@ class TestCanaryWeightsAndFastDebug(unittest.TestCase):
             self.assertTrue((Path(tmp) / "evo.db.bak-v12").is_file())
 
 
+def main() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(0 if unittest.main(exit=False, verbosity=2).result.wasSuccessful() else 1)
+    raise SystemExit(main())

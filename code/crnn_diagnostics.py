@@ -97,7 +97,8 @@ OVERLAY_PROCESS_MAP: dict[str, str] = {
 }
 
 _AB_CROP_LOCK = threading.Lock()
-_ab_crop_counter = 0
+_AB_DIR_STATE: dict[str, dict[str, Any]] = {}
+_AB_DIR_CACHE_LIMIT = 32
 _AB_CROP_NAME_RE = re.compile(r"^([a-z_]+)_m(\d+)_(\d+)\.png$")
 _MAX_INFER_SAMPLES = 4096
 _CALLER_LOCAL = threading.local()
@@ -123,31 +124,65 @@ def default_ab_crops_dir() -> Path:
     return Path(LOG_DIR) / "ab_crops"
 
 
-def _prune_ab_crops(target_dir: Path) -> None:
-    entries: list[tuple[int, str, int, Path]] = []
-    total = 0
-    for item in target_dir.glob("*.png"):
-        try:
-            if not item.is_file():
-                continue
-            st = item.stat()
-            entries.append((st.st_mtime_ns, item.name, st.st_size, item))
-            total += st.st_size
-        except OSError:
-            continue
-    if len(entries) <= AB_CROPS_MAX_FILES and total <= AB_CROPS_MAX_BYTES:
+def _load_ab_dir_state(target_dir: Path, dir_id: tuple[int, int]) -> dict[str, Any]:
+    files: dict[str, tuple[int, int]] = {}
+    max_counter = 0
+    total_bytes = 0
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".png"):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                files[name] = (st.st_mtime_ns, st.st_size)
+                total_bytes += st.st_size
+                m = _AB_CROP_NAME_RE.fullmatch(name)
+                if m:
+                    cnt = int(m.group(3))
+                    if cnt > max_counter:
+                        max_counter = cnt
+    except OSError:
+        pass
+    return {
+        "dir_id": dir_id,
+        "max_counter": max_counter,
+        "files": files,
+        "total_bytes": total_bytes,
+    }
+
+
+def _prune_ab_crops_cached(target_dir: Path, state: dict[str, Any]) -> None:
+    files: dict[str, tuple[int, int]] = state["files"]
+    total_bytes: int = state["total_bytes"]
+    if len(files) <= AB_CROPS_MAX_FILES and total_bytes <= AB_CROPS_MAX_BYTES:
         return
-    entries.sort(key=lambda row: (row[0], row[1]))
-    count = len(entries)
-    for _, _, size, path in entries:
-        if count <= AB_CROPS_MAX_FILES and total <= AB_CROPS_MAX_BYTES:
+    ordered = sorted(files.items(), key=lambda kv: (kv[1][0], kv[0]))
+    resync = False
+    for name, (_mtime_ns, size) in ordered:
+        if len(files) <= AB_CROPS_MAX_FILES and total_bytes <= AB_CROPS_MAX_BYTES:
             break
         try:
-            path.unlink()
-            count -= 1
-            total -= size
+            (target_dir / name).unlink()
+            del files[name]
+            total_bytes -= size
+        except FileNotFoundError:
+            del files[name]
+            total_bytes -= size
+            resync = True
         except OSError:
             continue
+    state["total_bytes"] = max(0, total_bytes)
+    if resync:
+        fresh = _load_ab_dir_state(target_dir, state["dir_id"])
+        state["files"] = fresh["files"]
+        state["total_bytes"] = fresh["total_bytes"]
+        state["max_counter"] = max(state["max_counter"], fresh["max_counter"])
 
 
 def save_ab_crop(
@@ -180,21 +215,38 @@ def save_ab_crop(
         target_dir = Path(crops_dir) if crops_dir is not None else default_ab_crops_dir()
     except Exception:
         return None
-    global _ab_crop_counter
     seq = max(0, int(match_seq)) if not isinstance(match_seq, bool) else 0
+    dir_key = os.path.normcase(str(target_dir))
     with _AB_CROP_LOCK:
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            while True:
-                _ab_crop_counter += 1
-                filename = f"{field}_m{seq}_{_ab_crop_counter}.png"
-                final_path = target_dir / filename
-                if not final_path.exists():
-                    break
+            dst = os.stat(target_dir)
+            dir_id = (dst.st_dev, dst.st_ino)
+            state = _AB_DIR_STATE.get(dir_key)
+            if state is None or state["dir_id"] != dir_id:
+                if len(_AB_DIR_STATE) >= _AB_DIR_CACHE_LIMIT:
+                    _AB_DIR_STATE.clear()
+                state = _load_ab_dir_state(target_dir, dir_id)
+                _AB_DIR_STATE[dir_key] = state
+            state["max_counter"] += 1
+            filename = f"{field}_m{seq}_{state['max_counter']}.png"
+            final_path = target_dir / filename
             tmp_path = target_dir / f".{filename}.tmp"
             tmp_path.write_bytes(payload)
             os.replace(tmp_path, final_path)
-            _prune_ab_crops(target_dir)
+            try:
+                st = final_path.stat()
+                mtime_ns = st.st_mtime_ns
+                size = st.st_size
+            except OSError:
+                mtime_ns = time.time_ns()
+                size = len(payload)
+            prev = state["files"].get(filename)
+            if prev is not None:
+                state["total_bytes"] -= prev[1]
+            state["files"][filename] = (mtime_ns, size)
+            state["total_bytes"] += size
+            _prune_ab_crops_cached(target_dir, state)
             return filename
         except OSError:
             return None

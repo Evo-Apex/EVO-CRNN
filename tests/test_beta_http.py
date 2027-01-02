@@ -202,8 +202,14 @@ class TestBetaHttpFailover(unittest.TestCase):
 
         with mock.patch.object(beta_http, "urlopen", return_value=io.BytesIO(b"ok")) as mock_open2:
             beta_ota._default_urlopen(req, timeout=6.0)
-            mock_open2.assert_called_once_with(req, timeout=6.0)
+            mock_open2.assert_called_once_with(req, timeout=6.0, max_total_timeout=6.0)
+
+
+def main() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(0 if unittest.main(exit=False, verbosity=2).result.wasSuccessful() else 1)
+    raise SystemExit(main())

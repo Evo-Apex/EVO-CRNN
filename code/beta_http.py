@@ -15,6 +15,8 @@ import urllib.request
 BETA_HOST = "evo-beta.akare.space"
 _HEALTHY_LOCK = threading.Lock()
 _HEALTHY_IP: dict[str, str] = {}
+_SSL_CTX_LOCK = threading.Lock()
+_SSL_CTX: ssl.SSLContext | None = None
 _NETWORK_ERRORS = (
     ConnectionResetError,
     ssl.SSLError,
@@ -129,6 +131,16 @@ class _DirectResponse:
         self.close()
 
 
+def _get_default_ssl_context() -> ssl.SSLContext:
+    """惰性缓存默认 TLS 上下文 避免每次请求重载系统根证书库"""
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        with _SSL_CTX_LOCK:
+            if _SSL_CTX is None:
+                _SSL_CTX = ssl.create_default_context()
+    return _SSL_CTX
+
+
 def _open_via_ip(
     req: urllib.request.Request,
     *,
@@ -138,7 +150,7 @@ def _open_via_ip(
     target_path: str,
     timeout: float,
 ) -> _DirectResponse:
-    ctx = ssl.create_default_context()
+    ctx = _get_default_ssl_context()
     conn = _PinnedHTTPSConnection(ip, host, port, timeout=timeout, context=ctx)
     headers = dict(req.header_items())
     if not any(k.lower() == "host" for k in headers):
