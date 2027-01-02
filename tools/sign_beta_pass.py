@@ -5,6 +5,7 @@ import base64
 import csv
 import hashlib
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -175,18 +176,53 @@ def _load_session(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _parse_session_expiry(exp_raw) -> datetime | None:
+    """解析会话过期时间 兼容秒级整数 纯数字串与 UTC ISO 时间串"""
+    if exp_raw is None or isinstance(exp_raw, bool):
+        return None
+    if isinstance(exp_raw, (int, float)):
+        val = float(exp_raw)
+        if not math.isfinite(val):
+            return None
+        try:
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(exp_raw, str):
+        text = exp_raw.strip()
+        if not text:
+            return None
+        if text.isdigit() or (text.count(".") == 1 and text.replace(".", "", 1).isdigit()):
+            try:
+                return datetime.fromtimestamp(float(text), tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                return None
+        return _parse_utc_iso(text)
+    return None
+
+
 def _is_session_expired(session: dict, now: datetime | None = None) -> bool:
     """判断本机运维会话是否已过期"""
-    exp_raw = session.get("expires_at")
-    if not exp_raw:
-        return False
-    exp_dt = _parse_utc_iso(str(exp_raw))
+    exp_dt = _parse_session_expiry(session.get("expires_at"))
     if exp_dt is None:
         return False
     now_dt = now or datetime.now(timezone.utc)
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=timezone.utc)
     return exp_dt <= now_dt
+
+
+def _urlopen_beta(req: urllib.request.Request, *, timeout: float):
+    """优先复用多地址故障转移打开器 不可用时回退标准打开器"""
+    code_dir = str(REPO_ROOT / "code")
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
+    try:
+        import beta_http
+
+        return beta_http.urlopen(req, timeout=timeout)
+    except ImportError:
+        return urllib.request.urlopen(req, timeout=timeout)
 
 
 def resolve_push_token(
@@ -231,11 +267,12 @@ def push_signed_manifest(
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
+        "User-Agent": f"Evo/{DEFAULT_VERSION}",
         "Authorization": f"Bearer {str(token).strip()}",
     }
     req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_beta(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace").strip()
             if not raw:
                 return {"ok": True, "status": resp.status}
@@ -244,8 +281,9 @@ def push_signed_manifest(
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:300]
         raise RuntimeError(f"推送清单失败 状态码 {exc.code} {body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"推送清单网络错误 {exc.reason}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        detail = getattr(exc, "reason", exc)
+        raise RuntimeError(f"推送清单网络错误 {detail}") from exc
 
 
 def _build_weight_entry(kind: str, onnx_path: Path) -> dict:

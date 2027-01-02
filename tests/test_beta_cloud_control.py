@@ -637,6 +637,58 @@ class TestGate4SignedOtaAndSignTool(unittest.TestCase):
                 self.assertIsNone(
                     sign_beta_pass.resolve_push_token(session_file=str(session_file), target_url=sign_beta_pass.DEFAULT_PUSH_URL)
                 )
+                # 兼容 Unix 秒级整数与纯数字字符串过期时间戳
+                now_ts = int(datetime.now(timezone.utc).timestamp())
+                for exp_val, expect_tok in (
+                    (now_ts + 3600, "sess-tok-unix"),
+                    (str(now_ts + 3600), "sess-tok-unix"),
+                    (now_ts - 60, None),
+                    (str(now_ts - 60), None),
+                    (0, None),
+                ):
+                    session_file.write_text(
+                        json.dumps(
+                            {
+                                "origin": "https://evo-beta.akare.space",
+                                "access_token": "sess-tok-unix",
+                                "expires_at": exp_val,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(
+                        sign_beta_pass.resolve_push_token(
+                            session_file=str(session_file), target_url=sign_beta_pass.DEFAULT_PUSH_URL
+                        ),
+                        expect_tok,
+                    )
+
+            # 推送请求附带官方客户端标识并复用多地址故障转移打开器
+            import beta_http
+
+            seen_req = []
+
+            class _PushResp:
+                status = 200
+
+                def read(self):
+                    return b'{"ok":true}'
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            def _fake_open(req, timeout=0):
+                seen_req.append((req, timeout))
+                return _PushResp()
+
+            with mock.patch.object(beta_http, "urlopen", side_effect=_fake_open):
+                res = sign_beta_pass.push_signed_manifest({"payload": {}, "signature": "sig"}, token="tok-123")
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(len(seen_req), 1)
+            self.assertEqual(seen_req[0][0].get_header("User-agent"), f"Evo/{sign_beta_pass.DEFAULT_VERSION}")
 
 
 class TestGate5AbCropsWhitelistAndDisclosure(unittest.TestCase):
