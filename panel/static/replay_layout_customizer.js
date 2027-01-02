@@ -569,13 +569,14 @@
         '<h1 id="evo-apex-warn-title">检测到 Apex 正在后台运行</h1>' +
       '</div>' +
       '<div class="rpage-bd-body">' +
-        '<p class="rpage-apex-warn-msg">当前系统正在运行 Apex Legends。为避免影响游戏帧率，离线分析将自动以「低占用模式」运行，所需时间相对较长。</p>' +
-        '<p class="note">建议在关闭游戏后执行批量解析以获得更快的处理速度，或者直接以低占用模式继续分析。</p>' +
+        '<p class="rpage-apex-warn-msg" id="evo-apex-warn-msg"></p>' +
+        '<p class="note" id="evo-apex-warn-note"></p>' +
         '<label class="rpage-apex-warn-skip"><input type="checkbox" id="evo-apex-warn-skip-cb">本次访问不再提示</label>' +
       '</div>' +
       '<form method="dialog" class="rpage-bd-foot rpage-apex-warn-foot">' +
         '<button type="submit" value="cancel" class="btn rec-watch-soft-btn">取消</button>' +
-        '<button type="submit" value="continue" class="btn btn-primary" autofocus>继续分析（低占用模式）</button>' +
+        '<button type="submit" value="eco" class="btn btn-primary" autofocus>低占用继续</button>' +
+        '<button type="submit" value="turbo" class="btn rec-watch-soft-btn">高速继续</button>' +
       '</form>';
     document.body.appendChild(dlg);
     return dlg;
@@ -593,6 +594,21 @@
       .then(function (res) {
         if (!res || !res.apex_running) return true;
         var dlg = _ensureApexWarnDialog();
+        var titleEl = dlg.querySelector("#evo-apex-warn-title");
+        var msgEl = dlg.querySelector("#evo-apex-warn-msg");
+        var noteEl = dlg.querySelector("#evo-apex-warn-note");
+        var isManualTurbo = res.power_override === "turbo";
+        if (titleEl) titleEl.textContent = isManualTurbo ? "检测到 Apex 正在运行（已选手动高速）" : "检测到 Apex 正在后台运行";
+        if (msgEl) {
+          msgEl.textContent = isManualTurbo
+            ? "当前系统正在运行 Apex Legends，且你之前选择了「手动高速」解析档位。高速解析会占用更多 CPU，可能影响对局帧率。"
+            : "当前系统正在运行 Apex Legends。为避免影响游戏帧率，离线分析默认以「低占用模式」运行，所需时间相对较长。";
+        }
+        if (noteEl) {
+          noteEl.textContent = isManualTurbo
+            ? "如正在对局中建议点「低占用继续」；如在挂大厅等待，可点「高速继续」保持全速解析。"
+            : "如正在对局中建议低占用继续；如在挂大厅或已退出游戏，可点「高速继续」全速解析。";
+        }
         var skipCb = dlg.querySelector("#evo-apex-warn-skip-cb");
         if (skipCb) skipCb.checked = false;
         dlg.returnValue = "";
@@ -601,11 +617,26 @@
             dlg.removeEventListener("close", onClose);
             var choice = dlg.returnValue;
             dlg.returnValue = "";
-            if (choice === "continue") {
+            if (choice === "eco" || choice === "turbo" || choice === "continue") {
               if (skipCb && skipCb.checked) {
                 try { sessionStorage.setItem(APEX_SKIP_KEY, "1"); } catch (e) {}
               }
-              resolve(true);
+              var needPost = opts.powerModeUrl && opts.token &&
+                (choice === "turbo" || (choice === "eco" && isManualTurbo));
+              if (!needPost) {
+                resolve(true);
+                return;
+              }
+              var form = new FormData();
+              form.append("token", opts.token);
+              form.append("mode", choice === "turbo" ? "turbo" : "eco");
+              fetch(opts.powerModeUrl, { method: "POST", body: form, credentials: "same-origin" })
+                .then(function (r) { return r.json(); })
+                .then(function (pRes) {
+                  if (pRes && pRes.ok && typeof opts.onPowerChange === "function") opts.onPowerChange(pRes);
+                  resolve(true);
+                })
+                .catch(function () { resolve(true); });
             } else {
               resolve(false);
             }

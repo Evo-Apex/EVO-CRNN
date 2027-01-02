@@ -322,6 +322,9 @@ def collect_sealed_replays(
     """收集录像侧车与局内封存目录的已封存复盘并按对局去重"""
     collected: list[dict[str, Any]] = []
     seen_paths: set[Path] = set()
+    rec_candidates: list[tuple[dict[str, Any], Path, dict[str, Any] | None]] = []
+    match_candidates: list[tuple[dict[str, Any], Path]] = []
+    paths_to_load: list[Path] = []
 
     for rec in recording_items or ():
         vpath = rec.get("path")
@@ -336,10 +339,42 @@ def collect_sealed_replays(
             continue
         if r_sidecar in seen_paths:
             continue
-        data = replay_io.load_replay_summary(sidecar, base_dir=base_dir)
+        seen_paths.add(r_sidecar)
+        preloaded = rec.get("replay_summary") if isinstance(rec.get("replay_summary"), dict) else None
+        if preloaded is None:
+            paths_to_load.append(r_sidecar)
+        rec_candidates.append((rec, r_sidecar, preloaded))
+
+    if include_by_match:
+        idx_dir = replay_io.by_match_dir(base_dir)
+        root_dir = replay_io.replays_root(base_dir)
+        if idx_dir.is_dir():
+            root_resolved = root_dir.resolve()
+            for idx_file in sorted(idx_dir.glob("*.json"), reverse=True):
+                try:
+                    idx = json.loads(idx_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(idx, dict) or not idx.get("sealed"):
+                    continue
+                rel = idx.get("file")
+                if not isinstance(rel, str) or not rel or "/" in rel or "\\" in rel or ".." in rel:
+                    continue
+                target = (root_dir / rel).resolve()
+                if target.parent != root_resolved or target in seen_paths or not target.is_file():
+                    continue
+                seen_paths.add(target)
+                paths_to_load.append(target)
+                match_candidates.append((idx, target))
+
+    # 一次性批量读取全部轻量摘要 避免循环内反复读取并重写汇总索引
+    summaries = replay_io.load_replay_summaries(paths_to_load, base_dir=base_dir) if paths_to_load else {}
+
+    for rec, r_sidecar, preloaded in rec_candidates:
+        data = preloaded if preloaded is not None else summaries.get(str(r_sidecar))
         if not isinstance(data, dict):
             continue
-        seen_paths.add(r_sidecar)
+        vpath = rec["path"]
         summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
         pressure = data.get("pressure") if isinstance(data.get("pressure"), dict) else {}
         sort_ts = _entry_sort_ts(data, str(rec.get("sort_ts") or ""))
@@ -362,49 +397,32 @@ def collect_sealed_replays(
             "replay": data,
         })
 
-    if include_by_match:
-        idx_dir = replay_io.by_match_dir(base_dir)
-        root_dir = replay_io.replays_root(base_dir)
-        if idx_dir.is_dir():
-            for idx_file in sorted(idx_dir.glob("*.json"), reverse=True):
-                try:
-                    idx = json.loads(idx_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(idx, dict) or not idx.get("sealed"):
-                    continue
-                rel = idx.get("file")
-                if not isinstance(rel, str) or not rel or "/" in rel or "\\" in rel or ".." in rel:
-                    continue
-                target = (root_dir / rel).resolve()
-                if target.parent != root_dir.resolve() or target in seen_paths or not target.is_file():
-                    continue
-                data = replay_io.load_replay_summary(target, base_dir=base_dir)
-                if not isinstance(data, dict):
-                    continue
-                seen_paths.add(target)
-                mid = idx.get("match_id")
-                summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
-                pressure = data.get("pressure") if isinstance(data.get("pressure"), dict) else {}
-                sort_ts = _entry_sort_ts(data, str(idx.get("linked_at") or ""))
-                collected.append({
-                    "key": f"match:{mid}" if mid else f"file:{target.stem}",
-                    "source_kind": "match",
-                    "video_id": None,
-                    "match_id": int(mid) if isinstance(mid, int) else None,
-                    "title": _entry_legend_label(data),
-                    "when": _entry_when_label(sort_ts),
-                    "sort_ts": sort_ts,
-                    "map_slug": str(data.get("map_slug") or "").split("__", 1)[0] or None,
-                    "map_label": str(data.get("map_label") or "未知地图"),
-                    "legend": _entry_legend_label(data),
-                    "duration": float(data.get("duration") or 0.0),
-                    "source": str(data.get("source") or "inmatch_buffer"),
-                    "analysis_revision": int(data.get("analysis_revision") or 1),
-                    "vitals_scope": str(pressure.get("squad_vitals_scope") or "no_vitals"),
-                    "has_trajectory": bool(summary.get("has_trajectory")),
-                    "replay": data,
-                })
+    for idx, target in match_candidates:
+        data = summaries.get(str(target))
+        if not isinstance(data, dict):
+            continue
+        mid = idx.get("match_id")
+        summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+        pressure = data.get("pressure") if isinstance(data.get("pressure"), dict) else {}
+        sort_ts = _entry_sort_ts(data, str(idx.get("linked_at") or ""))
+        collected.append({
+            "key": f"match:{mid}" if mid else f"file:{target.stem}",
+            "source_kind": "match",
+            "video_id": None,
+            "match_id": int(mid) if isinstance(mid, int) else None,
+            "title": _entry_legend_label(data),
+            "when": _entry_when_label(sort_ts),
+            "sort_ts": sort_ts,
+            "map_slug": str(data.get("map_slug") or "").split("__", 1)[0] or None,
+            "map_label": str(data.get("map_label") or "未知地图"),
+            "legend": _entry_legend_label(data),
+            "duration": float(data.get("duration") or 0.0),
+            "source": str(data.get("source") or "inmatch_buffer"),
+            "analysis_revision": int(data.get("analysis_revision") or 1),
+            "vitals_scope": str(pressure.get("squad_vitals_scope") or "no_vitals"),
+            "has_trajectory": bool(summary.get("has_trajectory")),
+            "replay": data,
+        })
 
     # 对录像侧车与局内自动封存的同一局按时间戳 地图与伤害去重 优先保留更完整记录
     deduped: list[dict[str, Any]] = []

@@ -33,6 +33,7 @@ MAIN_MAP_SLUGS: tuple[str, ...] = (
 )
 
 _INDEX_LOCK = threading.Lock()
+_SUMMARY_INDEX_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _SAMPLE_FLOAT_KEYS = frozenset({"t", "minimap_conf", "heading_deg", "vo_dx_px", "vo_dy_px", "vo_cum_x_px", "vo_cum_y_px"})
 
 
@@ -337,16 +338,61 @@ def load_replay_file(
     return data
 
 
+def _resolve_existing_replay_path(path: str | Path) -> Path | None:
+    p = Path(path)
+    if not p.is_file():
+        if p.name.endswith(REPLAY_SUFFIX):
+            alt = p.with_name(strip_replay_suffix(p.name) + REPLAY_GZ_SUFFIX)
+            if alt.is_file():
+                p = alt
+        elif p.name.endswith(REPLAY_GZ_SUFFIX):
+            alt = p.with_name(strip_replay_suffix(p.name) + REPLAY_SUFFIX)
+            if alt.is_file():
+                p = alt
+    if not p.is_file() or p.name.endswith(".part"):
+        return None
+    return p
+
+
+def _summary_index_cache_key(idx_path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(idx_path)))
+
+
 def _load_summary_index_unlocked(idx_path: Path) -> dict[str, Any]:
-    if not idx_path.is_file():
+    cache_key = _summary_index_cache_key(idx_path)
+    try:
+        st = idx_path.stat()
+    except OSError:
+        _SUMMARY_INDEX_CACHE.pop(cache_key, None)
         return {"version": 1, "entries": {}}
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    cached = _SUMMARY_INDEX_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+        return cached[2]
     try:
         d = json.loads(idx_path.read_text(encoding="utf-8"))
         if isinstance(d, dict) and isinstance(d.get("entries"), dict):
+            _SUMMARY_INDEX_CACHE[cache_key] = (sig[0], sig[1], d)
             return d
     except (OSError, ValueError):
         pass
+    _SUMMARY_INDEX_CACHE.pop(cache_key, None)
     return {"version": 1, "entries": {}}
+
+
+def _save_summary_index_unlocked(idx_path: Path, idx: dict[str, Any]) -> None:
+    entries = idx["entries"]
+    if len(entries) > 600:
+        # 仅保留最近更新的 500 条缓存 防止索引膨胀
+        keep_keys = sorted(entries.keys(), key=lambda k: int(entries[k].get("mtime_ns") or 0), reverse=True)[:500]
+        idx["entries"] = {k: entries[k] for k in keep_keys}
+    cache_key = _summary_index_cache_key(idx_path)
+    try:
+        atomic_write_json(idx_path, idx)
+        st = idx_path.stat()
+        _SUMMARY_INDEX_CACHE[cache_key] = (int(st.st_mtime_ns), int(st.st_size), idx)
+    except OSError:
+        _SUMMARY_INDEX_CACHE.pop(cache_key, None)
 
 
 def update_summary_index(
@@ -369,16 +415,73 @@ def update_summary_index(
     idx_path = summary_index_path(base_dir)
     with _INDEX_LOCK:
         idx = _load_summary_index_unlocked(idx_path)
-        entries = idx["entries"]
-        entries[key] = entry
-        if len(entries) > 600:
-            # 仅保留最近更新的 500 条缓存 防止索引膨胀
-            keep_keys = sorted(entries.keys(), key=lambda k: int(entries[k].get("mtime_ns") or 0), reverse=True)[:500]
-            idx["entries"] = {k: entries[k] for k in keep_keys}
+        idx["entries"][key] = entry
+        _save_summary_index_unlocked(idx_path, idx)
+
+
+def load_replay_summaries(
+    paths: Sequence[Path | str],
+    *,
+    base_dir: Path | None = None,
+    normalizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """批量读取多个复盘文件的轻量摘要 索引仅加载一次并至多回写一次"""
+    if not paths:
+        return {}
+    candidates: dict[str, tuple[Path, int, int]] = {}
+    for raw_p in paths:
+        actual = _resolve_existing_replay_path(raw_p)
+        if actual is None:
+            continue
         try:
-            atomic_write_json(idx_path, idx)
+            st = actual.stat()
+            key = str(actual.resolve())
         except OSError:
-            pass
+            continue
+        candidates.setdefault(key, (actual, int(st.st_mtime_ns), int(st.st_size)))
+    if not candidates:
+        return {}
+
+    idx_path = summary_index_path(base_dir)
+    out: dict[str, dict[str, Any]] = {}
+    misses: list[tuple[str, Path, int, int]] = []
+    with _INDEX_LOCK:
+        idx = _load_summary_index_unlocked(idx_path)
+        entries = idx["entries"]
+        for key, (actual, mtime_ns, size) in candidates.items():
+            hit = entries.get(key)
+            if (
+                isinstance(hit, dict)
+                and int(hit.get("mtime_ns") or -1) == mtime_ns
+                and int(hit.get("size") or -1) == size
+                and isinstance(hit.get("data"), dict)
+            ):
+                out[key] = dict(hit["data"])
+            else:
+                misses.append((key, actual, mtime_ns, size))
+
+    if not misses:
+        return out
+
+    new_entries: dict[str, dict[str, Any]] = {}
+    for key, actual, mtime_ns, size in misses:
+        full = load_replay_file(actual, normalizer=normalizer, expand_samples=False)
+        if full is None:
+            continue
+        summary = extract_light_summary(full)
+        out[key] = summary
+        new_entries[key] = {
+            "mtime_ns": mtime_ns,
+            "size": size,
+            "data": summary,
+        }
+
+    if new_entries:
+        with _INDEX_LOCK:
+            idx = _load_summary_index_unlocked(idx_path)
+            idx["entries"].update(new_entries)
+            _save_summary_index_unlocked(idx_path, idx)
+    return out
 
 
 def load_replay_summary(
@@ -388,41 +491,10 @@ def load_replay_summary(
     normalizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """按 mtime 与文件大小校验优先从摘要索引秒级读取 未命中时懒回填"""
-    p = Path(path)
-    if not p.is_file():
-        if p.name.endswith(REPLAY_SUFFIX):
-            alt = p.with_name(strip_replay_suffix(p.name) + REPLAY_GZ_SUFFIX)
-            if alt.is_file():
-                p = alt
-        elif p.name.endswith(REPLAY_GZ_SUFFIX):
-            alt = p.with_name(strip_replay_suffix(p.name) + REPLAY_SUFFIX)
-            if alt.is_file():
-                p = alt
-    if not p.is_file() or p.name.endswith(".part"):
+    res = load_replay_summaries([path], base_dir=base_dir, normalizer=normalizer)
+    if not res:
         return None
-    try:
-        st = p.stat()
-    except OSError:
-        return None
-    key = str(p.resolve())
-    idx_path = summary_index_path(base_dir)
-    with _INDEX_LOCK:
-        idx = _load_summary_index_unlocked(idx_path)
-        hit = idx["entries"].get(key)
-        if (
-            isinstance(hit, dict)
-            and int(hit.get("mtime_ns") or -1) == int(st.st_mtime_ns)
-            and int(hit.get("size") or -1) == int(st.st_size)
-            and isinstance(hit.get("data"), dict)
-        ):
-            return dict(hit["data"])
-
-    full = load_replay_file(p, normalizer=normalizer, expand_samples=False)
-    if full is None:
-        return None
-    summary = extract_light_summary(full)
-    update_summary_index(p, full, base_dir=base_dir)
-    return summary
+    return next(iter(res.values()))
 
 
 def link_replay_to_match(
@@ -555,8 +627,45 @@ def prune_old_replays(root: Path, keep: int = MAX_REPLAY_FILES) -> None:
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
+    removed_names: set[str] = set()
+    removed_keys: set[str] = set()
     for stale in files[keep:]:
         try:
+            stale_key = str(stale.resolve())
+        except OSError:
+            stale_key = ""
+        try:
             stale.unlink()
+            removed_names.add(stale.name)
+            if stale_key:
+                removed_keys.add(stale_key)
         except OSError:
             pass
+    if removed_names:
+        bm_dir = root / BY_MATCH_DIR_NAME
+        if bm_dir.is_dir():
+            for idx_file in bm_dir.iterdir():
+                if not idx_file.is_file() or idx_file.suffix.lower() != ".json":
+                    continue
+                try:
+                    idx_obj = json.loads(idx_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                rel = idx_obj.get("file") if isinstance(idx_obj, dict) else None
+                if isinstance(rel, str) and rel in removed_names and not (root / rel).is_file():
+                    try:
+                        idx_file.unlink()
+                    except OSError:
+                        pass
+    if removed_keys:
+        idx_path = root / SUMMARY_INDEX_NAME
+        if idx_path.is_file():
+            with _INDEX_LOCK:
+                idx = _load_summary_index_unlocked(idx_path)
+                entries = idx["entries"]
+                pruned = False
+                for k in removed_keys:
+                    if entries.pop(k, None) is not None:
+                        pruned = True
+                if pruned:
+                    _save_summary_index_unlocked(idx_path, idx)

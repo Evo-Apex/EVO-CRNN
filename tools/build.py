@@ -20,6 +20,7 @@
 """
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -229,15 +230,80 @@ def configure_beta_pass(beta_pass_path):
         raise SystemExit(f"打包产物中发现敏感文件 {names}")
 
 
+def add_crnn_models(crnn_dir=None, dart160_dir=None, *, require=False):
+    """将瘦身文字模型与队友燕尾标权重随包复制到启动器同级目录"""
+    crnn_cands = [
+        crnn_dir,
+        os.environ.get("EVO_CRNN_MODEL_DIR", "").strip() or None,
+        ROOT / "models" / "evo_crnn",
+    ]
+    dart_cands = [
+        dart160_dir,
+        os.environ.get("EVO_TEAMMATE_DART160_DIR", "").strip() or None,
+        ROOT / "models",
+    ]
+    crnn_src = next((Path(c) for c in crnn_cands if c and Path(c).is_dir() and any(Path(c).glob("*.onnx"))), None)
+    dart_names = (
+        "teammate_dart160_6ch_40_fp16.onnx",
+        "teammate_dart160_6ch_40_fp16w32.onnx",
+        "teammate_dart160_6ch_40.onnx",
+    )
+    dart_src = None
+    for cand in dart_cands:
+        if not cand or not Path(cand).is_dir():
+            continue
+        for fname in dart_names:
+            if (Path(cand) / fname).is_file():
+                dart_src = Path(cand)
+                break
+        if dart_src is not None:
+            break
+
+    if require and crnn_src is None:
+        raise SystemExit("缺少随包 CRNN 权重目录 请设置 --crnn-model-dir 或 EVO_CRNN_MODEL_DIR")
+    if require and dart_src is None:
+        raise SystemExit("缺少随包 dart160 权重目录 请设置 --dart160-model-dir 或 EVO_TEAMMATE_DART160_DIR")
+
+    if crnn_src is not None:
+        dst_crnn = DIST / "models" / "evo_crnn"
+        dst_crnn.mkdir(parents=True, exist_ok=True)
+        for fp in sorted(crnn_src.iterdir()):
+            if fp.is_file() and (fp.name.endswith(".onnx") or fp.name.endswith(".onnx.meta.json")):
+                shutil.copy2(fp, dst_crnn / fp.name)
+                if fp.name.endswith(".onnx"):
+                    sha8 = hashlib.sha256(fp.read_bytes()).hexdigest()[:8]
+                    print(f"随包 CRNN 权重：{fp.name} ({fp.stat().st_size / 1024:.1f} KB sha8={sha8})")
+
+    if dart_src is not None:
+        dst_dart = DIST / "models"
+        dst_dart.mkdir(parents=True, exist_ok=True)
+        picked = next(dart_src / fn for fn in dart_names if (dart_src / fn).is_file())
+        shutil.copy2(picked, dst_dart / picked.name)
+        meta_cands = [
+            dart_src / f"{picked.name}.meta.json",
+            dart_src / picked.name.replace("_fp16.onnx", ".onnx.meta.json"),
+            dart_src / picked.name.replace("_fp16w32.onnx", ".onnx.meta.json"),
+        ]
+        for mp in meta_cands:
+            if mp.is_file():
+                shutil.copy2(mp, dst_dart / mp.name)
+                break
+        sha8 = hashlib.sha256(picked.read_bytes()).hexdigest()[:8]
+        print(f"随包 dart160 权重：{picked.name} ({picked.stat().st_size / 1024:.1f} KB sha8={sha8})")
+
+
 def main():
     parser = argparse.ArgumentParser(description="打包 Evo Windows 程序")
     parser.add_argument("--beta-pass", type=Path, default=None, help="已签名的内测通行证清单文件路径")
+    parser.add_argument("--crnn-model-dir", type=Path, default=None, help="随包 CRNN 识别权重目录")
+    parser.add_argument("--dart160-model-dir", type=Path, default=None, help="随包队友燕尾标权重目录")
     args = parser.parse_args()
     check_no_private_keys()
     make_icon()
     get_webview2_setup()
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "tools/evo.spec"], cwd=ROOT, check=True)
     configure_beta_pass(args.beta_pass)
+    add_crnn_models(args.crnn_model_dir, args.dart160_model_dir, require=args.beta_pass is not None)
     add_licenses()
     if with_ffmpeg():
         add_ffmpeg()

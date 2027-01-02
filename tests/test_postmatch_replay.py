@@ -4070,6 +4070,56 @@ class TestPostMatchReplay(unittest.TestCase):
         self.assertEqual(m_reacq.state, "lost_hold")
         self.assertIsNone(m_reacq.dist_m)
 
+    def test_governor_manual_power_override_and_route(self):
+        """校验三态手动解析档位覆写与后端切换接口"""
+        import panel_app
+        import panel_replay_routes as prr
+        import replay_governor as rg
+
+        gov = rg.AnalyzeResourceGovernor(detector=lambda: True, cpu_count=16)
+        try:
+            self.assertEqual(gov.current_profile().power_mode, rg.MODE_ECO)
+            self.assertEqual(gov.mode_override, rg.OVERRIDE_AUTO)
+
+            p_turbo = gov.set_mode_override("turbo")
+            self.assertEqual(p_turbo.power_mode, rg.MODE_TURBO)
+            self.assertTrue(p_turbo.apex_running)
+            self.assertEqual(p_turbo.mode_override, rg.OVERRIDE_TURBO)
+            self.assertIn("手动", p_turbo.label)
+
+            p_eco = gov.set_mode_override("eco")
+            self.assertEqual(p_eco.power_mode, rg.MODE_ECO)
+            self.assertEqual(p_eco.mode_override, rg.OVERRIDE_ECO)
+
+            p_auto = gov.set_mode_override("auto")
+            self.assertEqual(p_auto.power_mode, rg.MODE_ECO)
+            self.assertEqual(p_auto.mode_override, rg.OVERRIDE_AUTO)
+        finally:
+            gov.stop()
+
+        app = panel_app.app
+        tok = app.config["TOKEN"]
+        client = app.test_client()
+        prev_ov = prr._replay_analyze_mgr._mode_override
+        try:
+            self.assertEqual(client.post("/recordings/replay/power-mode", data={"token": "bad", "mode": "turbo"}).status_code, 403)
+            with mock.patch.object(rg, "is_apex_running", return_value=True):
+                r1 = client.post("/recordings/replay/power-mode", data={"token": tok, "mode": "turbo"})
+                self.assertEqual(r1.status_code, 200)
+                d1 = r1.get_json()
+                self.assertTrue(d1["ok"])
+                self.assertEqual(d1["power_override"], "turbo")
+                self.assertEqual(d1["power_mode"], rg.MODE_TURBO)
+                self.assertTrue(d1["apex_running"])
+
+                r2 = client.post("/recordings/replay/power-mode", data={"token": tok, "mode": "auto"})
+                self.assertEqual(r2.status_code, 200)
+                d2 = r2.get_json()
+                self.assertEqual(d2["power_override"], "auto")
+                self.assertEqual(d2["power_mode"], rg.MODE_ECO)
+        finally:
+            prr._replay_analyze_mgr.set_mode_override(prev_ov)
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPostMatchReplay)

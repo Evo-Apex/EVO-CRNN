@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime
+import gc
 import json
+import os
 from pathlib import Path
 import secrets
+import sys
 import threading
 import time
 from typing import Any
@@ -17,7 +20,7 @@ import replay_io
 import storage
 from evo_log import EVO_LOGW
 from panel_common import LEGEND_ICONS, db_path
-from paths import CONFIG_DIR
+from paths import CONFIG_DIR, DATA_DIR, EXE_DIR
 
 _LEGEND_LOOKUP_CACHE: dict[str, tuple[str, str]] | None = None
 
@@ -236,6 +239,168 @@ def _rr():
     return replay_report
 
 
+def _is_normalized_replay(data: dict[str, Any]) -> bool:
+    summary = data.get("summary")
+    return (
+        int(data.get("analysis_revision") or 0) >= replay_io.ANALYSIS_REVISION
+        and "ring_decisions" in data
+        and "pressure" in data
+        and "combat_tags" in data
+        and isinstance(summary, dict)
+        and "avg_fight_damage" in summary
+    )
+
+
+def _ensure_normalized_replay(data: dict[str, Any] | None) -> dict[str, Any] | None:
+    if data is None:
+        return None
+    if _is_normalized_replay(data):
+        return data
+    return _ra().normalize_replay_payload(data)
+
+
+def _load_sealed_replay_readonly(path: Path) -> dict[str, Any] | None:
+    """优先纯标准库直读已封存复盘 仅对旧版未归一化文件懒加载分析模块"""
+    return _ensure_normalized_replay(replay_io.load_replay_file(path, normalizer=None))
+
+
+def _load_latest_replay_readonly() -> dict[str, Any] | None:
+    return _ensure_normalized_replay(replay_io.load_latest_replay(normalizer=None))
+
+
+def _load_replay_by_match_id_readonly(match_id: int, *, base_dir: Path | None = None) -> dict[str, Any] | None:
+    return _ensure_normalized_replay(replay_io.load_replay_by_match_id(match_id, base_dir=base_dir, normalizer=None))
+
+
+def _list_dev_fixtures_readonly() -> list[dict[str, Any]]:
+    existing_ra = sys.modules.get("replay_analysis")
+    if existing_ra is not None:
+        return existing_ra.list_dev_fixtures()
+    root = replay_io.dev_fixtures_dir()
+    if root is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for fp in sorted(root.iterdir()):
+        if not fp.is_file() or not replay_io.is_replay_filename(fp.name):
+            continue
+        data = _load_sealed_replay_readonly(fp)
+        if data is None:
+            continue
+        s = data.get("summary") or {}
+        out.append(
+            {
+                "name": fp.name,
+                "stem": replay_io.strip_replay_suffix(fp.name),
+                "map_label": data.get("map_label") or "未知地图",
+                "duration": data.get("duration") or 0,
+                "segments_count": s.get("segments_count") or 0,
+                "fights_count": s.get("fights_count") or 0,
+                "final_damage": s.get("final_damage"),
+                "final_kills": s.get("final_kills"),
+            }
+        )
+    return out
+
+
+def _load_dev_fixture_readonly(name: str) -> dict[str, Any] | None:
+    existing_ra = sys.modules.get("replay_analysis")
+    if existing_ra is not None:
+        return existing_ra.load_dev_fixture(name)
+    root = replay_io.dev_fixtures_dir()
+    if root is None or not isinstance(name, str):
+        return None
+    clean = name.strip()
+    if not clean or not replay_io.is_replay_filename(clean) or "/" in clean or "\\" in clean or ".." in clean:
+        return None
+    target = (root / clean).resolve()
+    if target.parent != root.resolve():
+        return None
+    return _load_sealed_replay_readonly(target)
+
+
+def _ota_crnn_weight_exists() -> bool:
+    try:
+        import beta_gate_config
+
+        if not getattr(beta_gate_config, "BETA_GATE_ENABLED", False):
+            return False
+        import beta_ota
+
+        active = beta_ota.active_weight_path("crnn")
+        return active is not None and Path(active).is_file()
+    except Exception:
+        return False
+
+
+def _has_crnn_model() -> bool:
+    """纯标准库检查可用 CRNN 权重 若推理模块已加载则沿用其解析函数"""
+    existing = sys.modules.get("crnn_runtime")
+    if existing is not None:
+        return existing.resolve_model_path() is not None
+    env_dir = os.environ.get("EVO_CRNN_MODEL_DIR", "").strip()
+    chosen_variant = os.environ.get("EVO_CRNN_VARIANT", "auto").strip() or "auto"
+    ota_active = False
+    if not env_dir and chosen_variant == "auto":
+        ota_active = _ota_crnn_weight_exists()
+        if ota_active:
+            return True
+    dirs: list[Path] = []
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
+    if ota_active:
+        dirs.append(DATA_DIR / "models" / "evo_crnn_ota")
+    dirs.append(DATA_DIR / "models" / "evo_crnn")
+    dirs.append(EXE_DIR / "models" / "evo_crnn")
+    seen: set[str] = set()
+    for folder in dirs:
+        key = os.path.normcase(str(folder))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not folder.is_dir():
+            continue
+        if chosen_variant not in ("auto", "bg_dist_zpad", "pca_fast"):
+            if (folder / chosen_variant).is_file():
+                return True
+            continue
+        try:
+            if any(p.is_file() for p in folder.glob("*.onnx")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _release_analysis_caches() -> None:
+    """分析队列空闲或同步分析结束时释放已加载的视觉与推理缓存"""
+    rv = sys.modules.get("replay_vision")
+    if rv is not None:
+        fn = getattr(rv, "clear_atlas_pyramid_cache", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+    cr = sys.modules.get("crnn_runtime")
+    if cr is not None:
+        fn = getattr(cr, "reset_shared_crnn_inferencer", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+    rt = sys.modules.get("replay_teammates")
+    if rt is not None:
+        for name in ("reset_teammate_dart160_cache", "reset_teammate_heatmap_cache"):
+            fn = getattr(rt, name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+    gc.collect()
+
+
 def _match_context_for_video(video):
     """从已关联战绩中读取武器持握记录与官方地图名，避免有战绩的局依赖盲图猜测。"""
     try:
@@ -265,31 +430,76 @@ def _weapon_holds_for_video(video):
 class _ReplayAnalyzeManager:
     """后台离线复盘与批量队列管理器 接入动态资源调度器并消除完成态全量缓存驻留"""
 
+    _REPLAY_RESULT_TTL_S = 60.0
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._job: dict[str, Any] | None = None
         self._queue: list[dict[str, Any]] = []
         self._worker_alive: bool = False
+        self._sync_busy: bool = False
         self._batch_id: str | None = None
         self._batch_state: str = "idle"
         self._batch_total: int = 0
         self._batch_results: list[dict[str, Any]] = []
         self._cancel_remaining: bool = False
         self._governor: Any = None
+        self._mode_override: str = "auto"
+
+    def _expire_stale_replay_locked(self) -> None:
+        job = self._job
+        if job is None or job.get("state") != "done" or job.get("replay") is None:
+            return
+        done_mono = job.get("done_mono")
+        if isinstance(done_mono, (int, float)) and (time.monotonic() - done_mono) >= self._REPLAY_RESULT_TTL_S:
+            job["replay"] = None
+
+    def try_acquire_sync(self) -> tuple[bool, dict[str, Any] | None]:
+        with self._lock:
+            if self._sync_busy:
+                return False, {"ok": False, "state": "busy_other", "error": "另一局同步离线分析正在进行，请稍候完成后再试。"}
+            cur = self._job
+            if (cur is not None and cur["state"] == "running") or self._worker_alive:
+                busy_title = cur["title"] if cur is not None else "后台队列"
+                return False, {
+                    "ok": False,
+                    "state": "busy_other",
+                    "error": f"正在分析另一局录像（{busy_title}），请稍候完成后再开始。",
+                }
+            self._sync_busy = True
+            return True, None
+
+    def release_sync(self) -> None:
+        with self._lock:
+            self._sync_busy = False
+
+    def set_mode_override(self, mode_override: str) -> dict[str, Any]:
+        """更新手动解析档位并在任务运行期即时同步给调度器"""
+        ov = _rg().normalize_mode_override(mode_override)
+        with self._lock:
+            self._mode_override = ov
+            gov = self._governor
+        if gov is not None:
+            gov.set_mode_override(ov)
+        return self._power_state()
 
     def _power_state(self) -> dict[str, Any]:
-        gov = self._governor
+        with self._lock:
+            gov = self._governor
+            ov = self._mode_override
         rg = _rg()
-        prof = gov.current_profile() if gov is not None else rg.build_profile(rg.is_apex_running())
+        prof = gov.current_profile() if gov is not None else rg.build_profile(rg.is_apex_running(), mode_override=ov)
         return {
             "apex_running": bool(prof.apex_running),
             "power_mode": prof.power_mode,
             "power_label": prof.label,
+            "power_override": ov,
         }
 
     def snapshot(self, rid: str | None = None) -> dict[str, Any]:
         pstate = self._power_state()
         with self._lock:
+            self._expire_stale_replay_locked()
             job = self._job
             if job is None:
                 return {"state": "idle", **pstate}
@@ -325,6 +535,7 @@ class _ReplayAnalyzeManager:
     def batch_snapshot(self) -> dict[str, Any]:
         pstate = self._power_state()
         with self._lock:
+            self._expire_stale_replay_locked()
             snap = self._batch_snapshot_locked()
             snap.update(pstate)
             return snap
@@ -357,6 +568,7 @@ class _ReplayAnalyzeManager:
                     job["state"] = "error"
                     job["error"] = str(err)
                     job["label"] = "分析失败"
+                    job["done_mono"] = time.monotonic()
                 if item.get("in_batch"):
                     self._batch_results.append({
                         "v": item["v"],
@@ -379,6 +591,7 @@ class _ReplayAnalyzeManager:
                 job["label"] = "分析完成"
                 job["pct"] = 100
                 job["speed_x"] = speed_x
+                job["done_mono"] = time.monotonic()
                 # 批量模式已落盘且有摘要索引 无需在内存中滞留整局逐帧样本
                 job["replay"] = None if item.get("in_batch") else data
             if item.get("in_batch"):
@@ -403,35 +616,47 @@ class _ReplayAnalyzeManager:
             "label": "正在准备分析…",
             "pct": 5,
             "started_mono": time.monotonic(),
+            "done_mono": None,
             "error": None,
             "speed_x": None,
             "replay": None,
         }
 
     def _worker_loop(self, first_item: dict[str, Any], first_job: dict[str, Any]) -> None:
-        gov = _rg().AnalyzeResourceGovernor()
+        rg = _rg()
+        with self._lock:
+            ov = self._mode_override
+        gov = rg.AnalyzeResourceGovernor(mode_override=ov)
         gov.start()
         with self._lock:
+            ov_latest = self._mode_override
             self._governor = gov
+        if ov_latest != ov:
+            gov.set_mode_override(ov_latest)
         item: dict[str, Any] | None = first_item
         job: dict[str, Any] | None = first_job
         try:
             while item is not None and job is not None:
+                rg.apply_worker_thread_eco(gov.current_profile().power_mode == rg.MODE_ECO)
                 self._run_one_job(item, job)
                 with self._lock:
                     if not self._queue:
-                        self._worker_alive = False
                         if self._batch_state == "running":
                             self._batch_state = "cancelled" if self._cancel_remaining else "done"
-                        return
+                        break
                     item = self._queue.pop(0)
                     job = self._make_running_job_locked(item)
                     self._job = job
         finally:
+            rg.apply_worker_thread_eco(False)
             gov.stop()
+            _release_analysis_caches()
             with self._lock:
                 if self._governor is gov:
                     self._governor = None
+                self._worker_alive = False
+                if self._queue:
+                    self._start_worker_locked()
 
     def _start_worker_locked(self) -> None:
         if self._worker_alive or not self._queue:
@@ -459,6 +684,13 @@ class _ReplayAnalyzeManager:
         match_roster: dict[str, Any] | None = None,
     ) -> tuple[bool, int, dict[str, Any]]:
         with self._lock:
+            self._expire_stale_replay_locked()
+            if self._sync_busy:
+                return False, 409, {
+                    "ok": False,
+                    "state": "busy_other",
+                    "error": "另一局同步离线分析正在进行，请稍候完成后再试。",
+                }
             cur = self._job
             if cur is not None and cur["state"] == "running":
                 if cur["v"] == rid:
@@ -504,6 +736,13 @@ class _ReplayAnalyzeManager:
 
     def enqueue_batch(self, items: list[dict[str, Any]]) -> tuple[bool, int, dict[str, Any]]:
         with self._lock:
+            self._expire_stale_replay_locked()
+            if self._sync_busy:
+                return False, 409, {
+                    "ok": False,
+                    "state": "busy_other",
+                    "error": "另一局同步离线分析正在进行，请稍候完成后再试。",
+                }
             active_ids: set[str] = {q["v"] for q in self._queue}
             if self._job is not None and self._job["state"] == "running":
                 active_ids.add(self._job["v"])
@@ -569,21 +808,7 @@ class _ReplayAnalyzeManager:
 _replay_analyze_mgr = _ReplayAnalyzeManager()
 
 
-def _probe_replay_sidecar_info(video: Path) -> dict[str, Any]:
-    """优先读轻量摘要索引检查录像复盘状态 免去全量解压开销"""
-    sidecar = replay_io.replay_path_for_video(video)
-    if not sidecar.is_file():
-        return {
-            "analyzed": False,
-            "has_trajectory": False,
-            "analysis_revision": 0,
-            "vitals_scope": "no_vitals",
-            "needs_upgrade": False,
-            "upgrade_reason": "",
-        }
-    data = replay_io.load_replay_summary(sidecar, base_dir=_pr().DATA_DIR)
-    if data is None:
-        data = replay_io.load_replay_file(sidecar)
+def _build_sidecar_info(data: dict[str, Any] | None) -> dict[str, Any]:
     if data is None:
         return {
             "analyzed": False,
@@ -615,6 +840,17 @@ def _probe_replay_sidecar_info(video: Path) -> dict[str, Any]:
     }
 
 
+def _probe_replay_sidecar_info(video: Path) -> dict[str, Any]:
+    """优先读轻量摘要索引检查录像复盘状态 免去全量解压开销"""
+    sidecar = replay_io.replay_path_for_video(video)
+    if not sidecar.is_file():
+        return _build_sidecar_info(None)
+    data = replay_io.load_replay_summary(sidecar, base_dir=_pr().DATA_DIR)
+    if data is None:
+        data = replay_io.load_replay_file(sidecar)
+    return _build_sidecar_info(data)
+
+
 def _probe_replay_sidecar_brief(video: Path) -> tuple[bool, bool]:
     info = _probe_replay_sidecar_info(video)
     return bool(info["analyzed"]), bool(info["has_trajectory"])
@@ -624,14 +860,39 @@ def _replay_recording_sources(limit: int = 80, *, include_path: bool = False) ->
     """列出当前账号可见的完整对局录像 供复盘页自由选择 批量分析与多局报告聚合"""
     cards = _pr().groups(_pr().attach_matches(_pr().entries()))
     scoped, _, _ = _pr()._account_scope_cards(cards, only_unowned=False)
-    out: list[dict[str, Any]] = []
+    selected: list[tuple[dict[str, Any], Path, Path | None]] = []
+    sidecars: list[Path] = []
     for card in scoped:
         if card.get("only_clips") or card.get("clip"):
             continue
         path = card.get("path")
         if not isinstance(path, Path) or not path.is_file():
             continue
-        info = _probe_replay_sidecar_info(path)
+        sidecar = replay_io.replay_path_for_video(path)
+        if sidecar.is_file():
+            sidecars.append(sidecar)
+            selected.append((card, path, sidecar))
+        else:
+            selected.append((card, path, None))
+        if len(selected) >= limit:
+            break
+
+    # 单次批量读取轻量摘要索引 避免每条录像重复读盘解析 JSON
+    summaries = replay_io.load_replay_summaries(sidecars, base_dir=_pr().DATA_DIR) if sidecars else {}
+
+    out: list[dict[str, Any]] = []
+    for card, path, sidecar in selected:
+        if sidecar is None:
+            info = _build_sidecar_info(None)
+        else:
+            try:
+                key = str(sidecar.resolve())
+            except OSError:
+                key = ""
+            data = summaries.get(key) if key else None
+            if data is None:
+                data = replay_io.load_replay_file(sidecar)
+            info = _build_sidecar_info(data)
         m = card.get("match") if isinstance(card.get("match"), dict) else None
         mode_lbl = _pr().mode_of(card) or ""
         map_lbl = (m.get("map") if m else None) or ""
@@ -661,8 +922,6 @@ def _replay_recording_sources(limit: int = 80, *, include_path: bool = False) ->
             row["path"] = path
             row["sort_ts"] = card.get("started").isoformat(timespec="seconds") if isinstance(card.get("started"), datetime) else ""
         out.append(row)
-        if len(out) >= limit:
-            break
     return out
 
 
@@ -674,12 +933,12 @@ def replay_data():
     if path is None or not _pr()._video_visible_fast(path):
         abort(404)
     sidecar = replay_io.replay_path_for_video(path)
-    data = _ra().load_replay_file(sidecar)
+    data = _load_sealed_replay_readonly(sidecar)
     if data is None:
         resp = jsonify({
             "ok": False,
             "ready": False,
-            "has_model": _cr().resolve_model_path() is not None,
+            "has_model": _has_crnn_model(),
         })
     else:
         data = _enrich_replay_match_roster(data, video=path)
@@ -696,13 +955,25 @@ def replay_sources():
     resp = jsonify({
         "ok": True,
         "has_latest": replay_io.load_latest_replay() is not None,
-        "has_model": _cr().resolve_model_path() is not None,
+        "has_model": _has_crnn_model(),
         "recordings": _replay_recording_sources(),
         "active_job": active,
         "apex_running": bool(active.get("apex_running")),
         "power_mode": active.get("power_mode"),
         "power_label": active.get("power_label"),
+        "power_override": active.get("power_override", "auto"),
     })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def replay_power_mode():
+    """手动切换离线复盘解析档位 auto eco turbo 并即时生效"""
+    if not secrets.compare_digest(request.form.get("token", "").encode(), current_app.config["TOKEN"].encode()):
+        abort(403)
+    mode = request.form.get("mode", "auto")
+    pstate = _replay_analyze_mgr.set_mode_override(mode)
+    resp = jsonify({"ok": True, **pstate})
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -714,15 +985,35 @@ def replay_analyze():
     path = _pr().resolve(request.form.get("v"))
     if path is None or not _pr()._video_visible_fast(path):
         abort(404)
+    acquired, busy_body = _replay_analyze_mgr.try_acquire_sync()
+    if not acquired:
+        resp = jsonify(busy_body)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, 409
+    rg = _rg()
     try:
         holds, map_hint = _match_context_for_video(path)
         roster = _match_roster_for_video(path)
-        data = _ra().analyze_video_to_replay(path, weapon_holds=holds, map_slug=map_hint, match_roster=roster)
+        with _replay_analyze_mgr._lock:
+            ov = _replay_analyze_mgr._mode_override
+        with rg.AnalyzeResourceGovernor(mode_override=ov) as gov:
+            rg.apply_worker_thread_eco(gov.current_profile().power_mode == rg.MODE_ECO)
+            data = _ra().analyze_video_to_replay(
+                path,
+                weapon_holds=holds,
+                map_slug=map_hint,
+                match_roster=roster,
+                governor=gov,
+            )
         data = _enrich_replay_match_roster(data, video=path)
         resp = jsonify({"ok": True, "ready": True, "replay": data})
     except Exception as err:
         EVO_LOGW("panel_recordings", "赛后复盘：离线分析失败 %s (%s)", path.name, err)
         resp = jsonify({"ok": False, "error": str(err)})
+    finally:
+        rg.apply_worker_thread_eco(False)
+        _release_analysis_caches()
+        _replay_analyze_mgr.release_sync()
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -735,7 +1026,7 @@ def replay_analyze_start():
     path = _pr().resolve(rid)
     if path is None or not _pr()._video_visible_fast(path):
         abort(404)
-    if _cr().resolve_model_path() is None:
+    if not _has_crnn_model():
         resp = jsonify({"ok": False, "error": "未检测到可用识别模型，暂时无法离线分析。"})
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
@@ -743,6 +1034,9 @@ def replay_analyze_start():
     roster = _match_roster_for_video(path)
     item = _pr().load(path, thumb_mtime=_pr()._jpg_mtime(path))
     title = f"{item['title']} · {item['when']}"
+    req_power_mode = (request.form.get("power_mode") or "").strip()
+    if req_power_mode:
+        _replay_analyze_mgr.set_mode_override(req_power_mode)
     _, status_code, body = _replay_analyze_mgr.start(
         rid, path, title=title, weapon_holds=holds, base_dir=_pr().DATA_DIR, map_slug=map_hint, match_roster=roster
     )
@@ -766,7 +1060,7 @@ def replay_batch_start():
     """按模式或勾选列表批量入队离线复盘任务 单线程串行执行"""
     if not secrets.compare_digest(request.form.get("token", "").encode(), current_app.config["TOKEN"].encode()):
         abort(403)
-    if _cr().resolve_model_path() is None:
+    if not _has_crnn_model():
         resp = jsonify({"ok": False, "error": "未检测到可用识别模型，暂时无法离线分析。"})
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
@@ -792,13 +1086,91 @@ def replay_batch_start():
         resp.headers["Cache-Control"] = "no-store"
         return resp, 400
 
-    items: list[dict[str, Any]] = []
+    visible_chosen: list[dict[str, Any]] = []
+    match_ids: list[int] = []
+    seen_mids: set[int] = set()
     for s in chosen:
         path = s.get("path")
         if not isinstance(path, Path) or not _pr()._video_visible_fast(path):
             continue
-        holds, map_hint = _match_context_for_video(path)
-        roster = _match_roster_for_video(path)
+        visible_chosen.append(s)
+        raw_mid = s.get("match_id")
+        try:
+            mid = int(raw_mid) if raw_mid else 0
+        except (TypeError, ValueError):
+            mid = 0
+        if mid > 0 and mid not in seen_mids:
+            seen_mids.add(mid)
+            match_ids.append(mid)
+
+    if not visible_chosen:
+        resp = jsonify({"ok": False, "error": "所选录像不可用或已被移除。"})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, 404
+
+    # 批量复盘仅打开一次数据库并按 match_id 一次性预取武器与队友名单
+    holds_by_mid: dict[int, list[dict[str, Any]]] = {}
+    roster_by_mid: dict[int, dict[str, Any]] = {}
+    if match_ids:
+        placeholders = ",".join("?" for _ in match_ids)
+        try:
+            with closing(storage.connect(db_path())) as conn:
+                for r in conn.execute(
+                    f"SELECT match_id, weapon, start_s, end_s FROM weapon_holds WHERE match_id IN ({placeholders}) ORDER BY match_id, start_s",
+                    match_ids,
+                ).fetchall():
+                    holds_by_mid.setdefault(int(r[0]), []).append({"weapon": r[1], "start_s": r[2], "end_s": r[3]})
+                mates_by_mid: dict[int, list[dict[str, Any]]] = {}
+                for tm in conn.execute(
+                    f"SELECT match_id, slot, name, legend FROM teammates WHERE match_id IN ({placeholders}) ORDER BY match_id, slot",
+                    match_ids,
+                ).fetchall():
+                    mid_i = int(tm["match_id"])
+                    bucket = mates_by_mid.setdefault(mid_i, [])
+                    tm_key, tm_zh, tm_icon = _legend_key_and_icon(tm["legend"])
+                    bucket.append(
+                        {
+                            "slot": len(bucket) + 1,
+                            "name": str(tm["name"] or ""),
+                            "legend": tm_key,
+                            "legend_zh": tm_zh,
+                            "icon": tm_icon,
+                        }
+                    )
+                for row in conn.execute(
+                    f"SELECT match_id, player_name, legend, map, mode, placement, kills, damage FROM matches WHERE match_id IN ({placeholders})",
+                    match_ids,
+                ).fetchall():
+                    mid_i = int(row["match_id"])
+                    self_key, self_zh, self_icon = _legend_key_and_icon(row["legend"])
+                    roster_by_mid[mid_i] = {
+                        "id": mid_i,
+                        "player_name": str(row["player_name"] or ""),
+                        "mode": str(row["mode"] or ""),
+                        "placement": row["placement"],
+                        "legend": self_key,
+                        "legend_zh": self_zh,
+                        "icon": self_icon,
+                        "teammates": mates_by_mid.get(mid_i, []),
+                    }
+        except Exception:
+            pass
+
+    items: list[dict[str, Any]] = []
+    for s in visible_chosen:
+        path = s["path"]
+        raw_mid = s.get("match_id")
+        try:
+            mid = int(raw_mid) if raw_mid else 0
+        except (TypeError, ValueError):
+            mid = 0
+        if mid > 0:
+            holds = holds_by_mid.get(mid, [])
+            map_hint = s.get("map") or None
+            roster = roster_by_mid.get(mid)
+        else:
+            holds, map_hint = _match_context_for_video(path)
+            roster = _match_roster_for_video(path)
         items.append({
             "v": s["id"],
             "path": path,
@@ -808,10 +1180,9 @@ def replay_batch_start():
             "map_slug": map_hint,
             "match_roster": roster,
         })
-    if not items:
-        resp = jsonify({"ok": False, "error": "所选录像不可用或已被移除。"})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 404
+    req_power_mode = (request.form.get("power_mode") or "").strip()
+    if req_power_mode:
+        _replay_analyze_mgr.set_mode_override(req_power_mode)
     _, status_code, body = _replay_analyze_mgr.enqueue_batch(items)
     resp = jsonify(body)
     resp.headers["Cache-Control"] = "no-store"
@@ -898,7 +1269,7 @@ def replay_latest():
     """仅返回明确已封存的上一局赛后复盘 绝不暴露进行中的对局。"""
     if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
         abort(403)
-    data = _ra().load_latest_replay()
+    data = _load_latest_replay_readonly()
     data = _enrich_replay_match_roster(data)
     resp = jsonify({"ok": data is not None, "replay": data})
     resp.headers["Cache-Control"] = "no-store"
@@ -912,7 +1283,7 @@ def replay_by_match():
     mid = request.args.get("match_id", type=int)
     if not mid or mid <= 0:
         abort(400)
-    data = _ra().load_replay_by_match_id(mid, base_dir=_pr().DATA_DIR)
+    data = _load_replay_by_match_id_readonly(mid, base_dir=_pr().DATA_DIR)
     if data is None:
         abort(404)
     data = _enrich_replay_match_roster(data, match_id=mid)
@@ -926,7 +1297,7 @@ def replay_fixture():
     if not secrets.compare_digest(request.args.get("t", "").encode(), current_app.config["TOKEN"].encode()):
         abort(403)
     name = (request.args.get("name") or "").strip()
-    data = _ra().load_dev_fixture(name)
+    data = _load_dev_fixture_readonly(name)
     if data is None:
         abort(404)
     resp = jsonify({"ok": True, "replay": data, "fixture": name})
@@ -962,10 +1333,10 @@ def _legend_catalog():
 
 def replay_view():
     """独立对局复盘页：支持上一局、按 match_id 关联的对局、自由选择本机整局录像，以及可选开发测试样例。"""
-    fixtures = _ra().list_dev_fixtures()
+    fixtures = _list_dev_fixtures_readonly()
     has_latest = replay_io.load_latest_replay() is not None
     local_recordings = _replay_recording_sources()
-    has_model = _cr().resolve_model_path() is not None
+    has_model = _has_crnn_model()
     picked = (request.args.get("fixture") or "").strip()
     if picked and not any(f["name"] == picked for f in fixtures):
         picked = ""
@@ -985,6 +1356,7 @@ def replay_view():
         picked_match_id=picked_match_id or "",
         picked_video=picked_video,
         legend_catalog=_legend_catalog(),
+        power_override=_replay_analyze_mgr._mode_override,
     )
 
 
@@ -993,6 +1365,7 @@ def register(bp) -> None:
     """将全部赛后复盘路由注册到 recordings Blueprint 保持原有 URL 与 endpoint 不变"""
     bp.add_url_rule("/recordings/replay", endpoint='replay_data', view_func=replay_data)
     bp.add_url_rule("/recordings/replay/sources", endpoint='replay_sources', view_func=replay_sources)
+    bp.add_url_rule("/recordings/replay/power-mode", endpoint='replay_power_mode', view_func=replay_power_mode, methods=["POST"])
     bp.add_url_rule("/recordings/replay/analyze", endpoint='replay_analyze', view_func=replay_analyze, methods=["POST"])
     bp.add_url_rule("/recordings/replay/analyze/start", endpoint='replay_analyze_start', view_func=replay_analyze_start, methods=["POST"])
     bp.add_url_rule("/recordings/replay/analyze/status", endpoint='replay_analyze_status', view_func=replay_analyze_status, methods=["GET"])

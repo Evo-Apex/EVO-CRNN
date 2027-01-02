@@ -11,6 +11,8 @@
      data-video-replay-url="{{ url_for('recordings.replay_data', t=token) }}"
      data-analyze-start-url="{{ url_for('recordings.replay_analyze_start') }}"
      data-analyze-status-url="{{ url_for('recordings.replay_analyze_status', t=token) }}"
+     data-power-mode-url="{{ url_for('recordings.replay_power_mode') }}"
+     data-power-override="{{ power_override | default('auto') }}"
      data-batch-start-url="{{ url_for('recordings.replay_batch_start') }}"
      data-batch-status-url="{{ url_for('recordings.replay_batch_status', t=token) }}"
      data-batch-cancel-url="{{ url_for('recordings.replay_batch_cancel') }}"
@@ -22,6 +24,17 @@
      data-picked-fixture="{{ picked_fixture }}"
      data-picked-match-id="{{ picked_match_id }}"
      data-picked-video="{{ picked_video }}">
+  {% set cur_power = power_override | default('auto') %}
+  {# 解析档位三态切换工具栏 #}
+  {% macro power_toolbar() -%}
+  <div class="rpage-power-seg" role="toolbar" focusgroup="toolbar wrap" aria-label="解析档位" data-power-toolbar>
+    <div class="rpage-power-group" role="group" aria-label="解析速度档位">
+      <button type="button" class="rpage-pwr-btn" data-power-override="auto" aria-pressed="{{ 'true' if cur_power == 'auto' else 'false' }}" title="自动：游戏运行自动切低占用 退出恢复高速">自动</button>
+      <button type="button" class="rpage-pwr-btn" data-power-override="eco" aria-pressed="{{ 'true' if cur_power == 'eco' else 'false' }}" title="低占用：始终限速避免影响游戏帧率">低占用</button>
+      <button type="button" class="rpage-pwr-btn" data-power-override="turbo" aria-pressed="{{ 'true' if cur_power == 'turbo' else 'false' }}" title="高速：后台全速解析 适合挂大厅或退游戏时">高速</button>
+    </div>
+  </div>
+  {%- endmacro %}
 
   <header class="rpage-top">
     <div class="rpage-top-left">
@@ -59,6 +72,7 @@
       {% endif %}
       <button type="button" class="btn rec-watch-soft-btn" id="rpage-reset-layout" hidden>重置布局</button>
       {% if local_recordings and has_model %}
+      {{ power_toolbar() }}
       <button type="button" class="btn rec-watch-soft-btn" id="rpage-batch-open">批量分析<span class="rpage-batch-badge" id="rpage-batch-badge" hidden>0</span></button>
       {% endif %}
       <a class="btn rec-watch-soft-btn" id="rpage-report-link" href="{{ url_for('recordings.replay_report_page') }}">多局报告</a>
@@ -227,6 +241,11 @@
     </div>
     <div class="rpage-bd-body">
       <p class="note" id="rpage-bd-desc">按顺序逐局分析所选录像。未运行游戏时自动启用高速解析；若检测到 Apex 正在运行，将自动切换为低占用模式，避免影响游戏帧率。关闭窗口后队列仍会在后台继续运行。</p>
+      <div class="rpage-bd-power-row">
+        <span class="rpage-bd-power-label">解析档位</span>
+        {{ power_toolbar() }}
+        <span class="note rpage-bd-power-hint" id="rpage-bd-power-hint" role="status" aria-live="polite"></span>
+      </div>
       <div class="rpage-bd-presets" role="group" aria-label="快捷筛选">
         <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-pick-new">仅未分析</button>
         <button type="button" class="btn rec-watch-soft-btn" id="rpage-bd-pick-up">未分析 + 可升级</button>
@@ -647,7 +666,12 @@
   function startAnalysisFor(vid) {
     if (!vid || !hasModel) return;
     var guard = window.EvoReplayLayout && window.EvoReplayLayout.confirmIfApexRunning
-      ? window.EvoReplayLayout.confirmIfApexRunning({ statusUrl: root.dataset.analyzeStatusUrl })
+      ? window.EvoReplayLayout.confirmIfApexRunning({
+          statusUrl: root.dataset.analyzeStatusUrl,
+          powerModeUrl: root.dataset.powerModeUrl,
+          token: root.dataset.token || "",
+          onPowerChange: syncPowerUI
+        })
       : Promise.resolve(true);
     guard.then(function (ok) {
       if (!ok) return;
@@ -670,9 +694,11 @@
     var form = new FormData();
     form.append("token", root.dataset.token || "");
     form.append("v", vid);
+    form.append("power_mode", currentPowerOverride);
     fetch(root.dataset.analyzeStartUrl, { method: "POST", body: form, credentials: "same-origin" })
       .then(function (r) { return r.json(); })
       .then(function (res) {
+        if (res && res.ok) syncPowerUI(res);
         if (res && res.ok && res.state === "running") {
           pendingBarEl.value = Number(res.pct) || 5;
           pendingStatusEl.textContent = res.label || "正在分析…";
@@ -699,7 +725,9 @@
     fetch(root.dataset.analyzeStatusUrl + "&v=" + encodeURIComponent(vid), { credentials: "same-origin" })
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (!res || !res.ok || currentVideoId !== vid) return;
+        if (!res || !res.ok) return;
+        syncPowerUI(res);
+        if (currentVideoId !== vid) return;
         if (res.state === "running") {
           pendingEl.hidden = false;
           wsEl.hidden = true;
@@ -1211,6 +1239,122 @@
   var batchPollTimer = 0;
   var batchFinishedIds = {};
 
+  /* 解析档位手动切换与键盘漫游降级 */
+  var VALID_POWER_OVERRIDES = ["auto", "eco", "turbo"];
+  var currentPowerOverride = root.dataset.powerOverride || "auto";
+  if (VALID_POWER_OVERRIDES.indexOf(currentPowerOverride) === -1) currentPowerOverride = "auto";
+  var currentPowerMeta = { apex_running: false, power_mode: "", power_label: "" };
+  var powerToolbars = Array.prototype.slice.call(root.querySelectorAll("[data-power-toolbar]"));
+  var bdPowerHintEl = document.getElementById("rpage-bd-power-hint");
+  var powerModeBusy = false;
+
+  function powerHintText(override, meta) {
+    if (override === "eco") return "已固定低占用，始终限速避免影响游戏帧率";
+    if (override === "turbo") {
+      return meta.apex_running
+        ? "已强制高速（Apex 运行中，可能影响帧率）"
+        : "已固定高速，后台全速解析";
+    }
+    return meta.apex_running
+      ? "自动模式（检测到游戏运行，当前低占用）"
+      : "自动模式（当前高速，启动游戏自动切低占用）";
+  }
+
+  function syncPowerUI(data) {
+    if (data && typeof data === "object") {
+      if (VALID_POWER_OVERRIDES.indexOf(data.power_override) !== -1) {
+        currentPowerOverride = data.power_override;
+        root.dataset.powerOverride = currentPowerOverride;
+      }
+      if (typeof data.apex_running === "boolean") currentPowerMeta.apex_running = data.apex_running;
+      if (data.power_mode) currentPowerMeta.power_mode = data.power_mode;
+      if (data.power_label) currentPowerMeta.power_label = data.power_label;
+    }
+    for (var ti = 0; ti < powerToolbars.length; ti++) {
+      var btns = powerToolbars[ti].querySelectorAll(".rpage-pwr-btn");
+      for (var bi = 0; bi < btns.length; bi++) {
+        btns[bi].setAttribute("aria-pressed", btns[bi].dataset.powerOverride === currentPowerOverride ? "true" : "false");
+      }
+    }
+    if (batchPowerEl && !batchPowerEl.hidden && currentPowerMeta.power_label) {
+      batchPowerEl.textContent = currentPowerMeta.power_label;
+      batchPowerEl.classList.toggle("is-eco", currentPowerMeta.power_mode === "eco_game_running");
+    }
+    if (bdPowerHintEl) {
+      bdPowerHintEl.textContent = powerHintText(currentPowerOverride, currentPowerMeta);
+    }
+  }
+
+  function setPowerButtonsDisabled(busy) {
+    for (var ti = 0; ti < powerToolbars.length; ti++) {
+      var btns = powerToolbars[ti].querySelectorAll(".rpage-pwr-btn");
+      for (var bi = 0; bi < btns.length; bi++) {
+        if (busy) btns[bi].setAttribute("aria-disabled", "true");
+        else btns[bi].removeAttribute("aria-disabled");
+      }
+    }
+  }
+
+  function requestPowerOverride(mode) {
+    if (VALID_POWER_OVERRIDES.indexOf(mode) === -1 || !root.dataset.powerModeUrl || powerModeBusy) return;
+    powerModeBusy = true;
+    setPowerButtonsDisabled(true);
+    var form = new FormData();
+    form.append("token", root.dataset.token || "");
+    form.append("mode", mode);
+    fetch(root.dataset.powerModeUrl, { method: "POST", body: form, credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok) {
+          syncPowerUI(res);
+        } else if (bdPowerHintEl) {
+          bdPowerHintEl.textContent = (res && res.error) || "档位切换失败，请重试";
+        }
+      })
+      .catch(function () {
+        if (bdPowerHintEl) bdPowerHintEl.textContent = "档位切换失败，请重试";
+      })
+      .finally(function () {
+        powerModeBusy = false;
+        setPowerButtonsDisabled(false);
+      });
+  }
+
+  function initPowerToolbarKeys(bar) {
+    var items = Array.prototype.slice.call(bar.querySelectorAll(".rpage-pwr-btn"));
+    if (!items.length || ("focusGroup" in HTMLElement.prototype)) return;
+    items.forEach(function (b, i) { b.tabIndex = i ? -1 : 0; });
+    bar.addEventListener("focusin", function (e) {
+      if (items.indexOf(e.target) !== -1) {
+        items.forEach(function (b) { b.tabIndex = b === e.target ? 0 : -1; });
+      }
+    });
+    bar.addEventListener("keydown", function (e) {
+      var idx = items.indexOf(document.activeElement);
+      if (idx === -1) return;
+      var rtl = getComputedStyle(bar).direction === "rtl";
+      var next = -1;
+      if (e.key === "ArrowRight") next = (idx + (rtl ? -1 : 1) + items.length) % items.length;
+      else if (e.key === "ArrowLeft") next = (idx + (rtl ? 1 : -1) + items.length) % items.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = items.length - 1;
+      if (next !== -1) {
+        e.preventDefault();
+        items[next].focus();
+      }
+    });
+  }
+
+  powerToolbars.forEach(function (bar) {
+    initPowerToolbarKeys(bar);
+    bar.addEventListener("click", function (e) {
+      var btn = e.target.closest(".rpage-pwr-btn");
+      if (!btn || btn.getAttribute("aria-disabled") === "true") return;
+      requestPowerOverride(btn.dataset.powerOverride || "auto");
+    });
+  });
+  syncPowerUI();
+
   function stopBatchPoll() {
     if (batchPollTimer) {
       clearTimeout(batchPollTimer);
@@ -1296,6 +1440,7 @@
 
   function applyBatchSnapshot(snap) {
     if (!snap || !snap.ok) return;
+    syncPowerUI(snap);
     var st = snap.state || "idle";
     var total = Number(snap.total) || 0;
     var fin = Number(snap.finished_count) || 0;
@@ -1442,7 +1587,12 @@
       var pickedVals = [];
       for (var i = 0; i < checked.length; i++) pickedVals.push(checked[i].value);
       var guard = window.EvoReplayLayout && window.EvoReplayLayout.confirmIfApexRunning
-        ? window.EvoReplayLayout.confirmIfApexRunning({ statusUrl: root.dataset.batchStatusUrl })
+        ? window.EvoReplayLayout.confirmIfApexRunning({
+            statusUrl: root.dataset.batchStatusUrl,
+            powerModeUrl: root.dataset.powerModeUrl,
+            token: root.dataset.token || "",
+            onPowerChange: syncPowerUI
+          })
         : Promise.resolve(true);
       guard.then(function (ok) {
         if (!ok) return;
@@ -1450,6 +1600,7 @@
         var form = new FormData();
         form.append("token", root.dataset.token || "");
         form.append("mode", "selected");
+        form.append("power_mode", currentPowerOverride);
         for (var j = 0; j < pickedVals.length; j++) {
           form.append("v", pickedVals[j]);
         }
