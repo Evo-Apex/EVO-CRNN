@@ -490,6 +490,43 @@ class TestInMatchMicroHud(unittest.TestCase):
             self.assertTrue(fell_back)
             self.assertEqual(reason, "out_of_palette")
 
+    def test_squashed_16x10_and_4x3_with_missing_aspect_never_hallucinate_zero_shield(self) -> None:
+        # 构造真实十六比十全屏压入十六比九与四比三拉伸压入十六比九帧 模拟离线复盘未传入正确画幅比例
+        def render_squashed(canvas_h: int, hp_pct: int, shield_val: int, shield_bgr: tuple[int, int, int]) -> np.ndarray:
+            fr_1080 = _render_synthetic_hud_frame(
+                hp_pct=hp_pct,
+                shield_val=shield_val,
+                shield_bgr=shield_bgr,
+                mate1_hp=None,
+                mate2_hp=None,
+                mate1_state="empty",
+                mate2_state="empty",
+            )
+            dy = canvas_h - 1080
+            canvas = np.full((canvas_h, 1920, 3), (34, 38, 42), dtype=np.uint8)
+            canvas[dy : dy + 1080, :] = fr_1080
+            return cv2.resize(canvas, (1920, 1080), interpolation=cv2.INTER_AREA)
+
+        # 十六比十白甲五十与红甲一百二十五以及四比三蓝甲七十五 均须在未传比例时精准找回护甲绝不误报零甲
+        for ch, gt_hp, gt_sh, bgr in (
+            (1200, 100, 50, (238, 238, 238)),
+            (1200, 100, 125, (65, 80, 235)),
+            (1440, 100, 75, (230, 175, 45)),
+        ):
+            sq = render_squashed(ch, gt_hp, gt_sh, bgr)
+            tk = extract_squad_vitals_1d(sq, aspect=None, bars=(0.0, 0.0, 0.0, 0.0), read_teammates=False)
+            self.assertTrue(tk.valid, msg=f"ch={ch} sh={gt_sh}")
+            self.assertEqual(tk.self_state, "alive")
+            assert tk.self_hp is not None and tk.self_shield is not None
+            self.assertLessEqual(abs(tk.self_hp - gt_hp), 5, msg=f"ch={ch} hp={tk.self_hp}")
+            self.assertLessEqual(abs(tk.self_shield - gt_sh), 8, msg=f"ch={ch} sh={tk.self_shield} vs {gt_sh}")
+
+        # 未标定拉伸偏移下若护甲槽全空无法确认 必须诚实返回空值避免触发假残甲零盾诊断
+        sq_empty = render_squashed(1200, 100, 0, (230, 175, 45))
+        tk_empty = extract_squad_vitals_1d(sq_empty, aspect=None, bars=(0.0, 0.0, 0.0, 0.0), read_teammates=False)
+        self.assertTrue(tk_empty.valid)
+        self.assertIsNone(tk_empty.self_shield)
+
 
 if __name__ == "__main__":
     unittest.main()

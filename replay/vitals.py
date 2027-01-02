@@ -15,6 +15,7 @@ from .inmatch_hud import resolve_bars
 # 1920x1080 左下角血甲与队友色标基准框 均按左下边缘锚定兼容宽屏与四比三拉伸画幅
 VITALS_ANCHOR: tuple[str, str] = ("bottom", "left")
 SELF_VITALS_ROI: tuple[int, int, int, int] = (172, 986, 248, 36)
+SELF_VITALS_SCAN_ROI: tuple[int, int, int, int] = (172, 980, 248, 64)
 SELF_NAME_ALERT_ROI: tuple[int, int, int, int] = (172, 968, 240, 18)
 SELF_BORDER_ALERT_ROI: tuple[int, int, int, int] = (172, 1024, 240, 10)
 TEAMMATES_HP_ROI: tuple[int, int, int, int] = (115, 814, 195, 84)
@@ -277,10 +278,16 @@ def _sum_slots_to_shield(
     return val, (active_slots if val > 0 else 0)
 
 
-def _extract_self_shield_5slots(p_self: np.ndarray, ref_g: float) -> tuple[int, int]:
+def _extract_self_shield_5slots(
+    p_self: np.ndarray,
+    ref_g: float,
+    *,
+    sh_y0: int = 12,
+    bg_y0: int = 2,
+) -> tuple[int, int]:
     """一次向量化测量自身五格固定宽度护甲 抑制亮背景白甲归零与透底色墙假阳性"""
-    sh_bgr = p_self[12:16, 5:238].mean(axis=0, dtype=np.float32)[_SELF_SLOT_IDX]
-    bg_bgr = p_self[2:6, 5:238].mean(axis=0, dtype=np.float32)[_SELF_SLOT_IDX].mean(axis=1)
+    sh_bgr = p_self[sh_y0 : sh_y0 + 4, 5:238].mean(axis=0, dtype=np.float32)[_SELF_SLOT_IDX]
+    bg_bgr = p_self[bg_y0 : bg_y0 + 4, 5:238].mean(axis=0, dtype=np.float32)[_SELF_SLOT_IDX].mean(axis=1)
 
     sb, sg, sr = sh_bgr[:, :, 0], sh_bgr[:, :, 1], sh_bgr[:, :, 2]
     sh_gray = 0.114 * sb + 0.587 * sg + 0.299 * sr
@@ -300,6 +307,62 @@ def _extract_self_shield_5slots(p_self: np.ndarray, ref_g: float) -> tuple[int, 
     col_on = (sh_c >= 42.0) & (sh_max >= 118.0) & ((bg_diff >= 32.0) | (sh_c >= bg_c + 24.0))
     wht_on = (sh_gray >= sh_white_thr) & (sh_c <= 38.0) & ((sh_gray - bg_luma) >= 24.0)
     return _sum_slots_to_shield(col_on, wht_on, sh_c, bg_diff, bg_c)
+
+
+def _find_self_hp_bar_ext(p_ext: np.ndarray, ref_g: float) -> tuple[int, int, int] | None:
+    """在扩展纵带中自底向上定位左对齐实心白血条 兼容未标定拉伸画幅的纵向漂移"""
+    strip = p_ext[24:62, 5:242]
+    b = strip[:, :, 0].astype(np.float32)
+    g = strip[:, :, 1].astype(np.float32)
+    r = strip[:, :, 2].astype(np.float32)
+    gray = 0.114 * b + 0.587 * g + 0.299 * r
+    ch = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
+    white_thr = min(192.0, max(158.0, ref_g + 42.0))
+    on = (gray >= white_thr) & (ch <= 48.0)
+    left_ok = on[:, :16].sum(axis=1) >= 8
+
+    runs: list[tuple[int, int]] = []
+    y = 4
+    while y <= 34:
+        if left_ok[y]:
+            y0 = y
+            while y + 1 <= 35 and left_ok[y + 1]:
+                y += 1
+            y1 = y
+            if 3 <= (y1 - y0 + 1) <= 13:
+                runs.append((y0, y1))
+        y += 1
+
+    w_bar = strip.shape[1]
+    for y0, y1 in reversed(runs):
+        # 拦截受击红闪行 防止误判为有效白血条
+        rg_row = (r[y0 : y1 + 1].mean(axis=0) - g[y0 : y1 + 1].mean(axis=0))
+        if int(np.count_nonzero(rg_row >= 55.0)) * 100 >= w_bar * 45:
+            continue
+        core = on[y0 : y1 + 1].mean(axis=0) >= 0.5
+        last_idx = _last_run_hit_5(core)
+        if last_idx < 14:
+            continue
+        bar_len = last_idx + 1
+        if float(np.count_nonzero(core[:bar_len])) / float(bar_len) < 0.82:
+            continue
+        bar_luma = float(gray[y0 : y1 + 1, :bar_len].mean())
+        dn0 = min(gray.shape[0] - 1, y1 + 2)
+        dn1 = min(gray.shape[0], y1 + 5)
+        if dn1 <= dn0:
+            continue
+        below_luma = float(gray[dn0:dn1, :bar_len].min(axis=0).mean())
+        if (bar_luma - below_luma) < 28.0:
+            continue
+        up0 = max(0, y0 - 4)
+        up1 = max(up0 + 1, y0 - 1)
+        above_luma = float(gray[up0:up1, :bar_len].min(axis=0).mean())
+        if (bar_luma - above_luma) < 22.0:
+            continue
+        hp_val = int(round((bar_len / float(w_bar)) * 100.0))
+        hp_val = 1 if hp_val < 1 else (100 if hp_val > 100 else hp_val)
+        return 24 + y0, 24 + y1, hp_val
+    return None
 
 
 def _is_self_knocked_frame(
@@ -750,27 +813,88 @@ def extract_squad_vitals_1d(
 
     asp, resolved_bars = resolve_bars(frame_bgr, aspect=aspect, bars=bars)
     m_bl = ScreenMapping.create(frame_bgr.shape, VITALS_ANCHOR, asp, resolved_bars)
-    patch = m_bl.cut(frame_bgr, SELF_VITALS_ROI)
-    if patch.size == 0 or patch.shape[0] < 10 or patch.shape[1] < 60:
+    scan_patch = m_bl.cut(frame_bgr, SELF_VITALS_SCAN_ROI)
+    if scan_patch.size == 0 or scan_patch.shape[0] < 16 or scan_patch.shape[1] < 60:
         return SquadVitalsTick(float(t_sec), int(segment_id), None, None, None, valid=False)
 
-    if patch.shape[0] == 36 and patch.shape[1] == 248:
-        p = patch
+    if scan_patch.shape[0] == 64 and scan_patch.shape[1] == 248:
+        p_ext = scan_patch
     else:
-        p = cv2.resize(patch, (248, 36), interpolation=cv2.INTER_LINEAR)
+        p_ext = cv2.resize(scan_patch, (248, 64), interpolation=cv2.INTER_LINEAR)
+    p = p_ext[6:42]
     ref_bgr = p[2:6, 5:240:2].mean(axis=(0, 1), dtype=np.float32)
     ref_g = float(0.114 * ref_bgr[0] + 0.587 * ref_bgr[1] + 0.299 * ref_bgr[2])
     # 参考暗衬底过亮代表处于结算页大白屏或强光遮挡 直接拒绝输出伪血量
     if ref_g >= 180.0:
         return SquadVitalsTick(float(t_sec), int(segment_id), None, None, None, valid=False)
 
-    self_shield, shield_tier = _extract_self_shield_5slots(p, ref_g)
-    self_hp = _extract_bar_fill_1d(p[24:31, 5:242], ref_g)
+    hp_nom = _extract_bar_fill_1d(p[24:31, 5:242], ref_g)
+    # 若标称血条下方出现更低实心白血条 说明未标定拉伸画幅发生纵向漂移 须重锚定血条与护甲带
+    lower_hp: tuple[int, int, int] | None = None
+    if hp_nom is None or hp_nom == 0:
+        lower_hp = _find_self_hp_bar_ext(p_ext, ref_g)
+    else:
+        # 轻量预检左端下移带 常规对齐帧直接跳过全带扫描保持零开销
+        low_left = p_ext[41:59, 5:21]
+        ll_max = np.maximum(np.maximum(low_left[:, :, 0], low_left[:, :, 1]), low_left[:, :, 2])
+        if int(np.count_nonzero(ll_max >= 158)) >= 16:
+            lower_hp = _find_self_hp_bar_ext(p_ext, ref_g)
+
+    shifted = False
+    hp_y0 = 30
+    hp_y1 = 38
+    self_hp: int | None = hp_nom
+    if lower_hp is not None and lower_hp[1] >= 42:
+        hp_y0, hp_y1, self_hp = lower_hp
+        shifted = True
+    elif (hp_nom is None or hp_nom == 0) and lower_hp is not None:
+        if hp_nom == 0:
+            hp_y0, hp_y1, self_hp = lower_hp
+            shifted = abs(hp_y1 - 38) >= 4
+
+    self_shield: int | None
+    shield_tier: int | None
+    if not shifted:
+        sh_val, sh_tier = _extract_self_shield_5slots(p_ext, ref_g, sh_y0=18, bg_y0=8)
+        if sh_val == 0 and self_hp is not None and self_hp > 0:
+            # 标称位置零甲时做上下两像素微寻峰 兼容十六比十一等轻微亚像素偏移
+            for sy in (16, 17, 19, 20):
+                v2, t2 = _extract_self_shield_5slots(p_ext, ref_g, sh_y0=sy, bg_y0=max(0, sy - 10))
+                if v2 > sh_val:
+                    sh_val, sh_tier = v2, t2
+        self_shield, shield_tier = sh_val, sh_tier
+    else:
+        # 按左下锚定透视缩放推导拉伸压缩后的护甲纵向间距 并在两像素微窗内取峰
+        y_bot_1080 = 980.0 + float(hp_y1)
+        v_scale = max(0.62, min(1.05, (1080.0 - y_bot_1080) / 62.0))
+        d_sh = int(round(18.0 * v_scale))
+        sh_pred = max(4, min(hp_y0 - 5, hp_y1 - d_sh - 2))
+        bg_gap = max(6, int(round(10.0 * v_scale)))
+        bg_ref_y0 = max(0, sh_pred - bg_gap)
+        rbgr = p_ext[bg_ref_y0 : bg_ref_y0 + 4, 5:240:2].mean(axis=(0, 1), dtype=np.float32)
+        ref_g_sh = float(0.114 * rbgr[0] + 0.587 * rbgr[1] + 0.299 * rbgr[2])
+        if ref_g_sh >= 180.0:
+            self_shield, shield_tier = None, None
+        else:
+            best_sh = 0
+            best_tier = 0
+            for dy in (0, -1, 1, -2, 2):
+                sy = sh_pred + dy
+                if sy < 2 or sy + 4 > hp_y0 - 2:
+                    continue
+                v2, t2 = _extract_self_shield_5slots(p_ext, ref_g_sh, sh_y0=sy, bg_y0=max(0, sy - bg_gap))
+                if v2 > best_sh:
+                    best_sh, best_tier = v2, t2
+            # 未标定偏移态下若仍未检出有效护甲信号 诚实返回空值绝不伪报零甲
+            if best_sh == 0:
+                self_shield, shield_tier = None, None
+            else:
+                self_shield, shield_tier = best_sh, best_tier
 
     self_state: str | None = None
     if self_hp is None or self_hp == 0:
         # 自身血条无白条时仅放行经流血条与红框双重确认的真实倒地 其余持甲遮挡或菜单一律拒识
-        if _is_self_knocked_frame(frame_bgr, m_bl, p, ref_g, self_shield):
+        if _is_self_knocked_frame(frame_bgr, m_bl, p, ref_g, int(self_shield or 0)):
             self_hp = 0
             self_shield = 0
             shield_tier = 0
