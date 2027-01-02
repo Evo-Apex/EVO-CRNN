@@ -620,7 +620,9 @@ class CrnnInferencer:
             raise ValueError(f"Unsupported backend={backend!r}")
         if chosen == "ort" and ort is None:
             raise ImportError("onnxruntime is not installed")
-        self.backend = "cv2" if chosen == "auto" else chosen
+        self.requested_backend = "cv2" if chosen == "auto" else chosen
+        self.backend = self.requested_backend
+        self.backend_fallback = False
         self._lock = threading.Lock()
         self.session = None
         self.input_name = "input"
@@ -639,6 +641,7 @@ class CrnnInferencer:
                 if chosen != "auto" or ort is None:
                     raise
                 self.backend = "ort"
+                self.backend_fallback = True
                 self._cv2_nets.clear()
                 self._raw_bytes = None
         if self.backend == "ort":
@@ -838,6 +841,24 @@ def get_shared_crnn_inferencer(
         inst = load_hot_inferencer(model_dir=model_dir, backend=eff_backend, threads=1)
         _SHARED_INF_CACHE[key] = inst
         return inst
+
+
+def get_shared_backend_fallback(*, requested_backend: str | None = None) -> bool | None:
+    """只读缓存实例判断实际推理后端是否相对请求后端发生回退"""
+    req = str(requested_backend or _PREFERRED_BACKEND or "cv2").strip().lower()
+    if req == "auto":
+        req = "cv2"
+    with _SHARED_INF_LOCK:
+        loaded = [inst for inst in _SHARED_INF_CACHE.values() if inst is not None]
+    if not loaded:
+        return None
+    for inst in loaded:
+        if getattr(inst, "backend_fallback", False):
+            return True
+        actual = str(getattr(inst, "backend", "") or "").strip().lower()
+        if actual and req in ("cv2", "ort") and actual != req:
+            return True
+    return False
 
 
 def reset_shared_crnn_inferencer(*, reset_count: bool = False) -> None:

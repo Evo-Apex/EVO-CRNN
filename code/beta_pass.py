@@ -27,6 +27,7 @@ REMOTE_CACHE_PATH = DB_PATH.parent / "beta_pass_remote.json"
 GRACE_STORE_PATH = DB_PATH.parent / "beta_pass_grace.bin"
 ENV_BETA_TESTER_ID = "EVO_BETA_TESTER_ID"
 ENV_BETA_MANIFEST_PATH = "EVO_BETA_MANIFEST_PATH"
+ENV_BETA_MANIFEST_SOURCE = "EVO_BETA_MANIFEST_SOURCE"
 
 _ERROR_PRIORITY = {
     "expired": 4,
@@ -585,9 +586,16 @@ def export_subprocess_env() -> dict[str, str]:
     if decision is None or not _is_hex16(decision.tester_id):
         return {}
     manifest_path = REMOTE_CACHE_PATH if REMOTE_CACHE_PATH.is_file() else BUNDLED_MANIFEST_PATH
+    if decision.offline_grace:
+        manifest_source = "grace"
+    elif decision.manifest is not None and decision.manifest.source:
+        manifest_source = decision.manifest.source
+    else:
+        manifest_source = "cache" if manifest_path == REMOTE_CACHE_PATH else "bundled"
     return {
         ENV_BETA_TESTER_ID: decision.tester_id,
         ENV_BETA_MANIFEST_PATH: str(manifest_path),
+        ENV_BETA_MANIFEST_SOURCE: manifest_source,
     }
 
 
@@ -610,7 +618,11 @@ def load_subprocess_manifest() -> VerifiedManifest | None:
     paths_to_check: list[tuple[str, Path]] = []
     env_manifest = os.environ.get(ENV_BETA_MANIFEST_PATH, "").strip()
     if env_manifest:
-        paths_to_check.append(("env", Path(env_manifest)))
+        env_path = Path(env_manifest)
+        env_src = os.environ.get(ENV_BETA_MANIFEST_SOURCE, "").strip().lower()
+        if env_src not in ("remote", "cache", "bundled", "grace"):
+            env_src = "cache" if os.path.normcase(str(env_path)) == os.path.normcase(str(REMOTE_CACHE_PATH)) else "bundled"
+        paths_to_check.append((env_src, env_path))
     paths_to_check.append(("cache", REMOTE_CACHE_PATH))
     paths_to_check.append(("bundled", BUNDLED_MANIFEST_PATH))
 

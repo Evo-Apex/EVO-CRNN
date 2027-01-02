@@ -16,6 +16,7 @@ import beta_telemetry
 import beta_telemetry_contract as contract
 import beta_trial
 import crnn_diagnostics
+import evo_log
 import storage
 from evo_log import EVO_LOGW
 
@@ -118,6 +119,28 @@ def _runtime_mode_and_backend(eff: beta_trial.EffectivePolicy | None) -> tuple[s
     return mode, source, "cv2", 0
 
 
+def _manifest_source_label(manifest: beta_pass.VerifiedManifest | None, decision: beta_pass.GateDecision | None = None) -> str:
+    """读取当前生效通行证的来源标签 不触发任何网络或磁盘开销"""
+    if decision is not None and getattr(decision, "offline_grace", False):
+        return "grace"
+    if manifest is not None:
+        norm = contract.normalize_manifest_source(getattr(manifest, "source", None))
+        if norm != "unknown":
+            return norm
+    env_src = os.environ.get(getattr(beta_pass, "ENV_BETA_MANIFEST_SOURCE", "EVO_BETA_MANIFEST_SOURCE"), "")
+    return contract.normalize_manifest_source(env_src)
+
+
+def _read_apex_window_mode() -> str:
+    """启动期读取已有视频配置文件解析窗口模式"""
+    try:
+        import tester_info
+
+        return contract.normalize_window_mode(tester_info.apex_video())
+    except Exception:
+        return "unknown"
+
+
 def _build_checkin_payload(
     *,
     tester_id: str,
@@ -125,6 +148,7 @@ def _build_checkin_payload(
     state: str,
     trial_done: int,
     eff: beta_trial.EffectivePolicy | None,
+    manifest_source: str | None = None,
     last_mem_mb: float | None = None,
     last_match_ok: bool | None = None,
 ) -> dict[str, Any]:
@@ -149,6 +173,8 @@ def _build_checkin_payload(
         "crnn_sha8": contract.normalize_sha8(crnn_sha8),
         "dart160_sha8": contract.normalize_sha8(dart_sha8),
     }
+    if manifest_source is not None:
+        payload["manifest_source"] = contract.normalize_manifest_source(manifest_source)
     if last_mem_mb is not None:
         payload["last_mem_mb"] = _round_mb(last_mem_mb)
     if last_match_ok is not None:
@@ -177,6 +203,7 @@ class BetaCollectSession:
         self._ocr_start_total = 0
         self._ocr_start_by_caller: dict[str, int] = {}
         self._crnn_load_start = 0
+        self._error_cnt_start = evo_log.get_error_count()
         self._mem_ckpts: dict[str, float | None] = {
             "start": None,
             "in_match_p50": None,
@@ -231,6 +258,7 @@ class BetaCollectSession:
             state=state,
             trial_done=int(self.trial_mgr.state.get("trial_done", 0)),
             eff=self.effective_policy,
+            manifest_source=_manifest_source_label(self.manifest, beta_pass.get_active_decision()),
             last_mem_mb=self._last_mem_mb,
             last_match_ok=self._last_match_ok,
         )
@@ -255,6 +283,8 @@ class BetaCollectSession:
         aspect_memory_age_h=None,
         colorblind=None,
         minimap_rotate: bool = False,
+        capture_backend=None,
+        window_mode=None,
         dpi_scale=None,
         hdr: bool = False,
         custom_roi: bool = False,
@@ -272,6 +302,7 @@ class BetaCollectSession:
             res_str = contract.normalize_res(res_wh)
         age_h = _aspect_memory_age_h(self.db_path) if aspect_memory_age_h is None else aspect_memory_age_h
         overlays = crnn_diagnostics.detect_active_overlays()
+        win_mode = _read_apex_window_mode() if window_mode is None else contract.normalize_window_mode(window_mode)
         env_info = {
             "res": res_str,
             "aspect": contract.normalize_aspect(aspect),
@@ -279,6 +310,8 @@ class BetaCollectSession:
             "aspect_memory_age_h": age_h,
             "colorblind": contract.normalize_colorblind(cb_raw),
             "minimap_rotate": rot_val,
+            "capture_backend": contract.normalize_capture_backend(capture_backend),
+            "window_mode": win_mode,
             "dpi_scale": dpi_scale,
             "hdr": bool(hdr),
             "overlays": overlays,
@@ -325,6 +358,7 @@ class BetaCollectSession:
         self._ocr_start_total = int(getattr(engine, "calls", 0) or 0)
         self._ocr_start_by_caller = dict(getattr(engine, "calls_by_caller", None) or {})
         self._crnn_load_start = int(crnn_runtime.get_crnn_load_count())
+        self._error_cnt_start = evo_log.get_error_count()
         self._mem_samples = []
         self._last_replay_metrics = {}
         start_mb = _round_mb(mem_mb)
@@ -402,6 +436,7 @@ class BetaCollectSession:
             if int(v) > int(self._ocr_start_by_caller.get(k, 0))
         }
         crnn_load_cnt = max(0, int(crnn_runtime.get_crnn_load_count()) - self._crnn_load_start)
+        error_cnt = min(10000, max(0, evo_log.get_error_count() - self._error_cnt_start))
         self._mem_ckpts["in_match_p50"] = _median(self._mem_samples)
         post_mb = _round_mb(mem_post_mb) if mem_post_mb is not None else _round_mb(rec.get("memory"))
         self._mem_ckpts["post_match"] = post_mb
@@ -412,13 +447,20 @@ class BetaCollectSession:
             ocr_calls_total=ocr_calls_total,
             ocr_calls_by_caller=ocr_calls_by_caller,
         )
+        fb_fn = getattr(crnn_runtime, "get_shared_backend_fallback", None)
+        backend_fallback = fb_fn(requested_backend=backend) if callable(fb_fn) else None
+        if backend_fallback is not None:
+            crnn_snap["backend_fallback"] = bool(backend_fallback)
         seq = self.match_seq
         crnn_diagnostics.emit_crnn_match({"match_seq": seq, "mode": mode, "backend": backend, **crnn_snap})
 
         ocr_unloaded = (getattr(engine, "_engine", object()) is None) if engine is not None else None
+        raw_cpu_core = rec.get("cpu_core")
+        cpu_core_avg = _round_mb(raw_cpu_core) if raw_cpu_core is not None else None
         mem_dict = {
             "total_avg_mb": float(rec.get("memory") or 0.0),
             "total_peak_mb": float(rec.get("memory_peak") or 0.0),
+            "cpu_core_avg": cpu_core_avg,
             "parts_avg_mb": rec.get("parts_avg_mb"),
             "parts_peak_mb": rec.get("parts_peak_mb"),
             "collect_ckpt_mb": dict(self._mem_ckpts),
@@ -466,6 +508,9 @@ class BetaCollectSession:
                 game_mode=game_mode,
                 match_seq=seq,
                 mode_source=mode_source,
+                manifest_source=_manifest_source_label(self.manifest, beta_pass.get_active_decision()),
+                match_saved_ok=bool(db_saved),
+                error_cnt=error_cnt,
                 crnn_model=crnn_id,
                 dart160_model=dart_id,
                 crnn_sha8=crnn_sha8,
@@ -558,6 +603,7 @@ def start_tray_beta_checkin() -> threading.Thread | None:
                 state="startup",
                 trial_done=int(trial_mgr.state.get("trial_done", 0)),
                 eff=eff,
+                manifest_source=_manifest_source_label(manifest, decision),
             )
             ok, updated = beta_ota.post_checkin(
                 payload,

@@ -9,7 +9,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
-CONTRACT_ID = "evo-beta-0.9.0b3-telemetry-v1"
+CONTRACT_ID = "evo-beta-0.9.0b3-telemetry-v1.1"
 TARGET_VERSION = "0.9.0b3"
 ALLOWED_BETA_HOST = "evo-beta.akare.space"
 ALLOWED_BETA_PATH_PREFIX = "/beta/0.9.0b3/"
@@ -40,11 +40,14 @@ ACTIVE_ARM_ENUM = frozenset({
 })
 MODE_ENUM = frozenset({"primary_audit", "primary", "shadow", "off", "unknown"})
 MODE_SOURCE_ENUM = frozenset({"policy", "trial", "override", "env", "default", "unknown"})
+MANIFEST_SOURCE_ENUM = frozenset({"remote", "cache", "bundled", "grace", "unknown"})
 BACKEND_ENUM = frozenset({"cv2", "ort", "none", "unknown"})
 GAME_MODE_ENUM = frozenset({"ranked", "pubs", "wildcard", "custom", "mixtape", "other", "unknown"})
 ASPECT_ENUM = frozenset({"16:9", "16:10", "4:3", "5:4", "16:11", "21:9", "32:9", "other", "unknown"})
 BARS_ENUM = frozenset({"none", "top_bottom", "left_right", "all_sides", "other", "unknown"})
 COLORBLIND_ENUM = frozenset({"off", "protanopia", "deuteranopia", "tritanopia", "other", "unknown"})
+CAPTURE_BACKEND_ENUM = frozenset({"wgc", "dxgi", "gdi", "other", "unknown"})
+WINDOW_MODE_ENUM = frozenset({"fullscreen", "borderless", "windowed", "unknown"})
 OVERLAYS_ENUM = frozenset({
     "outplayed",
     "overwolf",
@@ -119,11 +122,14 @@ ENUM_MAP: dict[str, frozenset[str]] = {
     "active_arm": ACTIVE_ARM_ENUM,
     "mode": MODE_ENUM,
     "mode_source": MODE_SOURCE_ENUM,
+    "manifest_source": MANIFEST_SOURCE_ENUM,
     "backend": BACKEND_ENUM,
     "game_mode": GAME_MODE_ENUM,
     "aspect": ASPECT_ENUM,
     "bars": BARS_ENUM,
     "colorblind": COLORBLIND_ENUM,
+    "capture_backend": CAPTURE_BACKEND_ENUM,
+    "window_mode": WINDOW_MODE_ENUM,
     "overlays": OVERLAYS_ENUM,
     "map_id": MAP_ID_ENUM,
     "mate_detector": MATE_DETECTOR_ENUM,
@@ -153,6 +159,7 @@ CHECKIN_FIELDS: dict[str, dict[str, Any]] = {
     "schema_ver": {"type": "integer", "required": False, "min": 1, "max": 1},
     "mode": {"type": "string", "required": False, "enum": "mode"},
     "mode_source": {"type": "string", "required": False, "enum": "mode_source"},
+    "manifest_source": {"type": "string", "required": False, "enum": "manifest_source"},
     "crnn_sha8": {"type": "string", "required": False, "format": "sha8_or_none"},
     "dart160_sha8": {"type": "string", "required": False, "format": "sha8_or_none"},
     "last_mem_mb": {"type": "number", "required": False, "nullable": True, "min": 0, "max": 65536},
@@ -216,6 +223,9 @@ TELEMETRY_FIELDS: dict[str, dict[str, Any]] = {
     "schema_ver": {"type": "integer", "required": False, "min": 1, "max": 1},
     "trial_idx": {"type": "integer", "required": False, "nullable": True, "min": 1, "max": 6},
     "mode_source": {"type": "string", "required": False, "enum": "mode_source"},
+    "manifest_source": {"type": "string", "required": False, "enum": "manifest_source"},
+    "match_saved_ok": {"type": "boolean", "required": False, "nullable": True},
+    "error_cnt": {"type": "integer", "required": False, "min": 0, "max": 10000},
     "crnn_model": {"type": "string", "required": False, "format": "model_id"},
     "dart160_model": {"type": "string", "required": False, "format": "model_id"},
     "crnn_sha8": {"type": "string", "required": False, "format": "sha8_or_none"},
@@ -230,6 +240,8 @@ TELEMETRY_FIELDS: dict[str, dict[str, Any]] = {
             "bars": {"type": "string", "required": True, "enum": "bars"},
             "colorblind": {"type": "string", "required": True, "enum": "colorblind"},
             "minimap_rotate": {"type": "boolean", "required": True},
+            "capture_backend": {"type": "string", "required": False, "enum": "capture_backend"},
+            "window_mode": {"type": "string", "required": False, "enum": "window_mode"},
             "dpi_scale": {"type": "number", "required": False, "nullable": True, "min": 0.5, "max": 4.0},
             "hdr": {"type": "boolean", "required": False},
             "overlays": {
@@ -250,6 +262,7 @@ TELEMETRY_FIELDS: dict[str, dict[str, Any]] = {
         "fields": {
             "total_avg_mb": {"type": "number", "required": True, "min": 0, "max": 65536},
             "total_peak_mb": {"type": "number", "required": True, "min": 0, "max": 65536},
+            "cpu_core_avg": {"type": "number", "required": False, "nullable": True, "min": 0, "max": 6400},
             "parts_avg_mb": {"type": "object", "required": False, "nullable": True, "fields": _MEM_PART_FIELDS},
             "parts_peak_mb": {"type": "object", "required": False, "nullable": True, "fields": _MEM_PART_FIELDS},
             "collect_ckpt_mb": {"type": "object", "required": False, "nullable": True, "fields": _MEM_CKPT_FIELDS},
@@ -268,6 +281,7 @@ TELEMETRY_FIELDS: dict[str, dict[str, Any]] = {
             "algebra_fail": {"type": "integer", "required": True, "min": 0, "max": 100000},
             "ocr_fallback": {"type": "integer", "required": True, "min": 0, "max": 100000},
             "ocr_calls_total": {"type": "integer", "required": True, "min": 0, "max": 100000},
+            "backend_fallback": {"type": "boolean", "required": False, "nullable": True},
             "gate_skipped_by_reason": {"type": "object", "required": False, "nullable": True, "fields": _GATE_SKIP_FIELDS},
             "ocr_calls_by_caller": {"type": "object", "required": False, "nullable": True, "fields": _OCR_CALLER_FIELDS},
             "infer_p50_ms": {"type": "number", "required": False, "nullable": True, "min": 0, "max": 60000},
@@ -802,6 +816,58 @@ def normalize_res(width: Any, height: Any = None) -> str:
         return "unknown"
     candidate = f"{wi}x{hi}"
     return candidate if RES_PX_RE.fullmatch(candidate) else "unknown"
+
+
+def normalize_manifest_source(raw: Any) -> str:
+    """将通行证来源归一化到契约封闭枚举"""
+    if raw is None:
+        return "unknown"
+    text = str(raw).strip().lower()
+    return text if text in MANIFEST_SOURCE_ENUM else "unknown"
+
+
+def normalize_capture_backend(raw: Any) -> str:
+    """将截屏后端名称归一化到契约封闭枚举"""
+    if raw is None:
+        return "unknown"
+    text = str(raw).strip().lower()
+    if not text or text == "unknown":
+        return "unknown"
+    if "wgc" in text:
+        return "wgc"
+    if "dxgi" in text or "dxcam" in text or "desktop_duplication" in text:
+        return "dxgi"
+    if "gdi" in text or "bitblt" in text or "mss" in text:
+        return "gdi"
+    return "other"
+
+
+def normalize_window_mode(raw: Any) -> str:
+    """将游戏窗口模式配置字典或文本归一化到契约封闭枚举"""
+    if raw is None:
+        return "unknown"
+    if isinstance(raw, dict):
+        fs = str(raw.get("全屏", raw.get("fullscreen", ""))).strip()
+        bl = str(raw.get("无边框", raw.get("nowindowborder", raw.get("borderless", "")))).strip()
+        if fs == "1":
+            return "fullscreen"
+        if bl == "1":
+            return "borderless"
+        if fs == "0" and bl == "0":
+            return "windowed"
+        return "unknown"
+    text = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    if not text or text == "unknown":
+        return "unknown"
+    if text in WINDOW_MODE_ENUM:
+        return text
+    if "borderless" in text or "无边框" in text:
+        return "borderless"
+    if "fullscreen" in text or "全屏" in text:
+        return "fullscreen"
+    if "window" in text or "窗口" in text:
+        return "windowed"
+    return "unknown"
 
 
 def utc_iso_now(dt: datetime | float | int | None = None) -> str:

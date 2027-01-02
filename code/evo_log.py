@@ -26,6 +26,21 @@ _LEVEL_CODES = {
 _WARN_GLYPH = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\] | {11})?⚠\s*")
 _RATE_LOCK = threading.Lock()
 _RATE_LAST = {}
+_ERROR_COUNT_LOCK = threading.Lock()
+_ERROR_COUNT = 0
+
+
+def get_error_count():
+    """返回当前进程累计记录的错误日志次数"""
+    with _ERROR_COUNT_LOCK:
+        return _ERROR_COUNT
+
+
+def reset_error_count():
+    """清零错误日志计数供测试隔离使用"""
+    global _ERROR_COUNT
+    with _ERROR_COUNT_LOCK:
+        _ERROR_COUNT = 0
 
 
 def level_letter(level):
@@ -126,6 +141,10 @@ class WindowLogHandler(logging.Handler):
 
 
 def _log_to(logger, level, module, message, args=(), *, mono=None, created=None, **kwargs):
+    global _ERROR_COUNT
+    if level >= logging.ERROR:
+        with _ERROR_COUNT_LOCK:
+            _ERROR_COUNT += 1
     if not logger.isEnabledFor(level):
         return
     if level == logging.WARNING and isinstance(message, str):

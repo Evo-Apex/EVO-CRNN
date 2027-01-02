@@ -510,10 +510,118 @@ def _check_light_imports():
     return _report({f"无重型库急导入 加载了 {' '.join(loaded) or '无'}": not loaded})
 
 
+def _check_v11_optional_fields_and_pubkey():
+    print("检查契约一点一可选字段与正式公钥指纹")
+    import base64
+    import hashlib
+    import evo_log
+
+    pub_bytes = base64.b64decode(beta_gate_config.BETA_PUBLIC_KEY_B64, validate=True)
+    fp = hashlib.sha256(pub_bytes).hexdigest()
+    pubkey_ok = (
+        len(pub_bytes) == 32
+        and fp == "9984cc8857fe6f113b9c1bf796a7f7da8cff459d6a576632bfdb0f24ae91e3da"
+    )
+
+    # 向下兼容旧版一零不含七个可选字段仍全部通过
+    v1_ck_ok, v1_ck_err = contract.validate_checkin_payload(_sample_checkin())
+    v1_tl_ok, v1_tl_err = contract.validate_telemetry_payload(_sample_telemetry())
+
+    # 一点一七个可选字段全部带上校验通过
+    ck11 = _sample_checkin()
+    ck11["manifest_source"] = "remote"
+    ck11_ok, ck11_err = contract.validate_checkin_payload(ck11)
+
+    tl11 = _sample_telemetry()
+    tl11["manifest_source"] = "grace"
+    tl11["match_saved_ok"] = True
+    tl11["error_cnt"] = 2
+    tl11["env"]["capture_backend"] = "wgc"
+    tl11["env"]["window_mode"] = "borderless"
+    tl11["mem"]["cpu_core_avg"] = 18.5
+    tl11["crnn"]["backend_fallback"] = False
+    tl11_ok, tl11_err = contract.validate_telemetry_payload(tl11)
+
+    # 非法枚举与越界值必须拦截
+    bad_ck = dict(ck11, manifest_source="local_hack")
+    bad_ck_ok, _ = contract.validate_checkin_payload(bad_ck)
+    bad_tl_err = copy.deepcopy(tl11)
+    bad_tl_err["error_cnt"] = 10001
+    bad_tl_err_ok, _ = contract.validate_telemetry_payload(bad_tl_err)
+    bad_tl_cpu = copy.deepcopy(tl11)
+    bad_tl_cpu["mem"]["cpu_core_avg"] = 6401.0
+    bad_tl_cpu_ok, _ = contract.validate_telemetry_payload(bad_tl_cpu)
+    bad_tl_cap = copy.deepcopy(tl11)
+    bad_tl_cap["env"]["capture_backend"] = "obs"
+    bad_tl_cap_ok, _ = contract.validate_telemetry_payload(bad_tl_cap)
+    bad_tl_fb = copy.deepcopy(tl11)
+    bad_tl_fb["crnn"]["backend_fallback"] = 1
+    bad_tl_fb_ok, _ = contract.validate_telemetry_payload(bad_tl_fb)
+
+    # 归一化与错误日志计数零开销语义
+    norm_ok = (
+        contract.normalize_manifest_source("GRACE") == "grace"
+        and contract.normalize_manifest_source("weird") == "unknown"
+        and contract.normalize_capture_backend("dxcam") == "dxgi"
+        and contract.normalize_capture_backend("wgc") == "wgc"
+        and contract.normalize_capture_backend("obs") == "other"
+        and contract.normalize_window_mode({"全屏": "1", "无边框": "0"}) == "fullscreen"
+        and contract.normalize_window_mode({"全屏": "0", "无边框": "1"}) == "borderless"
+        and contract.normalize_window_mode({"全屏": "0", "无边框": "0"}) == "windowed"
+    )
+    evo_log.reset_error_count()
+    before_e = evo_log.get_error_count()
+    evo_log.EVO_LOGI("test_v11", "info")
+    after_i = evo_log.get_error_count()
+    evo_log.EVO_LOGE("test_v11", "err")
+    after_e = evo_log.get_error_count()
+    err_cnt_ok = before_e == 0 and after_i == 0 and after_e == 1
+
+    built, b_err = beta_telemetry.build_and_validate_telemetry(
+        tester_id="0123456789abcdef",
+        pass_issued_at="2027-01-02T04:00:00Z",
+        config_rev=1,
+        phase="ongoing",
+        arm="crnn_primary_audit",
+        mode="primary_audit",
+        backend="cv2",
+        match_dur_s=300.0,
+        game_mode="ranked",
+        manifest_source="cache",
+        match_saved_ok=True,
+        error_cnt=0,
+        env={"res": "1920x1080", "aspect": "16:9", "bars": "none", "colorblind": "off", "minimap_rotate": False, "capture_backend": "dxcam", "window_mode": {"全屏": "0", "无边框": "1"}},
+        mem={"total_avg_mb": 200.0, "total_peak_mb": 240.0, "cpu_core_avg": 12.4},
+        crnn={"attempted": 10, "accepted": 10, "gate_skipped": 0, "low_conf": 0, "algebra_fail": 0, "ocr_fallback": 0, "ocr_calls_total": 0, "backend_fallback": False},
+        replay={"map_id": "e_district", "mate_detector": "dart160_v2", "hue_fallback": False},
+    )
+    build_ok = (
+        built is not None
+        and not b_err
+        and built["manifest_source"] == "cache"
+        and built["match_saved_ok"] is True
+        and built["error_cnt"] == 0
+        and built["env"]["capture_backend"] == "dxgi"
+        and built["env"]["window_mode"] == "borderless"
+        and built["mem"]["cpu_core_avg"] == 12.4
+        and built["crnn"]["backend_fallback"] is False
+    )
+
+    return _report({
+        "正式 Ed25519 公钥长度与 SHA256 指纹核验一致": pubkey_ok,
+        "v1 旧载荷向后兼容通过": v1_ck_ok and not v1_ck_err and v1_tl_ok and not v1_tl_err,
+        "v11 签到与遥测七项可选字段全部放行": ck11_ok and not ck11_err and tl11_ok and not tl11_err,
+        "v11 非法枚举越界与布尔伪装全部拒绝": not bad_ck_ok and not bad_tl_err_ok and not bad_tl_cpu_ok and not bad_tl_cap_ok and not bad_tl_fb_ok,
+        "v11 归一化函数与错误日志自增语义正确": norm_ok and err_cnt_ok,
+        "构造器透传七项可选字段并通过自检": build_ok,
+    })
+
+
 def main():
     ok = True
     ok = _check_frozen_contract_parity() and ok
     ok = _check_validators_and_rejections() and ok
+    ok = _check_v11_optional_fields_and_pubkey() and ok
     ok = _check_urls_and_normalizers() and ok
     ok = _check_gate_and_queue() and ok
     ok = _check_primary_audit_runner() and ok

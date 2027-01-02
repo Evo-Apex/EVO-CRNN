@@ -54,6 +54,7 @@ _CHECKIN_ALLOWED_KEYS = frozenset({
     "schema_ver",
     "mode",
     "mode_source",
+    "manifest_source",
     "crnn_sha8",
     "dart160_sha8",
     "last_mem_mb",
@@ -88,6 +89,7 @@ _CHECKIN_ENUMS = {
     "backend": frozenset({"cv2", "ort", "none", "unknown"}),
     "mode": frozenset({"primary_audit", "primary", "shadow", "off", "unknown"}),
     "mode_source": frozenset({"policy", "trial", "override", "env", "default", "unknown"}),
+    "manifest_source": frozenset({"remote", "cache", "bundled", "grace", "unknown"}),
 }
 
 _HASH_CACHE_LOCK = threading.Lock()

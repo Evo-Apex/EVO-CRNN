@@ -31,14 +31,17 @@ from beta_telemetry_contract import (
     is_allowed_beta_url,
     normalize_aspect,
     normalize_bars,
+    normalize_capture_backend,
     normalize_colorblind,
     normalize_game_mode,
     normalize_hue_reason,
+    normalize_manifest_source,
     normalize_map_id,
     normalize_model_id,
     normalize_overlays,
     normalize_res,
     normalize_sha8,
+    normalize_window_mode,
     utc_iso_now,
     validate_telemetry_payload,
 )
@@ -134,6 +137,10 @@ def _build_env(raw: dict[str, Any] | None) -> dict[str, Any]:
         "colorblind": normalize_colorblind(src.get("colorblind")),
         "minimap_rotate": bool(src.get("minimap_rotate", False)),
     }
+    if "capture_backend" in src and src.get("capture_backend") is not None:
+        out["capture_backend"] = normalize_capture_backend(src.get("capture_backend"))
+    if "window_mode" in src and src.get("window_mode") is not None:
+        out["window_mode"] = normalize_window_mode(src.get("window_mode"))
     if "dpi_scale" in src:
         out["dpi_scale"] = _to_num_or_none(src.get("dpi_scale"))
     if "hdr" in src:
@@ -153,6 +160,8 @@ def _build_mem(raw: dict[str, Any] | None) -> dict[str, Any]:
         "total_avg_mb": _to_num_or_none(src.get("total_avg_mb"), default=0.0),
         "total_peak_mb": _to_num_or_none(src.get("total_peak_mb"), default=0.0),
     }
+    if "cpu_core_avg" in src:
+        out["cpu_core_avg"] = _to_num_or_none(src.get("cpu_core_avg"))
     if "parts_avg_mb" in src:
         out["parts_avg_mb"] = _filter_num_map(src.get("parts_avg_mb"), MEM_ROLE_KEYS)
     if "parts_peak_mb" in src:
@@ -178,6 +187,9 @@ def _build_crnn(raw: dict[str, Any] | None) -> dict[str, Any]:
         "ocr_fallback": _to_int_or_raw(src.get("ocr_fallback"), 0),
         "ocr_calls_total": _to_int_or_raw(src.get("ocr_calls_total"), 0),
     }
+    if "backend_fallback" in src:
+        val = src.get("backend_fallback")
+        out["backend_fallback"] = None if val is None else bool(val)
     if "gate_skipped_by_reason" in src:
         out["gate_skipped_by_reason"] = _filter_counter_map(
             src.get("gate_skipped_by_reason"), GATE_SKIP_REASON_KEYS
@@ -250,6 +262,9 @@ def build_and_validate_telemetry(
     version: str = TARGET_VERSION,
     schema_ver: int = 1,
     mode_source: str = "unknown",
+    manifest_source: str | None = None,
+    match_saved_ok: bool | None = None,
+    error_cnt: int | None = None,
     crnn_model: str = "unknown",
     dart160_model: str = "unknown",
     crnn_sha8: str = "none",
@@ -290,6 +305,12 @@ def build_and_validate_telemetry(
         "crnn": _build_crnn(crnn),
         "replay": _build_replay(replay),
     }
+    if manifest_source is not None:
+        payload["manifest_source"] = normalize_manifest_source(manifest_source)
+    if match_saved_ok is not None:
+        payload["match_saved_ok"] = bool(match_saved_ok)
+    if error_cnt is not None:
+        payload["error_cnt"] = _to_int_or_raw(error_cnt)
     ok, errors = validate_telemetry_payload(payload)
     if not ok:
         return None, errors

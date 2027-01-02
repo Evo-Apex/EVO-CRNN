@@ -2007,6 +2007,7 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
         res_wh=(camera.width, camera.height),
         aspect=layout.game_aspect(),
         bars=layout.bars(),
+        capture_backend=camera.method,
         custom_roi=bool(hud_profiles or screen_rois),
         mem_start_mb=memory_mb()[0],
     )
