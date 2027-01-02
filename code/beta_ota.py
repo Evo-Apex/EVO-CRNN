@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import beta_gate_config
+import beta_http
 import beta_pass
 import beta_trial
 from evo_log import EVO_LOGW
@@ -30,7 +31,7 @@ MAX_CHECKIN_BODY_BYTES = 2048
 MAX_CHECKIN_RESP_BYTES = 256 * 1024
 CHECKIN_INTERVAL_S = 900.0
 MANUAL_SYNC_DEBOUNCE_S = 15.0
-CHECKIN_TIMEOUT_S = 4.0
+CHECKIN_TIMEOUT_S = 6.0
 OTA_DOWNLOAD_TIMEOUT_S = 15.0
 ACTIVE_INDEX_NAME = "ota_active.json"
 WEIGHT_KINDS = ("crnn", "dart160")
@@ -257,8 +258,8 @@ def _file_sha256_cached(path: Path) -> str | None:
 
 
 def _default_urlopen(req: urllib.request.Request, *, timeout: float):
-    """默认 HTTPS 打开器"""
-    return urllib.request.urlopen(req, timeout=timeout)
+    """默认 HTTPS 打开器 复用内测多地址故障转移"""
+    return beta_http.urlopen(req, timeout=timeout)
 
 
 def post_checkin(

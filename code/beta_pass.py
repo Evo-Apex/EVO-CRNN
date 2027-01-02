@@ -15,6 +15,7 @@ from pathlib import Path
 
 import account
 import beta_gate_config
+import beta_http
 import secret_store
 from evo_log import EVO_LOGW
 from paths import APP_DIR, DB_PATH
@@ -22,7 +23,8 @@ from paths import APP_DIR, DB_PATH
 DENIED_MESSAGE = "当前为 0.9.0b3 授信内测版，你的 Evo 账户暂未在测试白名单内，请退回正式版 0.8.9"
 EXPIRED_MESSAGE = "当前 0.9.0b3 授信内测通行证已过期，请更新内测清单或退回正式版 0.8.9"
 INVALID_MESSAGE = "当前 0.9.0b3 授信内测通行证校验失败，请重新获取受信任安装包或退回正式版 0.8.9"
-REMOTE_TIMEOUT = 4
+REMOTE_TIMEOUT = 5.0
+REMOTE_TOTAL_TIMEOUT = 10.0
 MAX_MANIFEST_BYTES = 256 * 1024
 CLOCK_SKEW_SECONDS = 300
 BUNDLED_MANIFEST_PATH = APP_DIR / "config" / "beta_pass.json"
@@ -270,7 +272,7 @@ def _save_json_atomic(path: Path, data: dict) -> None:
         raise
 
 
-def fetch_remote_manifest(url: str, *, timeout: int = REMOTE_TIMEOUT) -> dict | None:
+def fetch_remote_manifest(url: str, *, timeout: float = REMOTE_TIMEOUT) -> dict | None:
     """通过 HTTPS 拉取远程静态内测清单"""
     if not isinstance(url, str) or not url.startswith("https://"):
         return None
@@ -280,8 +282,9 @@ def fetch_remote_manifest(url: str, *, timeout: int = REMOTE_TIMEOUT) -> dict | 
         "Cache-Control": "no-cache",
     }
     req = urllib.request.Request(url, method="GET", headers=headers)
+    total_cap = REMOTE_TOTAL_TIMEOUT if timeout == REMOTE_TIMEOUT else max(float(timeout), min(float(timeout) * 2.0, REMOTE_TOTAL_TIMEOUT))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with beta_http.urlopen(req, timeout=timeout, max_total_timeout=total_cap) as resp:
             body = resp.read(MAX_MANIFEST_BYTES + 1)
     except (urllib.error.URLError, OSError):
         return None

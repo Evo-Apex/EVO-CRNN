@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import beta_http
 import beta_pass
 from beta_telemetry_contract import (
     ARM_ENUM,
@@ -50,7 +51,7 @@ from paths import DB_PATH
 
 QUEUE_PATH = DB_PATH.parent / "beta_telemetry_queue.jsonl"
 QUEUE_MAX_ITEMS = 30
-TELEMETRY_TIMEOUT_S = 4.0
+TELEMETRY_TIMEOUT_S = 6.0
 _USER_AGENT = f"Evo/{TARGET_VERSION}"
 _QUEUE_LOCK = threading.Lock()
 
@@ -402,7 +403,7 @@ def _post_json(
     )
     try:
         if opener is None:
-            resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+            resp_ctx = beta_http.urlopen(req, timeout=timeout)
         else:
             resp_ctx = opener(req, timeout=timeout)
         with resp_ctx as resp:
