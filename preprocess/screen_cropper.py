@@ -278,8 +278,10 @@ class ScreenMapping:
         ):
             v_in = 1.0 - top - bottom
             scaled_narrow = 1.60 * v_in
-            if abs(top - bottom) <= 0.025 and any(
-                abs(scaled_narrow - target) <= 0.03 for target in _LETTERBOX_NARROW_ASPECTS
+            if (
+                raw_aspect >= 16.0 / 9.0 - 0.04
+                and abs(top - bottom) <= 0.025
+                and any(abs(scaled_narrow - target) <= 0.03 for target in _LETTERBOX_NARROW_ASPECTS)
             ):
                 eff_aspect = 16.0 / 10.0
             else:

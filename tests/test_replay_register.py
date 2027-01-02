@@ -469,6 +469,33 @@ class TestReplayRegister(unittest.TestCase):
         self.assertLessEqual(float(sm2[-1].sz4k or 999.0), 512.0)
         self.assertLessEqual(float(sm2[-2].sz4k or 999.0), 512.0)
 
+    def test_atlas_pyramid_cache_single_entry_and_clear(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from replay import MapAtlasPyramid, clear_atlas_pyramid_cache
+        from replay.atlas import _ATLAS_PYR_CACHE
+
+        clear_atlas_pyramid_cache()
+        self.assertEqual(len(_ATLAS_PYR_CACHE), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "m1.png"
+            p2 = Path(tmp) / "m2.png"
+            img = np.full((64, 64, 3), 90, dtype=np.uint8)
+            cv2.imwrite(str(p1), img)
+            cv2.imwrite(str(p2), img)
+            # 禁用缓存读取不得污染全局缓存池
+            MapAtlasPyramid.from_image(p1, use_cache=False)
+            self.assertEqual(len(_ATLAS_PYR_CACHE), 0)
+            # 默认单槽缓存上限为一 且清空函数应返回释放数量
+            MapAtlasPyramid.from_image(p1)
+            self.assertEqual(len(_ATLAS_PYR_CACHE), 1)
+            MapAtlasPyramid.from_image(p2)
+            self.assertEqual(len(_ATLAS_PYR_CACHE), 1)
+            cleared = clear_atlas_pyramid_cache()
+            self.assertEqual(cleared, 1)
+            self.assertEqual(len(_ATLAS_PYR_CACHE), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

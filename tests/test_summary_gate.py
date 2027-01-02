@@ -173,6 +173,14 @@ class SummaryGateTests(unittest.TestCase):
         self.assertNotIn("summary_damage", crops2)
         self.assertEqual(skipped2.get("summary_damage"), "occluded_overlay")
 
+    def test_16x10_canvas_with_16x9_letterbox_bars_keeps_16x9(self) -> None:
+        # 画布本身为十六比十且上下各带百分之五黑边时 内画布为真实十六比九 绝不能误压为十六比十
+        m = ScreenMapping.create((1600, 2560, 3), anchor="top", game_aspect=None, bars=(0.0, 0.05, 0.0, 0.05))
+        self.assertAlmostEqual(m.dx, 0.0, places=4)
+        self.assertAlmostEqual(m.dy, 0.0, places=4)
+        self.assertAlmostEqual(m.sx, 2560.0 / 1920.0, places=4)
+        self.assertAlmostEqual(m.sy, (1600.0 * 0.90) / 1080.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

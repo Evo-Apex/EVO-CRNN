@@ -18,7 +18,14 @@ from .minimap_vo import VoStep, derotate_minimap_96
 DEFAULT_CALIB_PATH = Path(__file__).resolve().parent.parent / "config" / "map_calibration.json"
 FULLMAP_CROP_SIZE = 512
 _ATLAS_PYR_CACHE: OrderedDict[tuple[str, int], "MapAtlasPyramid"] = OrderedDict()
-_ATLAS_PYR_CACHE_MAX = 8
+_ATLAS_PYR_CACHE_MAX = 1
+
+
+def clear_atlas_pyramid_cache() -> int:
+    """清空底图多尺度金字塔进程缓存并返回释放条目数"""
+    count = len(_ATLAS_PYR_CACHE)
+    _ATLAS_PYR_CACHE.clear()
+    return count
 
 
 def _to_sobel_mag_f32(img: np.ndarray) -> np.ndarray:
@@ -203,7 +210,12 @@ class MapAtlasPyramid:
         return val
 
     @classmethod
-    def from_image(cls, atlas_input: np.ndarray | str | Path | "MapAtlasPyramid") -> "MapAtlasPyramid":
+    def from_image(
+        cls,
+        atlas_input: np.ndarray | str | Path | "MapAtlasPyramid",
+        *,
+        use_cache: bool = True,
+    ) -> "MapAtlasPyramid":
         if isinstance(atlas_input, MapAtlasPyramid):
             return atlas_input
         cache_key: tuple[str, int] | None = None
@@ -258,7 +270,7 @@ class MapAtlasPyramid:
             gray_512=gray_512,
             gray_1024=gray_1024,
         )
-        if cache_key is not None:
+        if use_cache and cache_key is not None:
             _ATLAS_PYR_CACHE[cache_key] = pyr
             while len(_ATLAS_PYR_CACHE) > _ATLAS_PYR_CACHE_MAX:
                 _ATLAS_PYR_CACHE.popitem(last=False)
