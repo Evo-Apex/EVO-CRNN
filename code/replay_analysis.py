@@ -33,7 +33,7 @@ import replay_video_decoder
 from crnn_runtime import (
     CrnnInferencer,
     get_canonical_hud_cropper,
-    load_hot_inferencer,
+    get_shared_crnn_inferencer,
     parse_clock_seconds,
     read_game_priors,
 )
@@ -990,7 +990,7 @@ def analyze_video_to_replay(
     video = Path(video_path)
     if not video.is_file():
         raise FileNotFoundError(video)
-    engine = inferencer or load_hot_inferencer()
+    engine = inferencer or get_shared_crnn_inferencer()
     if engine is None:
         raise RuntimeError("未找到可用的识别模型（请检查模型目录配置）")
 
@@ -1453,6 +1453,12 @@ def analyze_video_to_replay(
         _report("done", "分析完成", 100)
         return payload
     finally:
+        try:
+            from replay_vision import clear_atlas_pyramid_cache
+
+            clear_atlas_pyramid_cache()
+        except Exception:
+            pass
         if audio_pool is not None:
             audio_pool.shutdown(wait=False)
         if own_gov:

@@ -101,7 +101,7 @@ def identify_map_from_minimap(
     scores: list[tuple[float, int, float, str]] = []
 
     for slug, atlas_in in atlas_candidates.items():
-        pyr = MapAtlasPyramid.from_image(atlas_in)
+        pyr = MapAtlasPyramid.from_image(atlas_in, use_cache=False)
         entry = resolve_map_calib(map_calib, slug)
         tiers = list(entry.get("minimap_sz4k_tiers") or [664, 830])
         # 分档独立跑里程计一致链 完整覆盖三档常规视野避免 4 比 3 与宽屏第 3 档漏搜

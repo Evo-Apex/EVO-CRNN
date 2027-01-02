@@ -175,6 +175,26 @@ def read_game_priors(profile_path: Path | None = None) -> dict[str, Any]:
     return out
 
 
+def _ota_active_crnn_path() -> Path | None:
+    """检查内测通道下已验证的热更新识别权重路径"""
+    try:
+        import beta_gate_config
+
+        if not getattr(beta_gate_config, "BETA_GATE_ENABLED", False):
+            return None
+        import beta_ota
+
+        active = beta_ota.active_weight_path("crnn")
+        if active is None:
+            return None
+        cand = Path(active)
+        if cand.is_file():
+            return cand
+    except Exception:
+        return None
+    return None
+
+
 def candidate_model_dirs(extra_dir: str | Path | None = None) -> list[Path]:
     dirs: list[Path] = []
     if extra_dir:
@@ -182,6 +202,8 @@ def candidate_model_dirs(extra_dir: str | Path | None = None) -> list[Path]:
     env_dir = os.environ.get(ENV_MODEL_DIR, "").strip()
     if env_dir:
         dirs.append(Path(env_dir).expanduser())
+    if _ota_active_crnn_path() is not None:
+        dirs.append(DATA_DIR / "models" / "evo_crnn_ota")
     dirs.append(DATA_DIR / "models" / "evo_crnn")
     dirs.append(EXE_DIR / "models" / "evo_crnn")
     seen: set[str] = set()
@@ -248,7 +270,7 @@ def resolve_model_path(
     variant: str | None = None,
     colorblind_mode: str | None = None,
 ) -> Path | None:
-    """按热插拔目录优先级与变体偏好定位模型权重 找不到时返回 None。"""
+    """按热插拔目录优先级与变体偏好定位模型权重 找不到时返回空值"""
     if model_dir is not None:
         direct = Path(model_dir).expanduser()
         if direct.is_file() and direct.suffix.lower() == ".onnx":
@@ -258,6 +280,10 @@ def resolve_model_path(
         if variant is not None and str(variant).strip()
         else os.environ.get(ENV_VARIANT, VARIANT_AUTO).strip() or VARIANT_AUTO
     )
+    if model_dir is None and not os.environ.get(ENV_MODEL_DIR, "").strip():
+        ota_path = _ota_active_crnn_path()
+        if ota_path is not None and chosen_variant == VARIANT_AUTO:
+            return ota_path
     for folder in candidate_model_dirs(model_dir):
         found = _pick_variant_in_dir(folder, chosen_variant, colorblind_mode)
         if found is not None:
@@ -590,13 +616,11 @@ class CrnnInferencer:
         self.default_min_valid_prob = float(cal.get("min_valid_prob", 0.45))
 
         chosen = str(backend).lower()
-        if chosen == "auto":
-            chosen = "ort" if ort is not None else "cv2"
-        if chosen not in ("ort", "cv2"):
+        if chosen not in ("auto", "cv2", "ort"):
             raise ValueError(f"Unsupported backend={backend!r}")
         if chosen == "ort" and ort is None:
             raise ImportError("onnxruntime is not installed")
-        self.backend = chosen
+        self.backend = "cv2" if chosen == "auto" else chosen
         self._lock = threading.Lock()
         self.session = None
         self.input_name = "input"
@@ -604,20 +628,29 @@ class CrnnInferencer:
         self._cv2_nets: dict[int, cv2.dnn.Net] = {}
         self._raw_bytes: bytes | None = None
 
+        raw = resolved.read_bytes()
+        if self.backend == "cv2":
+            try:
+                cv2.setNumThreads(int(threads))
+                self._raw_bytes = raw
+                self._get_cv2_net(self.input_width)
+            except Exception:
+                # 默认自动模式优先走 cv2 失败且存在 ort 时回退
+                if chosen != "auto" or ort is None:
+                    raise
+                self.backend = "ort"
+                self._cv2_nets.clear()
+                self._raw_bytes = None
         if self.backend == "ort":
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = int(threads)
             opts.inter_op_num_threads = 1
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             # 此处有意为之 读入内存字节规避 Windows 中文路径 ORT 初始化失败
-            raw = resolved.read_bytes()
             self.session = ort.InferenceSession(raw, sess_options=opts, providers=["CPUExecutionProvider"])
             self.input_name = self.session.get_inputs()[0].name
             self.output_names = [o.name for o in self.session.get_outputs()]
-        else:
-            cv2.setNumThreads(int(threads))
-            self._raw_bytes = resolved.read_bytes()
-            self._get_cv2_net(self.input_width)
+        _bump_crnn_load_count()
 
     def _get_cv2_net(self, width: int) -> cv2.dnn.Net:
         net = self._cv2_nets.get(width)
@@ -725,39 +758,96 @@ def select_width_bucket(
     return int(max_width)
 
 
-def main_crnn_mode() -> str:
-    """读取主链路识别模式 缺省为 primary"""
-    val = os.environ.get(ENV_MAIN_CRNN, "").strip().lower()
+_CRNN_LOAD_LOCK = threading.Lock()
+_CRNN_LOAD_COUNT = 0
+_PREFERRED_BACKEND: str | None = None
+_POLICY_MAIN_CRNN_MODE: str | None = None
+
+
+def _bump_crnn_load_count() -> None:
+    """线程安全递增识别器加载计数"""
+    global _CRNN_LOAD_COUNT
+    with _CRNN_LOAD_LOCK:
+        _CRNN_LOAD_COUNT += 1
+
+
+def get_crnn_load_count() -> int:
+    """返回当前进程成功加载识别器的累计次数"""
+    with _CRNN_LOAD_LOCK:
+        return _CRNN_LOAD_COUNT
+
+
+def set_preferred_crnn_backend(backend: str | None) -> None:
+    """设置共享识别器默认推理后端"""
+    global _PREFERRED_BACKEND
+    if backend is None:
+        _PREFERRED_BACKEND = None
+        return
+    norm = str(backend).strip().lower()
+    if norm not in ("auto", "cv2", "ort"):
+        raise ValueError(f"Unsupported backend={backend!r}")
+    _PREFERRED_BACKEND = norm
+
+
+def set_policy_crnn_mode(mode: str | None) -> None:
+    """设置策略下发的主链路识别模式"""
+    global _POLICY_MAIN_CRNN_MODE
+    _POLICY_MAIN_CRNN_MODE = str(mode).strip().lower() if mode is not None else None
+
+
+def _normalize_crnn_mode(raw: str) -> str:
+    val = raw.strip().lower()
     if val == "shadow":
         return "shadow"
     if val in ("off", "0", "false", "no", "disable", "disabled"):
         return "off"
+    if val == "primary_audit":
+        return "primary_audit"
+    return "primary"
+
+
+def main_crnn_mode() -> str:
+    """读取主链路识别模式 环境变量优先于策略模式"""
+    env_val = os.environ.get(ENV_MAIN_CRNN, "").strip()
+    if env_val:
+        return _normalize_crnn_mode(env_val)
+    if _POLICY_MAIN_CRNN_MODE:
+        return _normalize_crnn_mode(_POLICY_MAIN_CRNN_MODE)
     return "primary"
 
 
 _SHARED_INF_LOCK = threading.Lock()
-_SHARED_INF_CACHE: dict[str | None, CrnnInferencer | None] = {}
+_SHARED_INF_CACHE: dict[Any, CrnnInferencer | None] = {}
 
 
-def get_shared_crnn_inferencer(model_dir: str | Path | None = None) -> CrnnInferencer | None:
-    """按解析后的模型目录缓存进程级推理器单例"""
-    key: str | None = None
+def get_shared_crnn_inferencer(
+    model_dir: str | Path | None = None,
+    *,
+    backend: str | None = None,
+) -> CrnnInferencer | None:
+    """按解析后的模型目录与推理后端缓存进程级识别器单例"""
+    norm_dir: str | None = None
     if model_dir is not None:
-        key = os.path.normcase(str(Path(model_dir).expanduser().resolve()))
+        norm_dir = os.path.normcase(str(Path(model_dir).expanduser().resolve()))
+    eff_backend = str(backend or _PREFERRED_BACKEND or "auto").strip().lower()
+    key = (norm_dir, eff_backend)
+    # 锁内完成查表与初始化 杜绝多线程重复创建识别器
     with _SHARED_INF_LOCK:
         if key in _SHARED_INF_CACHE:
             return _SHARED_INF_CACHE[key]
-    inst = load_hot_inferencer(model_dir=model_dir, threads=1)
-    with _SHARED_INF_LOCK:
-        if key not in _SHARED_INF_CACHE:
-            _SHARED_INF_CACHE[key] = inst
-        return _SHARED_INF_CACHE[key]
+        inst = load_hot_inferencer(model_dir=model_dir, backend=eff_backend, threads=1)
+        _SHARED_INF_CACHE[key] = inst
+        return inst
 
 
-def reset_shared_crnn_inferencer() -> None:
-    """清空共享推理器缓存 供单测隔离使用"""
+def reset_shared_crnn_inferencer(*, reset_count: bool = False) -> None:
+    """清空共享识别器缓存 供单测隔离使用"""
+    global _CRNN_LOAD_COUNT
     with _SHARED_INF_LOCK:
         _SHARED_INF_CACHE.clear()
+    if reset_count:
+        with _CRNN_LOAD_LOCK:
+            _CRNN_LOAD_COUNT = 0
 
 
 def load_hot_inferencer(

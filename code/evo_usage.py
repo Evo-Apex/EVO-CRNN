@@ -34,6 +34,8 @@ FILE_NAME = "usage.json"
 ROLES = ("tray", "window", "record")  # 显示的顺序
 ROLE_LABELS = {"tray": "托盘", "window": "窗口", "record": "记录"}
 OBS_NAME = "obs64.exe"
+MATCH_ROLES = ("tray", "window", "record", "obs")
+_OBS_PROC_NAMES = frozenset({OBS_NAME, "obs-ffmpeg-mux.exe"})
 # 此处有意为之 仅统计 Evo 自身及内置组件 剪除拉起的外部浏览器资源管理器等第三方子树
 OWN_PROCESSES = frozenset({
     "evo.exe",
@@ -283,7 +285,7 @@ class MatchMeter:
 
     def __init__(self, root=None, path=None, clock=time.monotonic, snap=process_info.snapshot,
                  sys_times=process_info.system_times, now=datetime.now, cpus=None,
-                 exe_path=process_info.image_path, obs_exes=None):
+                 exe_path=process_info.image_path, obs_exes=None, on_commit=None):
         self.root = os.getpid() if root is None else root  # 托盘程序（记录子进程的父进程）；单独运行时是自己
         self.path = Path(path or usage_path())
         self.clock, self.snap, self.sys_times, self.now = clock, snap, sys_times, now
@@ -291,12 +293,33 @@ class MatchMeter:
         self.exe_path = exe_path
         self._obs_exes = obs_exes
         self._obs_cache = {}
+        self.on_commit = on_commit
+        self.last_committed = None
         self.cur = None  # 正在量的这一段
         self.pending = None  # 量完了、还没确认记下了一局的那一段：{"saved": 开始时的局数, "record": …}
         self.broken = False  # 量的时候出过错：这次记录不再量（量占用出错不能影响记录）
 
     def _pids(self, procs):
         return own_descendants(procs, self.root, exe_path=self.exe_path, obs_cache=self._obs_cache, obs_exes=self._obs_exes)
+
+    def _role_memory(self, procs, pids):
+        """按四角色统计单次采样内存并将内置录屏进程单列"""
+        roles = roles_of(procs, pids, self.root)
+        totals = {}
+        for pid in pids:
+            proc = procs[pid]
+            role = "obs" if proc.name in _OBS_PROC_NAMES else roles[pid]
+            totals[role] = totals.get(role, 0.0) + proc.memory
+        return totals
+
+    def _record_parts_sample(self, cur, procs, pids):
+        totals = self._role_memory(procs, pids)
+        for role, mb in totals.items():
+            cur["parts_sum"][role] += mb
+            cur["parts_cnt"][role] += 1
+            prev_peak = cur["parts_peak"][role]
+            if prev_peak is None or mb > prev_peak:
+                cur["parts_peak"][role] = mb
 
     def tick(self, active, saved, match_id=None):
         """active：现在是不是对局中（in_match.active）；saved：这次记录到现在一共记下了几局。"""
@@ -349,14 +372,25 @@ class MatchMeter:
         if not pids:
             return
         start = self.clock()
-        self.cur = {"saved": saved, "start": start, "next": start + SAMPLE_SECONDS, "base": _base(procs, pids),
-                    "memory": [sum(procs[p].memory for p in pids)], "system": self.sys_times()}
+        self.cur = {
+            "saved": saved,
+            "start": start,
+            "next": start + SAMPLE_SECONDS,
+            "base": _base(procs, pids),
+            "memory": [sum(procs[p].memory for p in pids)],
+            "parts_sum": {r: 0.0 for r in MATCH_ROLES},
+            "parts_cnt": {r: 0 for r in MATCH_ROLES},
+            "parts_peak": {r: None for r in MATCH_ROLES},
+            "system": self.sys_times(),
+        }
+        self._record_parts_sample(self.cur, procs, pids)
 
     def _sample(self):
         procs = self.snap()
         pids = self._pids(procs)
         if pids:
             self.cur["memory"].append(sum(procs[p].memory for p in pids))
+            self._record_parts_sample(self.cur, procs, pids)
         self.cur["next"] += SAMPLE_SECONDS
 
     def _end(self):
@@ -369,16 +403,26 @@ class MatchMeter:
         if not pids:
             return
         memory = cur["memory"] + [sum(procs[p].memory for p in pids)]
+        self._record_parts_sample(cur, procs, pids)
         used = _cpu_used(cur["base"], procs, pids)
         system, before = self.sys_times(), cur["system"]
         system_cpu = None
         if system and before and system[1] > before[1]:
             system_cpu = round((system[0] - before[0]) / (system[1] - before[1]) * 100)
+        parts_avg_mb = {
+            r: round(cur["parts_sum"][r] / cur["parts_cnt"][r], 1) if cur["parts_cnt"][r] > 0 else None
+            for r in MATCH_ROLES
+        }
+        parts_peak_mb = {
+            r: round(cur["parts_peak"][r], 1) if cur["parts_peak"][r] is not None else None
+            for r in MATCH_ROLES
+        }
         record = {"at": f"{self.now():%Y-%m-%d %H:%M:%S}", "version": storage.APP_VERSION,
                   "minutes": round(seconds / 60, 1),
                   "cpu": round(used / seconds / self.cpus * 100, 2),  # 整台电脑的 %，和任务管理器一样
                   "cpu_core": round(used / seconds * 100, 1),  # 占一个核的 %（和日志里的"占用"一样）
                   "memory": round(sum(memory) / len(memory)), "memory_peak": round(max(memory)),
+                  "parts_avg_mb": parts_avg_mb, "parts_peak_mb": parts_peak_mb,
                   "system_cpu": system_cpu}
         self.pending = {"saved": cur["saved"], "record": record}
 
@@ -391,11 +435,17 @@ class MatchMeter:
         except OSError as e:
             EVO_LOGW("evo_usage", f"⚠ 对局中的占用没存上：{e}")
             return
+        self.last_committed = dict(record)
         resolved = match_id() if callable(match_id) else match_id
         tag = f"（编号 {resolved}）" if resolved else ""
         system = f"｜整机 CPU {record['system_cpu']}%" if record["system_cpu"] is not None else ""
         EVO_LOGI("evo_usage", f"这局对局中 Evo 占用{tag}：CPU 平均 {record['cpu']:.1f}%（单核 {record['cpu_core']:.0f}%）"
                  f"｜内存 {record['memory']}/{record['memory_peak']} MB{system}｜{record['minutes']:g} 分钟")
+        if callable(self.on_commit):
+            try:
+                self.on_commit(dict(record), resolved)
+            except Exception as e:  # noqa: BLE001
+                EVO_LOGW("evo_usage", f"占用落盘回调出错 {e!r}")
 
 
 # ---------- 总览页显示 ----------

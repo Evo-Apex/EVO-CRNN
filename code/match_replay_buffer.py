@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -24,7 +25,7 @@ import replay_pressure
 from crnn_runtime import (
     CrnnInferencer,
     InkMaskDiff,
-    load_hot_inferencer,
+    get_shared_crnn_inferencer,
     parse_clock_seconds,
     read_game_priors,
 )
@@ -94,6 +95,67 @@ STATE_TO_SEG = {
     STATE_KNOCKED: "knocked",
     STATE_DEAD: "dead",
 }
+
+def _build_replay_metrics(
+    *,
+    seal_s: float,
+    payload: dict[str, Any],
+    reg_meta: dict[str, Any],
+    aligned_steps: list[Any],
+) -> dict[str, Any]:
+    """提取单局封存性能与视觉质量摘要 不改动既有载荷键"""
+    non_skip = [st for st in aligned_steps if getattr(st, "state", None) != "skydive"]
+    locked_n = sum(1 for st in non_skip if getattr(st, "state", None) == "locked")
+    vo_lock_rate = round(locked_n / len(non_skip), 4) if non_skip else None
+    spread = payload.get("squad_spread") if isinstance(payload.get("squad_spread"), dict) else {}
+    spread_pts = spread.get("points") if isinstance(spread.get("points"), list) else []
+    mate_detector = spread.get("detector")
+    dart160_cov: float | None = None
+    if mate_detector == "dart160_v2" and spread_pts:
+        hit_n = sum(
+            1
+            for pt in spread_pts
+            if isinstance(pt, dict)
+            and any(isinstance(m, dict) and m.get("source") == "dart160_v2" for m in (pt.get("mates") or ()))
+        )
+        dart160_cov = round(hit_n / len(spread_pts), 4)
+    span_m = payload.get("map_span_meters")
+    jump_gt80_cnt: int | None = None
+    if isinstance(span_m, (int, float)) and float(span_m) > 0:
+        jumps = 0
+        prev_seg: int | None = None
+        prev_xy: tuple[float, float] | None = None
+        for s in payload.get("samples") or ():
+            if not isinstance(s, dict):
+                continue
+            xy = s.get("minimap_xy")
+            seg = s.get("segment_id")
+            if isinstance(xy, (list, tuple)) and len(xy) == 2 and s.get("minimap_state") not in ("lost", "skydive"):
+                cur_xy = (float(xy[0]), float(xy[1]))
+                if prev_xy is not None and prev_seg == seg:
+                    dist_m = ((cur_xy[0] - prev_xy[0]) ** 2 + (cur_xy[1] - prev_xy[1]) ** 2) ** 0.5 * float(span_m)
+                    if dist_m > 80.0:
+                        jumps += 1
+                prev_xy = cur_xy
+                prev_seg = seg
+            else:
+                prev_xy = None
+                prev_seg = seg
+        jump_gt80_cnt = jumps
+    return {
+        "seal_s": round(float(seal_s), 3),
+        "map_id": payload.get("map_slug"),
+        "blind_map": bool(reg_meta.get("map_id_score") is not None),
+        "vo_lock_rate": vo_lock_rate,
+        "hue_raw_deg": reg_meta.get("hue_raw_deg"),
+        "hue_eff_deg": spread.get("slot_hues_deg"),
+        "hue_fallback": reg_meta.get("hue_fallback"),
+        "hue_reason": reg_meta.get("hue_reason"),
+        "mate_detector": mate_detector,
+        "dart160_cov": dart160_cov,
+        "jump_gt80_cnt": jump_gt80_cnt,
+    }
+
 
 MAX_BUFFERED_TICKS = 480  # 局内右上角条带以 JPEG 轻压缓存 480 帧约 3.5 MB
 MAX_MINIMAP_FRAMES = 1600  # 96x96 灰度小地图环形缓冲上限约 14.1 MB
@@ -442,7 +504,43 @@ class SealedMatchBuffer:
         ended_at: str | None = None,
         file_stem: str | None = None,
     ) -> tuple[Path, dict[str, Any]]:
-        """在锁外对已切槽快照执行 ConvCTCv2（width=128）、VO、map_register 与原子落盘。"""
+        """在锁外对已切槽快照执行推理 配准与原子落盘"""
+        t_seal_start = time.perf_counter()
+        try:
+            return self._seal_snapshot_inner(
+                snapshot,
+                t_seal_start=t_seal_start,
+                hud=hud,
+                match_meta=match_meta,
+                weapon_holds=weapon_holds,
+                extra_events=extra_events,
+                inferencer=inferencer,
+                priors=priors,
+                ended_at=ended_at,
+                file_stem=file_stem,
+            )
+        finally:
+            try:
+                from replay_vision import clear_atlas_pyramid_cache
+
+                clear_atlas_pyramid_cache()
+            except Exception:
+                pass
+
+    def _seal_snapshot_inner(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        t_seal_start: float,
+        hud: Any = None,
+        match_meta: dict[str, Any] | None = None,
+        weapon_holds: list[dict[str, Any]] | None = None,
+        extra_events: list[dict[str, Any]] | None = None,
+        inferencer: CrnnInferencer | None = None,
+        priors: dict[str, Any] | None = None,
+        ended_at: str | None = None,
+        file_stem: str | None = None,
+    ) -> tuple[Path, dict[str, Any]]:
         reason = str(snapshot["reason"])
         ticks = list(snapshot["ticks"])
         mm_frames = list(snapshot["mm_frames"])
@@ -459,7 +557,7 @@ class SealedMatchBuffer:
         if extra_events:
             events.extend(extra_events)
 
-        engine = inferencer or self._inferencer or load_hot_inferencer()
+        engine = inferencer or self._inferencer or get_shared_crnn_inferencer()
         raw_ticks: list[dict[str, Any]] = []
         batch_crops: list[np.ndarray] = []
         batch_fields: list[str] = []
@@ -750,6 +848,12 @@ class SealedMatchBuffer:
             )
         if reg_meta.get("resolved_map_slug") and not payload.get("map_slug"):
             payload["map_slug"] = str(reg_meta["resolved_map_slug"])
+        payload["replay_metrics"] = _build_replay_metrics(
+            seal_s=time.perf_counter() - t_seal_start,
+            payload=payload,
+            reg_meta=reg_meta,
+            aligned_steps=aligned_steps,
+        )
 
         root = replays_root(self._out_root)
         stem = file_stem or datetime.now().strftime("%Y%m%d_%H%M%S_%f")

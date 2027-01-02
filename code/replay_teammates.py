@@ -57,6 +57,12 @@ _DART_CACHE_LOCK = threading.Lock()
 _DART_CACHE: dict[str, TeammateDart160Inferencer] = {}
 
 
+def reset_teammate_dart160_cache() -> None:
+    """清空队友燕尾标推理器进程缓存"""
+    with _DART_CACHE_LOCK:
+        _DART_CACHE.clear()
+
+
 def load_teammate_dart160_inferencer(
     *,
     model_path: str | Path | None = None,
@@ -66,6 +72,16 @@ def load_teammate_dart160_inferencer(
     cand_paths: list[Path] = []
     if model_path is not None:
         cand_paths.append(Path(model_path))
+    else:
+        if model_dir is None:
+            try:
+                import beta_ota
+
+                ota_path = beta_ota.active_weight_path("dart160")
+                if ota_path is not None:
+                    cand_paths.append(Path(ota_path))
+            except Exception:
+                pass
     env_path = os.environ.get("EVO_TEAMMATE_DART160_PATH", "").strip()
     if env_path:
         cand_paths.append(Path(env_path))

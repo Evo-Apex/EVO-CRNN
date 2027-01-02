@@ -5,8 +5,10 @@
 全程不联网：直接指定安装包里自带的模型文件，RapidOCR 的下载代码不会被执行。
 """
 
+import contextvars
 import gc
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +62,22 @@ class _EmptyResult:
 
 
 _EMPTY_RESULT = _EmptyResult()
+_ocr_caller = contextvars.ContextVar("_ocr_caller", default="other")
+
+
+def current_caller() -> str:
+    """获取当前上下文的识别调用来源标识"""
+    return _ocr_caller.get()
+
+
+@contextmanager
+def caller_scope(name: str):
+    """在作用域内标记识别调用来源用于分来源计数"""
+    token = _ocr_caller.set(str(name or "other"))
+    try:
+        yield
+    finally:
+        _ocr_caller.reset(token)
 
 
 class LazyEngine:
@@ -74,6 +92,7 @@ class LazyEngine:
         self._engine, self._last_used = None, 0.0
         self.first_load_ms = None  # 首次加载耗时毫秒数 供后续热降频退化比对
         self.loads = self.releases = self.calls = 0  # 加载释放识别次数统计
+        self.calls_by_caller: dict[str, int] = {}
         self.busy = 0.0  # 识别一共用了几秒（真实时间，统计用，笔记本上可能比台式机慢 10 倍以上）
 
     @property
@@ -103,6 +122,8 @@ class LazyEngine:
                 extra = f"，较首次 {self.first_load_ms:.0f} 毫秒变慢" if degraded else ""
                 EVO_LOGI("ocr", f"加载识别模型（用时 {ms:.0f} 毫秒{extra}）")
         self.calls += 1
+        caller = current_caller()
+        self.calls_by_caller[caller] = self.calls_by_caller.get(caller, 0) + 1
         self._last_used = self.clock()
         start = time.perf_counter()
         try:
@@ -125,14 +146,22 @@ class LazyEngine:
         finally:
             self.busy += time.perf_counter() - start
 
-    def release_if_idle(self):
-        """闲置超过 idle_seconds 秒就释放模型。"""
-        if self._engine is not None and self.clock() - self._last_used > self.idle_seconds:
+    def unload(self) -> bool:
+        """强制立即释放已加载的识别模型并返回是否实际释放"""
+        return self.release_if_idle(force=True)
+
+    def release_if_idle(self, *, force: bool = False) -> bool:
+        """闲置超过阈值或强制卸载时释放识别模型"""
+        if self._engine is not None and (force or self.clock() - self._last_used > self.idle_seconds):
             self._engine = None
             gc.collect()
             self.releases += 1
-            if self.releases == 1:
+            if force:
+                EVO_LOGI("ocr", "已主动卸载识别模型")
+            elif self.releases == 1:
                 EVO_LOGI("ocr", f"识别模型闲置了 {self.idle_seconds} 秒，已释放")
+            return True
+        return False
 
 
 def load_config(name, lang=None):
