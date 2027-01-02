@@ -747,6 +747,501 @@ class TestCrnnMainBridge(unittest.TestCase):
         self.assertEqual(rp_val, -10)
         self.assertEqual(eng_xp.calls, 0)
 
+    def test_ab_diff_value_pair_dedup_and_write_failure_non_poisoning(self):
+        """校验值对去重 抑制计数结转与写入失败不污染状态"""
+        import json
+        import logging
+
+        import crnn_diagnostics
+        import evo_log
+
+        records: list[logging.LogRecord] = []
+
+        class _MemHandler(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        logger = logging.getLogger("evo")
+        old_level = logger.level
+        handler = _MemHandler()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        bridge.reset_ab_dedup()
+        crnn_diagnostics.current_diagnostics().reset_match(7)
+        try:
+            # 第一次写入抛出异常不得写入去重表 下次恢复后立即输出
+            with mock.patch.object(evo_log, "EVO_LOGI", side_effect=RuntimeError("disk full")):
+                ok_fail = bridge.log_crnn_ab_diff("hud_top", "damage", 100, 0.91, 90, 0.88, match_seq=7)
+            self.assertFalse(ok_fail)
+            self.assertEqual(len(records), 0)
+
+            ok_retry = bridge.log_crnn_ab_diff("hud_top", "damage", 100, 0.91, 90, 0.88, match_seq=7)
+            self.assertTrue(ok_retry)
+            self.assertEqual(len(records), 1)
+
+            # 相同值对折叠并累计抑制次数 不再重复落日志
+            self.assertFalse(bridge.log_crnn_ab_diff("hud_top", "damage", 100, 0.91, 90, 0.88, match_seq=7))
+            self.assertFalse(bridge.log_crnn_ab_diff("hud_top", "damage", 100, 0.91, 90, 0.88, match_seq=7))
+            self.assertEqual(len(records), 1)
+
+            # 数值变化时无需等待五秒立即发出 并携带前序抑制次数
+            ok_changed = bridge.log_crnn_ab_diff("hud_top", "damage", 120, 0.93, 95, 0.87, match_seq=7)
+            self.assertTrue(ok_changed)
+            self.assertEqual(len(records), 2)
+            payload_changed = json.loads(records[-1].getMessage())
+            self.assertEqual(payload_changed["suppressed"], 2)
+            self.assertEqual(payload_changed["crnn_val"], 120)
+            self.assertEqual(payload_changed["ocr_val"], 95)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+            bridge.reset_ab_dedup()
+
+    def test_ab_diff_bidirectional_compact_json_schema(self):
+        """校验双向差异单行紧凑格式与全部契约字段"""
+        import json
+        import logging
+
+        import crnn_diagnostics
+
+        captured: list[str] = []
+
+        class _MemHandler(logging.Handler):
+            def emit(self, record):
+                if getattr(record, "evo_module", None) == "crnn_ab":
+                    captured.append(record.getMessage())
+
+        logger = logging.getLogger("evo")
+        old_level = logger.level
+        handler = _MemHandler()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        bridge.reset_ab_dedup()
+        crnn_diagnostics.current_diagnostics().reset_match(3)
+        try:
+            bridge.log_crnn_ab_diff(
+                "summary", "damage", 1234, 0.95123, 1200, 0.88123, valid_prob=0.99234, reason="mismatch", match_seq=3
+            )
+            bridge.log_crnn_ab_diff(
+                "summary", "kills", 4, 0.97, None, None, valid_prob=0.96, reason="ocr_miss", match_seq=3
+            )
+            bridge.log_crnn_ab_diff(
+                "summary", "assists", None, None, 2, 0.94, valid_prob=0.12, reason="crnn_miss", match_seq=3
+            )
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+            bridge.reset_ab_dedup()
+
+        self.assertEqual(len(captured), 3)
+        expected_keys = {
+            "kind",
+            "scope",
+            "field",
+            "crnn_val",
+            "crnn_conf",
+            "valid_prob",
+            "ocr_val",
+            "ocr_conf",
+            "reason",
+            "match_seq",
+            "suppressed",
+            "crop_id",
+        }
+        parsed = []
+        for line in captured:
+            self.assertNotIn("\n", line)
+            self.assertNotIn(": ", line)
+            self.assertNotIn(", ", line)
+            obj = json.loads(line)
+            self.assertTrue(expected_keys.issubset(obj.keys()))
+            parsed.append(obj)
+        self.assertEqual([p["kind"] for p in parsed], ["DIFF_VAL", "CRNN_ONLY", "OCR_ONLY"])
+        self.assertEqual(parsed[0]["crnn_conf"], 0.9512)
+        self.assertEqual(parsed[0]["valid_prob"], 0.9923)
+        self.assertEqual(parsed[0]["ocr_conf"], 0.8812)
+        self.assertEqual(parsed[0]["reason"], "mismatch")
+        self.assertEqual(parsed[0]["match_seq"], 3)
+        self.assertIsNone(parsed[0]["crop_id"])
+
+    def test_resolve_main_crnn_respects_env_off_and_explicit_false(self):
+        """校验显式传入推理器时环境变量关闭模式不会被覆盖"""
+        fake_crnn = _FakeCrnn({})
+        fake_eng = _FakeOcrEngine()
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        os.environ[cr.ENV_MAIN_CRNN] = "off"
+        try:
+            self.assertEqual(bridge.resolve_main_crnn(fake_eng, crnn=fake_crnn), ("off", None))
+            self.assertEqual(bridge.resolve_main_crnn(fake_eng, crnn=False), ("off", None))
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+
+    def test_read_top_via_crnn_length_mismatch_falls_back_safely(self):
+        """校验批量解码长度不一致时安全全量回退不做静默截断"""
+        piece = np.full((24, 64, 3), 128, dtype=np.uint8)
+        crops = {"squads_left": piece, "kills": piece, "damage": piece}
+        anchors = {"player": (10, 10, 0.9), "skull": (20, 60, 0.9), "damage": (100, 60, 0.9)}
+
+        class _ShortCrnn:
+            def infer_crops(self, _crops, *, fields=None, width=96, **_kwargs):
+                del fields, width
+                return [
+                    cr.DecodedField(
+                        text="12",
+                        confidence=0.99,
+                        valid_prob=0.99,
+                        grammar_ok=True,
+                        grammar_delta=0.0,
+                        rejected=False,
+                    )
+                ]
+
+        hud_inst = self._make_hud(_FakeOcrEngine())
+        with mock.patch.object(cr, "get_canonical_hud_cropper", return_value=_FakeCropper(crops, anchors)):
+            vals, _, _, fb = bridge.read_top_via_crnn(hud_inst, self._make_top_snip(), _ShortCrnn())
+        self.assertTrue(all(v is None for v in vals.values()))
+        self.assertTrue({"squads_left", "kills", "damage"}.issubset(fb))
+
+    def test_xp_shadow_glued_zh_cn_empty_norm_known_and_ocr_conf(self):
+        """校验经验明细影子模式中文粘连零误报 空串归一 置信度透传与已知复用"""
+        import json
+        import logging
+
+        import crnn_diagnostics
+        import crnn_postmatch_bridge
+
+        captured: list[dict] = []
+
+        class _MemHandler(logging.Handler):
+            def emit(self, record):
+                if getattr(record, "evo_module", None) == "crnn_ab":
+                    captured.append(json.loads(record.getMessage()))
+
+        logger = logging.getLogger("evo")
+        old_level = logger.level
+        handler = _MemHandler()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        os.environ[cr.ENV_MAIN_CRNN] = "shadow"
+        bridge.reset_ab_dedup()
+        crnn_diagnostics.current_diagnostics().reset_match(11)
+        try:
+            img = np.full((1080, 1920, 3), 64, dtype=np.uint8)
+            known = {
+                "rp_shown": "-10",
+                "combat_total": "0 排位点数",
+                "bonus_total": "0 排位点数",
+                "placement_total": "-10 排位点数",
+            }
+            # 第820 排位点数配合定级合计负十与参赛花费负三十 解析为名次八与分数二十
+            eng_glued = _FakeOcrEngine(
+                texts_by_call=[
+                    ("707 RP", 0.96),
+                    ("43 RP ▶ 黄金 IV", 0.99),
+                    ("2 20 排位点数", 0.95),
+                    ("", 0.0),
+                    ("第820 排位点数", 0.94),
+                    ("-30 排位点数", 0.97),
+                ]
+            )
+            seen_known: list[dict] = []
+            orig_xp_detail = crnn_postmatch_bridge.read_xp_details_via_crnn
+
+            def _spy_xp_detail(*args, **kwargs):
+                seen_known.append(dict(kwargs.get("known") or {}))
+                return orig_xp_detail(*args, **kwargs)
+
+            crnn_xp = _FakeCrnn(
+                {
+                    "xp_rp_shown": ("-10", 0.98, False),
+                    "xp_combat_total": ("0", 0.98, False),
+                    "xp_bonus_total": ("0", 0.98, False),
+                    "xp_placement_total": ("-10", 0.98, False),
+                    "xp_kills_count": ("2", 0.98, False),
+                    "xp_kills_pts": ("20", 0.98, False),
+                    "xp_assists_count": ("1", 0.97, False),
+                    "xp_assists_pts": ("10", 0.97, False),
+                    "xp_placement_rank": ("8", 0.98, False),
+                    "xp_placement_pts": ("20", 0.98, False),
+                    "xp_entry_fee": ("-30", 0.98, False),
+                    "xp_progress": ("999", 0.95, False),
+                }
+            )
+            with mock.patch.object(crnn_postmatch_bridge, "read_xp_details_via_crnn", side_effect=_spy_xp_detail):
+                res, _ = xp_page.read_xp(eng_glued, img, self.cfg_xp_cn, known=known, crnn=crnn_xp)
+
+            self.assertEqual(res["placement"], 8)
+            self.assertEqual(seen_known[0], known)
+            # 粘连中文名次与已知四项均不得产生误报
+            self.assertFalse(any(row["field"] == "placement" for row in captured))
+            self.assertFalse(any(row["field"] in known for row in captured))
+            # 空识别文本归一为空值 并记录仅主模型命中的差异
+            assists_rows = [row for row in captured if row["field"] == "assists"]
+            self.assertEqual(len(assists_rows), 1)
+            self.assertEqual(assists_rows[0]["kind"], "CRNN_ONLY")
+            self.assertIsNone(assists_rows[0]["ocr_val"])
+            # 进度差异必须透传旧引擎置信度
+            prog_rows = [row for row in captured if row["field"] == "progress"]
+            self.assertEqual(len(prog_rows), 1)
+            self.assertEqual(prog_rows[0]["ocr_val"], 707)
+            self.assertEqual(prog_rows[0]["crnn_val"], 999)
+            self.assertAlmostEqual(prog_rows[0]["ocr_conf"], 0.96, places=4)
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+            bridge.reset_ab_dedup()
+
+    def test_teammates_shadow_dual_frame_alignment_and_ocr_conf(self):
+        """校验队友影子模式双帧补读对齐命中帧并透传置信度"""
+        import json
+        import logging
+
+        import crnn_diagnostics
+        import crnn_postmatch_bridge
+
+        captured: list[dict] = []
+
+        class _MemHandler(logging.Handler):
+            def emit(self, record):
+                if getattr(record, "evo_module", None) == "crnn_ab":
+                    captured.append(json.loads(record.getMessage()))
+
+        logger = logging.getLogger("evo")
+        old_level = logger.level
+        handler = _MemHandler()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        os.environ[cr.ENV_MAIN_CRNN] = "shadow"
+        bridge.reset_ab_dedup()
+        crnn_diagnostics.current_diagnostics().reset_match(12)
+        try:
+            img_new = np.full((1080, 1920, 3), 10, dtype=np.uint8)
+            img_old = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+            # 主帧左侧伤害为空 触发补读命中旧帧并返回九百九十九
+            def _fake_read_field(_eng, frame, name, _spec, _cfg, _save, **_kw):
+                is_old = int(frame[0, 0, 0]) == 20
+                if name == "kda":
+                    return {"status": "ok", "value": (1, 0, 0), "score": 0.99}
+                if name == "damage":
+                    if not is_old:
+                        return {"status": "not_found", "value": None, "score": 0.0}
+                    return {"status": "ok", "value": 999, "score": 0.94}
+                return {"status": "ok", "value": None, "score": 0.99}
+
+            def _fake_tm_crnn(frame, _cfg, _inf, **_kw):
+                is_old = int(frame[0, 0, 0]) == 20
+                val = 777 if is_old else 888
+                out_confs = _kw.get("out_confs")
+                if out_confs is not None:
+                    out_confs["left"] = {"damage": 0.96}
+                return {"left": {"damage": val}}, {"left": set(), "right": set()}, {"right"}
+
+            eng = _FakeOcrEngine(default_text="", default_score=0.0)
+            with (
+                mock.patch.object(teammates, "read_field", side_effect=_fake_read_field),
+                mock.patch.object(crnn_postmatch_bridge, "read_teammates_numeric_via_crnn", side_effect=_fake_tm_crnn),
+            ):
+                mates = teammates.read_teammates(eng, img_new, self.cfg_sum, fallback=img_old, crnn=_FakeCrnn({}))
+            self.assertEqual(mates[0]["damage"], 999)
+            dmg_rows = [row for row in captured if row["field"] == "left_damage"]
+            self.assertEqual(len(dmg_rows), 1)
+            self.assertEqual(dmg_rows[0]["crnn_val"], 777)
+            self.assertEqual(dmg_rows[0]["ocr_val"], 999)
+            self.assertAlmostEqual(dmg_rows[0]["ocr_conf"], 0.94, places=4)
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+            bridge.reset_ab_dedup()
+
+    def test_summary_shadow_passes_memo_and_logs_bidirectional_diffs(self):
+        """校验总结页影子模式透传缓存并记录双向紧凑差异"""
+        import json
+        import logging
+
+        import crnn_diagnostics
+        import crnn_postmatch_bridge
+
+        captured: list[dict] = []
+
+        class _MemHandler(logging.Handler):
+            def emit(self, record):
+                if getattr(record, "evo_module", None) == "crnn_ab":
+                    captured.append(json.loads(record.getMessage()))
+
+        logger = logging.getLogger("evo")
+        old_level = logger.level
+        handler = _MemHandler()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        os.environ[cr.ENV_MAIN_CRNN] = "shadow"
+        bridge.reset_ab_dedup()
+        crnn_diagnostics.current_diagnostics().reset_match(13)
+        try:
+            img = np.full((1080, 1920, 3), 64, dtype=np.uint8)
+            piece = np.full((24, 64, 3), 128, dtype=np.uint8)
+            all_names = (
+                "summary_placement",
+                "summary_squad_kills",
+                "summary_kda",
+                "summary_damage",
+                "summary_survival_time",
+                "summary_revives",
+                "summary_respawns",
+            )
+            # 缺失名次前缀 连续三次调用影子分支验证缓存计数递增
+            no_prefix_crops = {k: piece for k in all_names if k != "summary_placement"}
+            no_prefix_skip = {"summary_placement": "no_prefix"}
+            memo: dict = {}
+            crnn_map = {
+                "summary_squad_kills": ("9", 0.97, False),
+                "summary_kda": ("3/1/2", 0.99, False),
+                "summary_damage": ("1234", 0.96, False),
+                "summary_survival_time": ("12:34", 0.95, False),
+                "summary_revives": ("1", 0.94, False),
+                "summary_respawns": ("", 0.0, True),
+            }
+            eng = _FakeOcrEngine(
+                texts_by_call=[
+                    ("4", 0.99),
+                    ("9", 0.99),
+                    ("3/1/2", 0.99),
+                    ("500", 0.98),
+                    ("12:34", 0.99),
+                    ("", 0.0),
+                    ("2", 0.97),
+                ]
+            )
+            with mock.patch.object(summary_gate, "crop_summary_gated", return_value=(no_prefix_crops, no_prefix_skip)):
+                summary_page.read_summary(eng, img, self.cfg_sum, memo=memo, crnn=_FakeCrnn(crnn_map))
+                self.assertEqual(memo.get("_crnn_no_prefix"), 1)
+                summary_page.read_summary(eng, img, self.cfg_sum, memo=memo, crnn=_FakeCrnn(crnn_map))
+                self.assertEqual(memo.get("_crnn_no_prefix"), 2)
+                summary_page.read_summary(eng, img, self.cfg_sum, memo=memo, crnn=_FakeCrnn(crnn_map))
+                self.assertEqual(memo.get("_crnn_no_prefix"), 3)
+
+            by_field = {row["field"]: row for row in captured}
+            self.assertEqual(by_field["damage"]["kind"], "DIFF_VAL")
+            self.assertEqual(by_field["revives"]["kind"], "CRNN_ONLY")
+            self.assertEqual(by_field["respawns"]["kind"], "OCR_ONLY")
+            # 确保缓存对象确实传给了后置桥接
+            seen_memos = []
+            orig_fn = crnn_postmatch_bridge.read_summary_via_crnn
+
+            def _spy_sum(*args, **kwargs):
+                seen_memos.append(kwargs.get("memo"))
+                return orig_fn(*args, **kwargs)
+
+            with (
+                mock.patch.object(summary_gate, "crop_summary_gated", return_value=(no_prefix_crops, no_prefix_skip)),
+                mock.patch.object(crnn_postmatch_bridge, "read_summary_via_crnn", side_effect=_spy_sum),
+            ):
+                summary_page.read_summary(eng, img, self.cfg_sum, memo=memo, crnn=_FakeCrnn(crnn_map))
+            self.assertIs(seen_memos[0], memo)
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+            bridge.reset_ab_dedup()
+
+    def test_hud_shadow_diffs_shown_set_and_ranked_rp_presence(self):
+        """校验右上角影子模式记录可见集与排位标志差异"""
+        import json
+        import logging
+
+        import crnn_diagnostics
+
+        captured: list[dict] = []
+
+        class _MemHandler(logging.Handler):
+            def emit(self, record):
+                if getattr(record, "evo_module", None) == "crnn_ab":
+                    captured.append(json.loads(record.getMessage()))
+
+        logger = logging.getLogger("evo")
+        old_level = logger.level
+        handler = _MemHandler()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        old_env = os.environ.get(cr.ENV_MAIN_CRNN)
+        os.environ[cr.ENV_MAIN_CRNN] = "shadow"
+        bridge.reset_ab_dedup()
+        crnn_diagnostics.current_diagnostics().reset_match(14)
+        try:
+            piece = np.full((24, 64, 3), 128, dtype=np.uint8)
+            crops = {"squads_left": piece, "rp_delta": piece}
+            anchors = {"player": (100, 20, 0.9), "rp": (400, 20, 0.9)}
+            crnn_hud = _FakeCrnn({"squads_left": ("10", 0.97, False), "rp_delta": ("+12", 0.96, False)})
+            hud_inst = self._make_hud(_FakeOcrEngine())
+            snip = self._make_top_snip()
+            with (
+                mock.patch.object(cr, "get_canonical_hud_cropper", return_value=_FakeCropper(crops, anchors)),
+                mock.patch.object(
+                    hud_inst,
+                    "_read_top_ocr",
+                    return_value=({"squads_left": 10}, {"squads_left": 0.99}, {"squads_left"}),
+                ),
+            ):
+                hud_inst.read_top(snip, crnn=crnn_hud)
+        finally:
+            if old_env is None:
+                os.environ.pop(cr.ENV_MAIN_CRNN, None)
+            else:
+                os.environ[cr.ENV_MAIN_CRNN] = old_env
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+            bridge.reset_ab_dedup()
+
+        by_field = {row["field"]: row for row in captured}
+        self.assertIn("shown", by_field)
+        self.assertEqual(by_field["shown"]["crnn_val"], ["rp_delta", "squads_left"])
+        self.assertEqual(by_field["shown"]["ocr_val"], ["squads_left"])
+        self.assertIn("ranked_rp", by_field)
+        self.assertIs(by_field["ranked_rp"]["crnn_val"], True)
+        self.assertIs(by_field["ranked_rp"]["ocr_val"], False)
+
+    def test_queue_log_handler_non_blocking_drop_and_recovery_warning(self):
+        """校验队列日志处理器满队列不阻塞 累加丢弃并发送恢复告警"""
+        import logging
+        import queue
+
+        import evo_log
+
+        q = queue.Queue(maxsize=1)
+        handler = evo_log.QueueLogHandler(q)
+        rec = logging.LogRecord("evo", logging.INFO, "f.py", 1, "msg", (), None)
+
+        handler.emit(rec)
+        handler.emit(rec)
+        handler.emit(rec)
+        self.assertEqual(handler.dropped_count, 2)
+
+        first = q.get_nowait()
+        self.assertEqual(first[2], "msg")
+
+        # 腾出空间后下次发送会先写入恢复告警 队列仅一格所以原记录会再累计丢弃一次
+        handler.emit(rec)
+        warning_item = q.get_nowait()
+        self.assertEqual(warning_item[1], logging.WARNING)
+        self.assertIn("2", warning_item[2])
+        self.assertEqual(handler.dropped_count, 1)
+
 
 def main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCrnnMainBridge)

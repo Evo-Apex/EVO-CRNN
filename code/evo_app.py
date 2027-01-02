@@ -523,12 +523,15 @@ class _QueueStatus(dict):
         super().__setitem__(key, value)
 
 
-def collect_process(stop, queue):
+def collect_process(stop, queue, beta_env=None):
     """子程序的入口：在单独的进程里截屏、识别、记录。游戏关掉后整个进程退出，识别模型占的内存全部还给系统。"""
     # numpy 用的 OpenBLAS 一加载就给每个 CPU 线程预订约 32 MB（16 线程约 500 MB 提交的内存，从来不用）；
     # 识别用不到它的多线程（OpenCV、onnxruntime 也都只用 1 个线程），限成 1 个。
     # 它只在第一次加载 numpy 时读这个变量，所以要在 import live_collect 之前设。
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    if beta_env:
+        # 在导入采集模块前注入内测标识与清单路径
+        os.environ.update(beta_env)
     evo_logger = logging.getLogger("evo")
     old_level, old_propagate = evo_logger.level, evo_logger.propagate
     q_handler = QueueLogHandler(queue)
@@ -655,8 +658,11 @@ class Recorder:
         self.saved_before = self.saved
         self.status = {"saved": 0}
         self._stop, queue = ctx.Event(), ctx.Queue()
+        import beta_pass
+
+        beta_env = beta_pass.export_subprocess_env()
         # 名字不要改：设置页删截图时靠它认出"正在记录"，不动正在记录的文件夹（screenshots.recording_folder）
-        self._proc = ctx.Process(target=collect_process, args=(self._stop, queue), name="evo-collect", daemon=True)
+        self._proc = ctx.Process(target=collect_process, args=(self._stop, queue, beta_env), name="evo-collect", daemon=True)
         self._last_heartbeat = None
         self._proc_started_at = time.monotonic()
         self._proc.start()
@@ -1260,6 +1266,9 @@ def main():
         if not gate.allowed:
             EVO_LOGW("evo_app", "内测通行证门控未通过 %s 已安全退出", gate.status)
             return
+        import beta_session
+
+        beta_session.start_tray_beta_checkin()
     if INSTALLED_DATA is not None:
         backup_before_source_run()
     data_move.after_start()  # 刚搬过数据文件夹：删掉旧位置里搬走的东西，窗口顶部说一次
