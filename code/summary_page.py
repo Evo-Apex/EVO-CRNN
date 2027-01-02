@@ -114,7 +114,7 @@ def read_field(engine, img, name, spec, cfg, save_crops, memo=None, roi_override
         return {**before[1], "ms": 0.0, "reused": True}
     out = _read_piece(engine, piece, name, spec, cfg, strict=strict)
     if memo is not None:
-        memo[name] = (piece, out)
+        memo[name] = (piece.copy() if getattr(piece, "base", None) is not None else piece, out)
     return out
 
 
@@ -242,7 +242,7 @@ def is_champion(engine, img, cfg, memo=None, roi_overrides=None):
         result = engine(piece)
     found = any(name.lower() in text.lower() for text in result.txts or () for name in names)
     if memo is not None:
-        memo["banner"] = (piece, found)
+        memo["banner"] = (piece.copy() if getattr(piece, "base", None) is not None else piece, found)
     return found
 
 
@@ -276,7 +276,7 @@ def detect_mode(engine, img, cfg, memo=None):
             names = names if isinstance(names, list) else [names]
             hit = any(name in text for name in names)
             if memo is not None:
-                memo[memo_key] = (piece, hit)
+                memo[memo_key] = (piece.copy() if getattr(piece, "base", None) is not None else piece, hit)
             found.append(hit)
         if all(found):
             return mode

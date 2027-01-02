@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+from collections import deque
+import copy
+import sys
 import threading
 import time
 from datetime import datetime
@@ -21,7 +24,6 @@ import numpy as np
 import hud as hud_mod
 import layout
 import minimap_vo
-import replay_pressure
 from crnn_runtime import (
     CrnnInferencer,
     InkMaskDiff,
@@ -166,6 +168,63 @@ MINIMAP_COMBAT_BURST_SEC = 8.0
 HEARTBEAT_SEC = 3.0
 
 
+def _shrink_strip_if_tall(img: np.ndarray | None, max_h: int = 48, target_h: int = 36) -> np.ndarray | None:
+    """将高分辨率条带等比缩小至常规高度 控制 4K 缓冲内存占用"""
+    if img is None or img.size == 0 or img.shape[0] <= max_h:
+        return img
+    new_w = max(1, int(round(img.shape[1] * (float(target_h) / float(img.shape[0])))))
+    return cv2.resize(img, (new_w, target_h), interpolation=cv2.INTER_AREA)
+
+
+def _lower_current_thread_priority() -> None:
+    """在 Windows 下降低后台封存线程优先级 避免抢占新开局主循环"""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            k32 = ctypes.windll.kernel32
+            k32.SetThreadPriority(k32.GetCurrentThread(), -1)
+    except Exception:
+        pass
+
+
+class _FrozenHudSnapshot:
+    """冻结赛后封存所需的只读 HUD 配置与模板 与主线程状态隔离"""
+
+    def __init__(self, hud: Any) -> None:
+        self.cfg = copy.deepcopy(getattr(hud, "cfg", {}))
+        field_rois = getattr(hud, "field_rois", None)
+        self.field_rois = copy.deepcopy(field_rois) if field_rois is not None else None
+        self.match_mode = getattr(hud, "match_mode", None)
+        outline = getattr(hud, "_icon_outline", None)
+        self._icon_outline = outline.copy() if outline is not None and hasattr(outline, "copy") else outline
+        kp_outlines = getattr(hud, "_kp_outlines", None)
+        if isinstance(kp_outlines, dict):
+            self._kp_outlines = {
+                k: (v.copy() if v is not None and hasattr(v, "copy") else v)
+                for k, v in kp_outlines.items()
+            }
+        else:
+            self._kp_outlines = {}
+        kps = getattr(hud, "_kp_templates", None)
+        if isinstance(kps, dict):
+            self._kp_templates = {
+                k: (v.copy() if v is not None and hasattr(v, "copy") else v) for k, v in kps.items()
+            }
+        elif isinstance(kps, (list, tuple)):
+            self._kp_templates = [v.copy() if v is not None and hasattr(v, "copy") else v for v in kps]
+        else:
+            self._kp_templates = kps
+        self._fallback_kp_icons = None if isinstance(hud, hud_mod.Hud) else getattr(hud, "_kp_icons", None)
+
+    def _kp_icons(self, snip: Any, row: Any) -> Any:
+        if self._fallback_kp_icons is not None:
+            return self._fallback_kp_icons(snip, row)
+        if not self._kp_outlines:
+            return {}
+        return hud_mod.Hud._kp_icons(self, snip, row)
+
+
 class SealedMatchBuffer:
     """局内全内存黑盒缓存 终局瞬间 <0.5s 原子封存发布。"""
 
@@ -183,7 +242,13 @@ class SealedMatchBuffer:
         self._max_ticks = max(8, int(max_ticks))
         self._lock = threading.Lock()
         self._publish_lock = threading.Lock()
-        self._bg_threads: list[threading.Thread] = []
+        self._seal_queue: deque[dict[str, Any]] = deque()
+        self._seal_queue_lock = threading.Lock()
+        self._seal_worker: threading.Thread | None = None
+        self._seal_active = False
+        self._seal_idle_event = threading.Event()
+        self._seal_idle_event.set()
+        self._epoch = 0
         self._last_sealed_info: dict[str, Any] | None = None
         self._pending_match_id: int | None = None
         self._gate = InkMaskDiff()
@@ -290,19 +355,23 @@ class SealedMatchBuffer:
         game_ratio: float | None = None,
         field_rois: dict[str, Any] | None = None,
         bars: Any = _UNSET,
+        top_snip: Any = None,
     ) -> bool:
-        """局内单帧静默采样：仅做 <0.15ms 像素门控与纯内存缓存 绝不跑推理绝不写盘。"""
+        """局内单帧静默采样 像素门控与编码全部放在锁外执行"""
         with self._lock:
             if not self._active:
                 self._active = True
+                self._epoch += 1
                 self._t0 = float(t_mono)
                 self._last_t = 0.0
                 self._last_hb_t = -1e9
             assert self._t0 is not None
+            epoch = self._epoch
             t_rel = max(0.0, float(t_mono) - self._t0)
             self._last_t = max(self._last_t, t_rel)
             if game_ratio is not None:
                 self._game_ratio = float(game_ratio)
+            eff_ratio = self._game_ratio
 
             if spectating:
                 self._transition_segment_locked("spectating", t_rel)
@@ -312,142 +381,186 @@ class SealedMatchBuffer:
             if seg_state not in ("alive", "knocked") or frame is None or frame.size == 0 or hud is None:
                 return False
 
-            # 热路径透传 layout.bars() 走 is_fullmap_open 0.05-0.14ms 倒置短路快路
             eff_bars = layout.bars() if bars is _UNSET else bars
-            if is_fullmap_open(frame, game_ratio=self._game_ratio, bars=eff_bars):
-                if (t_rel - self._last_fullmap_t) >= FULLMAP_MIN_INTERVAL_SEC - 1e-6:
-                    jpg = extract_fullmap_512_jpeg(
-                        frame,
-                        quality=FULLMAP_JPEG_QUALITY,
-                        game_ratio=self._game_ratio,
-                        bars=eff_bars,
-                    )
-                    if jpg:
+            last_fm_t = self._last_fullmap_t
+            last_hb_t = self._last_hb_t
+            last_phase_t = self._last_ring_phase_t
+            prev_ring_closing = self._prev_ring_closing
+            combat_burst_until = self._combat_burst_until
+            last_mm_t = self._last_minimap_t
+            last_bgr_t = self._last_bgr_t
+            prev_mm_gray = self._prev_mm_gray
+            last_swatch_t = self._last_swatch_t
+            prev_gate_masks = dict(self._gate._prev_masks)
+
+        # 热路径锁外检测全屏地图 透传黑边参数走倒置短路快路
+        if is_fullmap_open(frame, game_ratio=eff_ratio, bars=eff_bars):
+            if (t_rel - last_fm_t) >= FULLMAP_MIN_INTERVAL_SEC - 1e-6:
+                jpg = extract_fullmap_512_jpeg(
+                    frame,
+                    quality=FULLMAP_JPEG_QUALITY,
+                    game_ratio=eff_ratio,
+                    bars=eff_bars,
+                )
+                if jpg:
+                    with self._lock:
+                        if not self._active or self._epoch != epoch:
+                            return False
                         self._last_fullmap_t = t_rel
                         if len(self._fullmap_frames) >= MAX_FULLMAP_FRAMES:
                             self._fullmap_frames = self._fullmap_frames[::2]
                         self._fullmap_frames.append({"t": t_rel, "segment_id": seg_id, "jpeg": jpg})
-                return False
+            return False
 
-            top_snip = hud.top_snip(frame, field_rois=field_rois)
-            clock_bgr, ring_closing = extract_clock_crop(frame, game_ratio=self._game_ratio)
-            compass_bgr = extract_compass_heading_crop(frame, game_ratio=self._game_ratio)
-            ring_phase: int | None = None
-            if not ring_closing and (
-                (t_rel - self._last_ring_phase_t) >= RING_PHASE_SAMPLE_INTERVAL_SEC - 1e-6
-                or self._prev_ring_closing is True
-            ):
-                rp, _ = read_ring_phase_badge(frame, game_ratio=self._game_ratio, ring_closing=False)
-                if rp is not None:
-                    ring_phase = rp
-                    self._last_ring_phase_t = t_rel
-            self._prev_ring_closing = ring_closing
-            gate_crops: dict[str, np.ndarray] = {}
-            if top_snip is not None and top_snip.img.size:
-                gate_crops["top_right"] = top_snip.img
-            if clock_bgr is not None and clock_bgr.size:
-                gate_crops["ring_clock"] = clock_bgr
-            if not gate_crops:
-                return False
+        # 复用同帧已有右上角条带 避免重复裁切复制
+        eff_top_snip = top_snip if (top_snip is not None and field_rois is None) else hud.top_snip(frame, field_rois=field_rois)
+        clock_bgr, ring_closing = extract_clock_crop(frame, game_ratio=eff_ratio)
+        ring_phase: int | None = None
+        if not ring_closing and (
+            (t_rel - last_phase_t) >= RING_PHASE_SAMPLE_INTERVAL_SEC - 1e-6
+            or prev_ring_closing is True
+        ):
+            rp, _ = read_ring_phase_badge(frame, game_ratio=eff_ratio, ring_closing=False)
+            if rp is not None:
+                ring_phase = rp
+        gate_crops: dict[str, np.ndarray] = {}
+        if eff_top_snip is not None and eff_top_snip.img.size:
+            gate_crops["top_right"] = eff_top_snip.img
+        if clock_bgr is not None and clock_bgr.size:
+            gate_crops["ring_clock"] = clock_bgr
+        if not gate_crops:
+            return False
 
-            force_hb = (t_rel - self._last_hb_t) >= self._heartbeat_sec
-            dirty, _ = self._gate.dirty_fields(gate_crops, force_all=force_hb)
-            if dirty and not force_hb:
-                self._combat_burst_until = max(self._combat_burst_until, t_rel + MINIMAP_COMBAT_BURST_SEC)
+        force_hb = (t_rel - last_hb_t) >= self._heartbeat_sec
+        dirty: list[str] = []
+        updated_masks: dict[str, np.ndarray] = {}
+        for name, bgr in gate_crops.items():
+            mask = self._gate.ink_mask(bgr)
+            prev_m = prev_gate_masks.get(name)
+            score = 255.0 if prev_m is None else self._gate.block_max_diff(mask, prev_m)
+            if force_hb or prev_m is None or score > self._gate.trigger_thresh:
+                dirty.append(name)
+                updated_masks[name] = mask
 
-            # 热路径 96x96 小地图环形缓冲（平跑 1 Hz / 交战 2 Hz；[6.5s, 10s] 平稳帧差采 BGR，转灰前即采即弃队友点 + 1D 血甲）
-            mm_interval = MINIMAP_COMBAT_SEC if t_rel <= self._combat_burst_until else MINIMAP_CRUISE_SEC
-            if (t_rel - self._last_minimap_t) >= mm_interval - 1e-6:
-                mh = try_load_micro_hud()
-                has_mm = has_minimap_frame(frame, game_ratio=self._game_ratio)
-                mm_blobs: list[Any] = []
-                mm_crcb_48: np.ndarray | None = None
-                if has_mm:
-                    mm_bgr = extract_minimap_96_bgr(frame, game_ratio=self._game_ratio)
-                    if mm_bgr is not None:
-                        mm_crcb_48 = _encode_minimap_crcb_48(mm_bgr)
-                        if mh is not None:
-                            mm_blobs = mh.extract_minimap_teammate_blobs_96(mm_bgr, is_rot=False)
-                        mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
-                        dt_bgr = t_rel - self._last_bgr_t
-                        want_bgr = (dt_bgr >= MINIMAP_BGR_MAX_INTERVAL_SEC - 1e-6) or (
-                            dt_bgr >= MINIMAP_BGR_MIN_INTERVAL_SEC - 1e-6 and is_minimap_steady(self._prev_mm_gray, mm_gray)
-                        )
-                        mm_frame = mm_bgr if want_bgr else mm_gray
-                        if want_bgr:
-                            self._last_bgr_t = t_rel
-                        self._prev_mm_gray = mm_gray
-                    else:
-                        mm_frame = None
+        eff_burst_until = max(combat_burst_until, t_rel + MINIMAP_COMBAT_BURST_SEC) if (dirty and not force_hb) else combat_burst_until
+        mm_interval = MINIMAP_COMBAT_SEC if t_rel <= eff_burst_until else MINIMAP_CRUISE_SEC
+        sample_mm = (t_rel - last_mm_t) >= mm_interval - 1e-6
+
+        # 仅在脏帧或小地图采样帧提取指南针朝向 避免空闲帧冗余拷贝
+        compass_bgr = (
+            _shrink_strip_if_tall(extract_compass_heading_crop(frame, game_ratio=eff_ratio))
+            if (dirty or sample_mm)
+            else None
+        )
+        clock_bgr_store = _shrink_strip_if_tall(clock_bgr)
+
+        mm_entry: dict[str, Any] | None = None
+        new_prev_mm_gray: np.ndarray | None = None
+        did_want_bgr = False
+        new_vt: Any = None
+        swatch_hit = False
+        if sample_mm:
+            mh = try_load_micro_hud()
+            has_mm = has_minimap_frame(frame, game_ratio=eff_ratio)
+            mm_blobs: list[Any] = []
+            mm_crcb_48: np.ndarray | None = None
+            if has_mm:
+                mm_bgr = extract_minimap_96_bgr(frame, game_ratio=eff_ratio)
+                if mm_bgr is not None:
                     if mh is not None:
-                        want_sw = (t_rel - self._last_swatch_t) >= VITALS_SWATCH_INTERVAL_SEC - 1e-6
-                        vt = mh.extract_squad_vitals_1d(
-                            frame,
-                            t_sec=t_rel,
-                            segment_id=seg_id,
-                            aspect=self._game_ratio,
-                            bars=eff_bars,
-                            read_teammates=True,
-                            sample_swatches=want_sw,
-                        )
-                        if vt.valid:
-                            if len(self._vitals_ticks) >= MAX_MINIMAP_FRAMES:
-                                self._vitals_ticks = self._vitals_ticks[::2]
-                            self._vitals_ticks.append(vt)
-                            if want_sw and (vt.mate1_hue is not None or vt.mate2_hue is not None):
-                                self._last_swatch_t = t_rel
+                        mm_blobs = mh.extract_minimap_teammate_blobs_96(mm_bgr, is_rot=False)
+                    mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
+                    dt_bgr = t_rel - last_bgr_t
+                    want_bgr = (dt_bgr >= MINIMAP_BGR_MAX_INTERVAL_SEC - 1e-6) or (
+                        dt_bgr >= MINIMAP_BGR_MIN_INTERVAL_SEC - 1e-6 and is_minimap_steady(prev_mm_gray, mm_gray)
+                    )
+                    # BGR 关键帧已包含完整色度 仅灰度帧保存 48x48 CrCb 缓冲
+                    mm_crcb_48 = None if want_bgr else _encode_minimap_crcb_48(mm_bgr)
+                    mm_frame = mm_bgr if want_bgr else mm_gray
+                    did_want_bgr = want_bgr
+                    new_prev_mm_gray = mm_gray
                 else:
                     mm_frame = None
-                    self._prev_mm_gray = None
+                if mh is not None:
+                    want_sw = (t_rel - last_swatch_t) >= VITALS_SWATCH_INTERVAL_SEC - 1e-6
+                    vt = mh.extract_squad_vitals_1d(
+                        frame,
+                        t_sec=t_rel,
+                        segment_id=seg_id,
+                        aspect=eff_ratio,
+                        bars=eff_bars,
+                        read_teammates=True,
+                        sample_swatches=want_sw,
+                    )
+                    if vt.valid:
+                        new_vt = vt
+                        swatch_hit = bool(want_sw and (vt.mate1_hue is not None or vt.mate2_hue is not None))
+            else:
+                mm_frame = None
+            mm_entry = {
+                "t": t_rel,
+                "segment_id": seg_id,
+                "frame_96": mm_frame,
+                "mm_crcb_48": mm_crcb_48,
+                "has_minimap": bool(has_mm and mm_frame is not None),
+                "compass_bgr": compass_bgr if has_mm else None,
+                "blobs": mm_blobs,
+            }
+
+        snip_jpg: bytes | None = None
+        snip_meta: dict[str, Any] | None = None
+        if dirty and eff_top_snip is not None and getattr(eff_top_snip, "img", None) is not None and eff_top_snip.img.size:
+            ok_enc, buf_enc = cv2.imencode(".jpg", eff_top_snip.img, [int(cv2.IMWRITE_JPEG_QUALITY), _SNIP_JPEG_QUALITY])
+            if ok_enc:
+                snip_jpg = buf_enc.tobytes()
+                snip_meta = {
+                    "box": eff_top_snip.box,
+                    "base": eff_top_snip.base,
+                    "x0": eff_top_snip.x0,
+                    "y0": eff_top_snip.y0,
+                    "sx": eff_top_snip.sx,
+                    "custom": getattr(eff_top_snip, "custom", False),
+                    "map": eff_top_snip.map,
+                }
+
+        with self._lock:
+            if not self._active or self._epoch != epoch:
+                return False
+            if updated_masks:
+                self._gate._prev_masks.update(updated_masks)
+            if ring_phase is not None:
+                self._last_ring_phase_t = t_rel
+            self._prev_ring_closing = ring_closing
+            if dirty and not force_hb:
+                self._combat_burst_until = max(self._combat_burst_until, t_rel + MINIMAP_COMBAT_BURST_SEC)
+            if sample_mm and mm_entry is not None:
                 self._last_minimap_t = t_rel
+                if did_want_bgr:
+                    self._last_bgr_t = t_rel
+                self._prev_mm_gray = new_prev_mm_gray
+                if new_vt is not None:
+                    if len(self._vitals_ticks) >= MAX_MINIMAP_FRAMES:
+                        self._vitals_ticks = self._vitals_ticks[::2]
+                    self._vitals_ticks.append(new_vt)
+                    if swatch_hit:
+                        self._last_swatch_t = t_rel
                 if len(self._minimap_frames) >= MAX_MINIMAP_FRAMES:
                     self._minimap_frames = self._minimap_frames[::2]
-                self._minimap_frames.append(
-                    {
-                        "t": t_rel,
-                        "segment_id": seg_id,
-                        "frame_96": mm_frame,
-                        "mm_crcb_48": mm_crcb_48,
-                        "has_minimap": bool(has_mm and mm_frame is not None),
-                        "compass_bgr": compass_bgr if has_mm else None,
-                        "blobs": mm_blobs,
-                    }
-                )
-
+                self._minimap_frames.append(mm_entry)
             if not dirty:
                 return False
             if force_hb:
                 self._last_hb_t = t_rel
-
             if len(self._ticks) >= self._max_ticks:
-                # 满额后按偶数稀疏抽稀旧帧 保留整局头尾覆盖
                 self._ticks = self._ticks[::2]
-
-            # 将整张右上角条带压缩为轻量 JPEG 字节 大幅压低局内常驻内存
-            snip_jpg: bytes | None = None
-            snip_meta: dict[str, Any] | None = None
-            if top_snip is not None and getattr(top_snip, "img", None) is not None and top_snip.img.size:
-                ok_enc, buf_enc = cv2.imencode(".jpg", top_snip.img, [int(cv2.IMWRITE_JPEG_QUALITY), _SNIP_JPEG_QUALITY])
-                if ok_enc:
-                    snip_jpg = buf_enc.tobytes()
-                    snip_meta = {
-                        "box": top_snip.box,
-                        "base": top_snip.base,
-                        "x0": top_snip.x0,
-                        "y0": top_snip.y0,
-                        "sx": top_snip.sx,
-                        "custom": getattr(top_snip, "custom", False),
-                        "map": top_snip.map,
-                    }
-
             self._ticks.append(
                 {
                     "t": t_rel,
                     "segment_id": seg_id,
-                    "top_snip": None if snip_jpg is not None else top_snip,
+                    "top_snip": None if snip_jpg is not None else eff_top_snip,
                     "top_snip_jpg": snip_jpg,
                     "top_snip_meta": snip_meta,
-                    "clock_bgr": clock_bgr,
+                    "clock_bgr": clock_bgr_store,
                     "ring_closing": ring_closing,
                     "ring_phase": ring_phase,
                     "compass_bgr": compass_bgr,
@@ -467,6 +580,7 @@ class SealedMatchBuffer:
     def discard(self) -> None:
         """靶场或无效段直接清空内存 绝不落盘。"""
         with self._lock:
+            self._epoch += 1
             self._reset_locked()
 
     def take_snapshot(self, reason: str) -> dict[str, Any] | None:
@@ -488,6 +602,7 @@ class SealedMatchBuffer:
                 "ratio": self._game_ratio,
                 "last_t": self._last_t,
             }
+            self._epoch += 1
             self._reset_locked()
             return snap
 
@@ -608,7 +723,7 @@ class SealedMatchBuffer:
                 batch_refs.append((idx, "compass_heading"))
 
         if engine is not None and batch_crops:
-            chunk_size = 256
+            chunk_size = 64
             for start in range(0, len(batch_crops), chunk_size):
                 decoded = engine.infer_crops(
                     batch_crops[start : start + chunk_size],
@@ -660,10 +775,10 @@ class SealedMatchBuffer:
                     if cb is not None and cb.size:
                         cmp_crops.append(cb)
                         cmp_pos.append(pos)
-                for start in range(0, len(cmp_crops), 256):
-                    sub = cmp_crops[start : start + 256]
+                for start in range(0, len(cmp_crops), 64):
+                    sub = cmp_crops[start : start + 64]
                     decs = engine.infer_crops(sub, fields=["compass_heading"] * len(sub), width=CRNN_INFER_WIDTH)
-                    for pos, dec in zip(cmp_pos[start : start + 256], decs):
+                    for pos, dec in zip(cmp_pos[start : start + 64], decs):
                         if not dec.rejected:
                             try:
                                 mm_headings[pos] = float(int(dec.text))
@@ -790,6 +905,9 @@ class SealedMatchBuffer:
                             rt["ring_phase"] = best_fp["ring_phase"]
 
         now_iso = ended_at or datetime.now().isoformat(timespec="seconds")
+        has_micro = bool(
+            vitals_ticks or blobs_per_frame or any(c is not None for c in aligned_crcb_48) or reg_meta.get("fused_objs")
+        )
         payload = build_replay_payload(
             raw_ticks=raw_ticks,
             segments=segments,
@@ -801,8 +919,9 @@ class SealedMatchBuffer:
             model_meta=engine.model_summary() if engine is not None else {},
             ended_at=now_iso,
             source="live_sealed",
+            defer_normalize=has_micro,
         )
-        if vitals_ticks or blobs_per_frame or any(c is not None for c in aligned_crcb_48) or reg_meta.get("fused_objs"):
+        if has_micro:
             micro = synthesize_micro_hud_analytics(
                 vitals_ticks=vitals_ticks,
                 blobs_per_frame=blobs_per_frame,
@@ -830,22 +949,8 @@ class SealedMatchBuffer:
             payload["vitals_summary"] = micro.get("vitals_summary")
             payload["squad_spread"] = micro.get("squad_spread")
             payload["death_diagnosis"] = micro.get("death_diagnosis") or []
-            payload = normalize_replay_payload(payload)
-            payload["pressure"] = replay_pressure.solve_pressure_analytics(
-                vitals_ticks=vitals_ticks,
-                samples=payload.get("samples") or (),
-                fights=payload.get("fights") or (),
-                events=payload.get("events") or (),
-                audio_events=payload.get("audio_events") or (),
-                squad_spread=payload.get("squad_spread"),
-                ring_decisions=payload.get("ring_decisions") or (),
-                map_span_meters=payload.get("map_span_meters"),
-                duration=payload.get("duration"),
-            )
-            payload["fights"] = replay_pressure.attach_pressure_to_fights(
-                payload.get("fights") or [],
-                payload["pressure"],
-            )
+            # 延后归一并传入 vitals_ticks 避免重复计算压力分析
+            payload = normalize_replay_payload(payload, vitals_ticks=vitals_ticks)
         if reg_meta.get("resolved_map_slug") and not payload.get("map_slug"):
             payload["map_slug"] = str(reg_meta["resolved_map_slug"])
         payload["replay_metrics"] = _build_replay_metrics(
@@ -897,7 +1002,12 @@ class SealedMatchBuffer:
         if mid <= 0:
             return None
         with self._publish_lock:
-            bg_alive = any(th.is_alive() for th in self._bg_threads)
+            with self._seal_queue_lock:
+                bg_alive = (
+                    self._seal_active
+                    or bool(self._seal_queue)
+                    or (self._seal_worker is not None and self._seal_worker.is_alive())
+                )
             if bg_alive:
                 self._pending_match_id = mid
                 return None
@@ -942,6 +1052,38 @@ class SealedMatchBuffer:
             file_stem=file_stem,
         )
 
+    def _run_seal_worker(self) -> None:
+        """单线程 FIFO 串行消费后台封存队列 防止并发争抢共享模型与底图缓存"""
+        _lower_current_thread_priority()
+        while True:
+            with self._seal_queue_lock:
+                if not self._seal_queue:
+                    self._seal_active = False
+                    self._seal_worker = None
+                    self._seal_idle_event.set()
+                    return
+                self._seal_active = True
+                job = self._seal_queue.popleft()
+            try:
+                out_path, payload = self.seal_snapshot(
+                    job["snap"],
+                    hud=job["hud"],
+                    match_meta=job["match_meta"],
+                    weapon_holds=job["weapon_holds"],
+                    extra_events=job["extra_events"],
+                    inferencer=job["inferencer"],
+                    priors=job["priors"],
+                    ended_at=job["ended_at"],
+                    file_stem=job["file_stem"],
+                )
+                on_done = job["on_done"]
+                if on_done is not None:
+                    on_done(out_path, payload)
+            except Exception as err:
+                on_error = job["on_error"]
+                if on_error is not None:
+                    on_error(err)
+
     def seal_and_publish_async(
         self,
         reason: str,
@@ -957,56 +1099,33 @@ class SealedMatchBuffer:
         on_done: Callable[[Path, dict[str, Any]], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> bool:
-        """0.05ms 同步切槽拿快照 + 后台线程串行计算写盘，彻底防连排秒排阻塞与串局。"""
+        """亚毫秒同步切槽拿快照并交由单线程串行队列写盘 防并发竞争与串局"""
         snap = self.take_snapshot(reason)
         if snap is None:
             return False
-        meta_copy = dict(match_meta) if match_meta else None
-        holds_copy = [dict(h) for h in weapon_holds] if weapon_holds else None
-        extra_copy = [dict(e) for e in extra_events] if extra_events else None
-        priors_copy = dict(priors) if priors is not None else None
-
-        def _worker() -> None:
-            try:
-                out_path, payload = self.seal_snapshot(
-                    snap,
-                    hud=hud,
-                    match_meta=meta_copy,
-                    weapon_holds=holds_copy,
-                    extra_events=extra_copy,
-                    inferencer=inferencer,
-                    priors=priors_copy,
-                    ended_at=ended_at,
-                    file_stem=file_stem,
-                )
-                if on_done is not None:
-                    on_done(out_path, payload)
-            except Exception as err:
-                if on_error is not None:
-                    on_error(err)
-
-        th = threading.Thread(target=_worker, name="replay-seal", daemon=True)
-        with self._lock:
-            self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
-            self._bg_threads.append(th)
-        th.start()
+        hud_frozen = _FrozenHudSnapshot(hud) if hud is not None else None
+        job = {
+            "snap": snap,
+            "hud": hud_frozen,
+            "match_meta": dict(match_meta) if match_meta else None,
+            "weapon_holds": [dict(h) for h in weapon_holds] if weapon_holds else None,
+            "extra_events": [dict(e) for e in extra_events] if extra_events else None,
+            "inferencer": inferencer,
+            "priors": dict(priors) if priors is not None else None,
+            "ended_at": ended_at,
+            "file_stem": file_stem,
+            "on_done": on_done,
+            "on_error": on_error,
+        }
+        with self._seal_queue_lock:
+            self._seal_queue.append(job)
+            self._seal_idle_event.clear()
+            if self._seal_worker is None or not self._seal_worker.is_alive():
+                th = threading.Thread(target=self._run_seal_worker, name="replay-seal", daemon=True)
+                self._seal_worker = th
+                th.start()
         return True
 
     def wait_pending(self, timeout: float = 5.0) -> bool:
-        """收尾阶段在总超时预算内等待后台封存线程落盘完成 并返回是否全部结束"""
-        deadline = time.monotonic() + max(0.1, float(timeout))
-        while True:
-            with self._lock:
-                self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
-                threads = list(self._bg_threads)
-            if not threads:
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return False
-            for th in threads:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    break
-                if th.is_alive():
-                    th.join(timeout=remaining)
+        """收尾阶段在总超时预算内等待后台封存队列落盘完成 并返回是否全部结束"""
+        return self._seal_idle_event.wait(timeout=max(0.1, float(timeout)))

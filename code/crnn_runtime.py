@@ -146,8 +146,14 @@ def parse_clock_seconds(text: str | None) -> int | None:
     return mm * 60 + ss
 
 
+_PRIORS_CACHE_LOCK = threading.Lock()
+_PRIORS_CACHE_KEY: tuple[str, int, int] | None = None
+_PRIORS_CACHE_VAL: dict[str, Any] = {}
+
+
 def read_game_priors(profile_path: Path | None = None) -> dict[str, Any]:
     """安全只读 Apex profile.cfg 提取小地图旋转与色盲模式先验 不写盘不碰进程。"""
+    global _PRIORS_CACHE_KEY, _PRIORS_CACHE_VAL
     target = profile_path
     if target is None:
         try:
@@ -155,6 +161,15 @@ def read_game_priors(profile_path: Path | None = None) -> dict[str, Any]:
         except Exception:
             return {}
     if not target or not target.is_file():
+        return {}
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = target.stat()
+        cache_key = (os.path.normcase(str(target)), int(st.st_mtime_ns), int(st.st_size))
+        with _PRIORS_CACHE_LOCK:
+            if _PRIORS_CACHE_KEY == cache_key:
+                return dict(_PRIORS_CACHE_VAL)
+    except OSError:
         return {}
     try:
         cfg = ConfigFile.read(target, limit=1024 * 1024)
@@ -172,6 +187,10 @@ def read_game_priors(profile_path: Path | None = None) -> dict[str, Any]:
     rot = values.get("hud_setting_minimaprotate")
     if rot in ("0", "1"):
         out["minimap_rotate"] = rot == "1"
+    if cache_key is not None:
+        with _PRIORS_CACHE_LOCK:
+            _PRIORS_CACHE_KEY = cache_key
+            _PRIORS_CACHE_VAL = dict(out)
     return out
 
 
@@ -305,7 +324,7 @@ def _bg_color_dist_plane(bgr: np.ndarray) -> np.ndarray:
     bg = np.median(border, axis=0).astype(np.float32)
     diff = bgr.astype(np.float32) - bg
     dist = np.sqrt(np.mean(diff * diff, axis=2))
-    return np.clip(dist, 0.0, 255.0).astype(np.float32)
+    return np.clip(dist, 0.0, 255.0).astype(np.float32, copy=False)
 
 
 def _pca_1d_plane(bgr: np.ndarray, fast: bool = True) -> np.ndarray:
@@ -332,8 +351,8 @@ def _pca_1d_plane(bgr: np.ndarray, fast: bool = True) -> np.ndarray:
     if p_max - p_min < 1e-6:
         return np.zeros((h, w), dtype=np.float32)
     if fast:
-        return np.clip((proj - p_min) * PCA_RMS_SCALE, 0.0, 255.0).astype(np.float32)
-    return ((proj - p_min) / (p_max - p_min) * 255.0).astype(np.float32)
+        return np.clip((proj - p_min) * PCA_RMS_SCALE, 0.0, 255.0).astype(np.float32, copy=False)
+    return ((proj - p_min) / (p_max - p_min) * 255.0).astype(np.float32, copy=False)
 
 
 def _fast_u8_quantile_norm(plane: np.ndarray, min_span: float = BG_DIST_MIN_SPAN) -> np.ndarray:
@@ -344,7 +363,7 @@ def _fast_u8_quantile_norm(plane: np.ndarray, min_span: float = BG_DIST_MIN_SPAN
     lo = int(np.searchsorted(cdf, max(1, int(n * 0.02))))
     hi = int(np.searchsorted(cdf, max(1, int(n * 0.98))))
     denom = max(float(hi - lo), float(min_span))
-    return np.clip((u8.astype(np.float32) - float(lo)) * (1.0 / denom), 0.0, 1.0).astype(np.float32)
+    return np.clip((u8.astype(np.float32) - float(lo)) * (1.0 / denom), 0.0, 1.0).astype(np.float32, copy=False)
 
 
 def crop_bgr_to_tensor(
@@ -401,9 +420,9 @@ def crop_bgr_to_tensor(
                 small = cv2.copyMakeBorder(small, 0, 0, 0, width - new_w, cv2.BORDER_REPLICATE)
             x = small.astype(np.float32) / 255.0
             lo, hi = np.percentile(x, 2), np.percentile(x, 98)
-            normalized = np.clip((x - lo) / max(float(hi - lo), 0.1), 0.0, 1.0).astype(np.float32)
+            normalized = np.clip((x - lo) / max(float(hi - lo), 0.1), 0.0, 1.0).astype(np.float32, copy=False)
         prepared.append(normalized)
-    return np.stack(prepared, axis=0).astype(np.float32)
+    return np.stack(prepared, axis=0).astype(np.float32, copy=False)
 
 
 @dataclass(frozen=True)
@@ -649,6 +668,8 @@ class CrnnInferencer:
             opts.intra_op_num_threads = int(threads)
             opts.inter_op_num_threads = 1
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            opts.enable_cpu_mem_arena = False
+            opts.enable_mem_pattern = False
             # 此处有意为之 读入内存字节规避 Windows 中文路径 ORT 初始化失败
             self.session = ort.InferenceSession(raw, sess_options=opts, providers=["CPUExecutionProvider"])
             self.input_name = self.session.get_inputs()[0].name
@@ -708,7 +729,7 @@ class CrnnInferencer:
             )
             for crop in crops_bgr
         ]
-        batch = np.stack(tensors, axis=0).astype(np.float32)
+        batch = np.stack(tensors, axis=0).astype(np.float32, copy=False)
         with self._lock:
             if self.backend == "ort":
                 assert self.session is not None
@@ -784,12 +805,25 @@ def set_preferred_crnn_backend(backend: str | None) -> None:
     """设置共享识别器默认推理后端"""
     global _PREFERRED_BACKEND
     if backend is None:
-        _PREFERRED_BACKEND = None
-        return
-    norm = str(backend).strip().lower()
-    if norm not in ("auto", "cv2", "ort"):
-        raise ValueError(f"Unsupported backend={backend!r}")
-    _PREFERRED_BACKEND = norm
+        new_norm = None
+    else:
+        new_norm = str(backend).strip().lower()
+        if new_norm not in ("auto", "cv2", "ort"):
+            raise ValueError(f"Unsupported backend={backend!r}")
+    with _SHARED_INF_LOCK:
+        prev = _PREFERRED_BACKEND
+        _PREFERRED_BACKEND = new_norm
+        # 切换首选后端时释放不匹配的缓存会话 避免双后端同时常驻
+        if prev != new_norm:
+            target = "cv2" if new_norm == "auto" else new_norm
+            if target is not None:
+                stale_keys = [
+                    k for k, inst in _SHARED_INF_CACHE.items()
+                    if inst is not None and str(getattr(inst, "backend", "") or "").strip().lower() != target
+                ]
+                for k in stale_keys:
+                    del _SHARED_INF_CACHE[k]
+                    _SHARED_INF_CB.pop(k, None)
 
 
 def set_policy_crnn_mode(mode: str | None) -> None:
@@ -821,6 +855,7 @@ def main_crnn_mode() -> str:
 
 _SHARED_INF_LOCK = threading.Lock()
 _SHARED_INF_CACHE: dict[Any, CrnnInferencer | None] = {}
+_SHARED_INF_CB: dict[Any, str | None] = {}
 
 
 def get_shared_crnn_inferencer(
@@ -834,12 +869,34 @@ def get_shared_crnn_inferencer(
         norm_dir = os.path.normcase(str(Path(model_dir).expanduser().resolve()))
     eff_backend = str(backend or _PREFERRED_BACKEND or "auto").strip().lower()
     key = (norm_dir, eff_backend)
-    # 锁内完成查表与初始化 杜绝多线程重复创建识别器
+    # 锁内完成路径核验 查表与初始化 杜绝多线程重复创建或复用旧权重
     with _SHARED_INF_LOCK:
+        cur_cb = read_game_priors().get("colorblind_mode")
         if key in _SHARED_INF_CACHE:
-            return _SHARED_INF_CACHE[key]
-        inst = load_hot_inferencer(model_dir=model_dir, backend=eff_backend, threads=1)
+            cached = _SHARED_INF_CACHE[key]
+            target_path = resolve_model_path(model_dir, colorblind_mode=cur_cb)
+            if cached is None:
+                if target_path is None:
+                    return None
+            else:
+                cached_path = getattr(cached, "model_path", None)
+                if cached_path is None:
+                    return cached
+                if (
+                    target_path is not None
+                    and os.path.normcase(str(cached_path)) == os.path.normcase(str(target_path.expanduser().resolve()))
+                ):
+                    return cached
+            del _SHARED_INF_CACHE[key]
+            _SHARED_INF_CB.pop(key, None)
+        inst = load_hot_inferencer(
+            model_dir=model_dir,
+            colorblind_mode=cur_cb,
+            backend=eff_backend,
+            threads=1,
+        )
         _SHARED_INF_CACHE[key] = inst
+        _SHARED_INF_CB[key] = cur_cb
         return inst
 
 
@@ -866,6 +923,7 @@ def reset_shared_crnn_inferencer(*, reset_count: bool = False) -> None:
     global _CRNN_LOAD_COUNT
     with _SHARED_INF_LOCK:
         _SHARED_INF_CACHE.clear()
+        _SHARED_INF_CB.clear()
     if reset_count:
         with _CRNN_LOAD_LOCK:
             _CRNN_LOAD_COUNT = 0
@@ -1208,15 +1266,20 @@ def _match_template_guarded(
     search: np.ndarray,
     template: np.ndarray,
     min_std: float = _MIN_PATCH_STD,
+    *,
+    precomputed_integral: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[float, tuple[int, int]]:
     """带积分图局部方差门控的模板匹配 拦截纯黑或纯色区域虚假高分"""
     th, tw = template.shape[:2]
     if th > search.shape[0] or tw > search.shape[1]:
         return -1.0, (0, 0)
     result = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
-    s64 = search.astype(np.float64)
-    ii = cv2.integral(s64)
-    ii2 = cv2.integral(s64 * s64)
+    if precomputed_integral is not None:
+        ii, ii2 = precomputed_integral
+    else:
+        s64 = search.astype(np.float64)
+        ii = cv2.integral(s64)
+        ii2 = cv2.integral(s64 * s64)
     h_out, w_out = result.shape
     area = float(th * tw)
     win_sum = (
@@ -1288,16 +1351,29 @@ class CanonicalHudCropper:
             mags.append(cv2.magnitude(dx, dy))
         return np.maximum(np.maximum(mags[0], mags[1]), mags[2])
 
-    def _match_roi_templates(self, name: str, roi: np.ndarray, sx1: int, sy1: int) -> tuple[float, tuple[int, int]]:
+    def _match_roi_templates(
+        self,
+        name: str,
+        roi: np.ndarray,
+        sx1: int,
+        sy1: int,
+        *,
+        precomputed_integral: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[float, tuple[int, int]]:
         best_score = -1.0
         best_xy = (sx1, sy1)
-        for tpl in self._templates.get(name, ()):
-            th, tw = tpl.shape[:2]
-            if roi.shape[0] < th or roi.shape[1] < tw:
-                continue
-            if float(tpl.std()) < 1e-6:
-                continue
-            max_val, max_loc = _match_template_guarded(roi, tpl)
+        templates = [
+            tpl for tpl in self._templates.get(name, ())
+            if roi.shape[0] >= tpl.shape[0] and roi.shape[1] >= tpl.shape[1] and float(tpl.std()) >= 1e-6
+        ]
+        if not templates:
+            return best_score, best_xy
+        integral_pair = precomputed_integral
+        if integral_pair is None and len(templates) >= 2:
+            r64 = roi.astype(np.float64)
+            integral_pair = (cv2.integral(r64), cv2.integral(r64 * r64))
+        for tpl in templates:
+            max_val, max_loc = _match_template_guarded(roi, tpl, precomputed_integral=integral_pair)
             if max_val > best_score:
                 best_score = float(max_val)
                 best_xy = (sx1 + int(max_loc[0]), sy1 + int(max_loc[1]))
@@ -1309,6 +1385,10 @@ class CanonicalHudCropper:
         canonical_bgr: np.ndarray | None = None,
     ) -> dict[str, tuple[int, int, float]]:
         canvas_h, canvas_w = feat.shape[:2]
+        # 整张规范画布预计算一次积分图 供各锚点搜索框切片复用
+        f64 = feat.astype(np.float64)
+        feat_ii = cv2.integral(f64)
+        feat_ii2 = cv2.integral(f64 * f64)
         standard_hud = canvas_w >= 400 and "player" in self._anchor_map
         priority_names = ("player", "rp", "damage")
         ordered: list[dict[str, Any]] = [
@@ -1340,7 +1420,13 @@ class CanonicalHudCropper:
             sx2 = max(sx1 + 1, min(sx2, canvas_w))
             sy2 = max(sy1 + 1, min(sy2, canvas_h))
             roi = feat[sy1:sy2, sx1:sx2]
-            best_score, best_xy = self._match_roi_templates(name, roi, sx1, sy1)
+            roi_integral = (
+                feat_ii[sy1 : sy2 + 1, sx1 : sx2 + 1],
+                feat_ii2[sy1 : sy2 + 1, sx1 : sx2 + 1],
+            )
+            best_score, best_xy = self._match_roi_templates(
+                name, roi, sx1, sy1, precomputed_integral=roi_integral
+            )
             # 排位分灰度匹配偏弱时对小框启用三通道色差梯度兜底 防止红粉字压蓝底消隐
             if (
                 name == "rp"
@@ -1479,11 +1565,10 @@ def get_canonical_hud_cropper() -> CanonicalHudCropper | None:
     with _CROPPER_LOCK:
         if _CROPPER_CACHE is not False:
             return _CROPPER_CACHE if isinstance(_CROPPER_CACHE, CanonicalHudCropper) else None
-    try:
-        inst: CanonicalHudCropper | None = CanonicalHudCropper()
-    except Exception:
-        inst = None
-    with _CROPPER_LOCK:
+        try:
+            inst: CanonicalHudCropper | None = CanonicalHudCropper()
+        except Exception:
+            inst = None
         _CROPPER_CACHE = inst
-    return inst
+        return inst
 

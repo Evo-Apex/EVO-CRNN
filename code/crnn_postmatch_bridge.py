@@ -173,7 +173,7 @@ def read_summary_via_crnn(
                        "score": float(dec.confidence), "ms": per_ms, "status": "ok"}
                 partial_results[name] = out
                 if memo is not None:
-                    memo[f"_crnn_sum_{name}"] = (piece, out)
+                    memo[f"_crnn_sum_{name}"] = (piece.copy() if piece is not None else None, out)
                     if name == "placement":
                         memo["_crnn_no_prefix"] = 0
     return partial_results, fallback_fields

@@ -1540,6 +1540,7 @@ def build_replay_payload(
     death_diagnosis: list[dict[str, Any]] | None = None,
     spectate_tracks: list[dict[str, Any]] | None = None,
     pregame_phases: dict[str, Any] | None = None,
+    defer_normalize: bool = False,
 ) -> dict[str, Any]:
     """将原始离散解码帧统一过单调棘轮、交火分段、缩圈滤波并封装成 v3.1 .replay.json。"""
     tracker = DamageStreamTracker()
@@ -1776,7 +1777,7 @@ def build_replay_payload(
     max_fight_dmg = max((int(f["total_damage"]) for f in fights), default=0)
     duration = round(max([last_t, *(float(s.get("t_end") or 0.0) for s in segments)], default=0.0), 3)
 
-    return normalize_replay_payload({
+    payload = {
         "schema_version": SCHEMA_VERSION,
         "analysis_revision": ANALYSIS_REVISION,
         "sealed": True,
@@ -1807,7 +1808,10 @@ def build_replay_payload(
         "death_diagnosis": list(death_diagnosis or []),
         "spectate_tracks": list(spectate_tracks or []),
         "pregame_phases": pregame_phases,
-    })
+    }
+    if defer_normalize:
+        return payload
+    return normalize_replay_payload(payload)
 
 
 def compute_duo_synergy(

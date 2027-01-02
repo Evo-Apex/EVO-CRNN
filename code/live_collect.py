@@ -1835,6 +1835,13 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
     replay_buf = match_replay_buffer.SealedMatchBuffer()
     replay_buf_holder[0] = replay_buf
     replay_sealed_for_round = False
+    # 启动阶段预热复盘动态模块 避免首帧局内采样卡顿
+    try:
+        import replay_crops as _replay_crops
+        _replay_crops.try_load_map_register()
+        _replay_crops.try_load_micro_hud()
+    except Exception:
+        pass
 
     def _seal_replay_if_ready(reason):
         nonlocal replay_sealed_for_round
@@ -2241,12 +2248,17 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
                     squad_out_pending = False
                 else:
                     detecting_screen = True
+                    was_eng_loaded = bool(getattr(engine, "loaded", False))
                     try:
                         screen, have_screen, reused = classify(
                             feed, have_screen, last_screen, detector.detect, frame,
                             context=context, last_context=screen_key)
                     finally:
                         detecting_screen = False
+                    # 局内误触模板唤醒识别引擎时立即卸载 避免长期驻留内存
+                    if (in_match.active and screen is None and not was_eng_loaded
+                            and bool(getattr(engine, "loaded", False)) and hasattr(engine, "unload")):
+                        engine.unload()
                     if not reused:
                         screen_key = (detector.lang, detector.locked, detector.choice, environment, roi_rev)
                     if (screen == "squad_out" and in_match.active
@@ -2395,6 +2407,7 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
                             spectating=bool(in_match.spectator_view or (view and view[1])),
                             game_ratio=game_ratio,
                             bars=bars,
+                            top_snip=in_match.last_top_snip,
                         )
                 except Exception as err:
                     EVO_LOGW("live_collect", f"赛后复盘：局内轻量采样异常已跳过（{err}）")

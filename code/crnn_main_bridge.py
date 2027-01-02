@@ -333,7 +333,7 @@ def read_top_via_crnn(
 
     if batch_crops:
         t0 = time.perf_counter()
-        decs = inferencer.infer_crops(batch_crops, fields=batch_fields, width=96)
+        decs = inferencer.infer_crops(batch_crops, fields=batch_fields, width="auto")
         diag.note_attempt(len(batch_crops))
         diag.note_infer_ms((time.perf_counter() - t0) * 1000.0)
         if len(decs) != len(batch_crops):

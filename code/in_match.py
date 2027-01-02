@@ -77,6 +77,7 @@ class InMatchWatcher:
         self.skip_highlight_frame = False  # 采集循环逐帧设置，跳过缓存帧、黑帧和未确认的结束画面
         self.saw_game = False  # 这一张上认出了自己的界面或观战（记录程序看"很久没看到游戏"用，见 live_collect.NoGameWatch）
         self.active = False  # 正在对局中：截图加快
+        self.last_top_snip = None
         self._reset(saw_start=False)
 
     def _reset(self, saw_start):
@@ -128,6 +129,7 @@ class InMatchWatcher:
     def update(self, screen, frame, now, *, player_view=None):
         """复用同帧的（本人传奇，观战标签）。None 表示还没查，(None, False) 表示都没认出。"""
         self.saw_game = False
+        self.last_top_snip = None
         if screen == "match_start":
             self._pending_state, self._pending_frames, self._recover_frames = None, 0, 0
             # 新的一局：上一局已经交完；或者手上的数据不是这一局的（靶场里的、自己已经成盒、看到自己的界面已经很久）。
@@ -283,6 +285,7 @@ class InMatchWatcher:
         if self.post.player_name is None and len(self.own_names) < self.max_names:
             self.own_names.append(self.hud.own_name_snip(frame, self.name_place["roi"], self.name_place.get("anchor")))
         snip = self.hud.top_snip(frame)
+        self.last_top_snip = snip
         if self.hud.changed(snip, self.tops[-1] if self.tops else None):
             self.tops.append(snip)
             if self.save is not None and self.keep_all():
@@ -290,6 +293,7 @@ class InMatchWatcher:
 
     def stop(self, now):
         """停止记录时：还有没交的数据就交上去（还没结束的，PostMatch 会标"没看到结算画面"）。"""
+        self.last_top_snip = None
         if self.pending:
             self._end(now, "stop")
         self._hand_over(now)
@@ -472,6 +476,7 @@ class InMatchWatcher:
     def _hand_over(self, now):
         """读存下来的右上角、名字，交给 PostMatch（回到大厅、下一局开局、认出了新的一局、停止记录时；
         已经交过、还没结束的不用管）。"""
+        self.last_top_snip = None
         if self.ending is None:
             return
         if self.before_hand_over is not None:
