@@ -625,12 +625,15 @@ class PrimaryAuditRunner:
         try:
             runner = audit_fn if audit_fn is not None else _default_run_audit
             result = runner(job, engine)
+        except Exception as exc:  # noqa: BLE001
+            EVO_LOGW("beta_telemetry", f"暗审执行异常已跳过 {exc}")
+            result = None
         finally:
             job["frame"] = None
             unload = getattr(engine, "unload", None)
             if callable(unload):
                 unload()
-        if callable(on_complete):
+        if result is not None and callable(on_complete):
             try:
                 on_complete(result)
             except Exception as exc:  # noqa: BLE001

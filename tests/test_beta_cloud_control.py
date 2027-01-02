@@ -806,6 +806,7 @@ class TestCanaryWeightsAndFastDebug(unittest.TestCase):
             sha = hashlib.sha256(onnx_bytes).hexdigest()
             msha = hashlib.sha256(meta_bytes).hexdigest()
             (ota_dir / "canary.onnx").write_bytes(onnx_bytes)
+            (ota_dir / "canary.onnx.meta.json").write_bytes(meta_bytes)
             (ota_dir / "ota_active.json").write_text(
                 json.dumps({"crnn": {"id": "v2.4-canary", "filename": "canary.onnx", "sha256": sha, "meta_sha256": msha}}),
                 encoding="utf-8",
@@ -945,6 +946,121 @@ class TestCanaryWeightsAndFastDebug(unittest.TestCase):
             self.assertEqual(ov["weights"]["crnn"]["id"], "v2.4-canary")
             self.assertEqual(ov["weights"]["crnn"]["sha256"], hashlib.sha256(b"canary-onnx-data").hexdigest())
             self.assertEqual(ov["weights"]["dart160"], "bundled")
+
+    def test_p1_hardening_guards(self):
+        """校验暗审异常兜底 热更元文件双检 不可变命名及并发索引保留"""
+        import beta_telemetry
+        import storage
+
+        # 暗审执行抛错时返回 None 且照常卸载引擎释放缓存帧
+        unloaded = []
+        completed = []
+
+        class _FakeEngine:
+            def unload(self):
+                unloaded.append(True)
+
+        runner = beta_telemetry.PrimaryAuditRunner(idle_seconds=0.0, clock=lambda: 10.0)
+        runner.stage(
+            {"dummy": 1},
+            cfg={},
+            crnn_results={},
+            match_seq=1,
+            on_complete=lambda r: completed.append(r),
+            clock=lambda: 0.0,
+        )
+
+        def _boom(_job, _eng):
+            raise RuntimeError("boom")
+
+        res = runner.maybe_run(in_match_active=False, engine=_FakeEngine(), clock=lambda: 10.0, audit_fn=_boom)
+        self.assertIsNone(res)
+        self.assertEqual(unloaded, [True])
+        self.assertEqual(completed, [])
+        self.assertFalse(runner.has_staged)
+
+        # 热更权重使用哈希不可变文件名 并强制校验元文件存在与摘要一致
+        with tempfile.TemporaryDirectory() as tmp:
+            ota_dir = Path(tmp) / "ota"
+            onnx_bytes = b"hardening-onnx-v1"
+            meta_bytes = json.dumps({"release_version": "v2.5"}).encode("utf-8")
+            sha = hashlib.sha256(onnx_bytes).hexdigest()
+            msha = hashlib.sha256(meta_bytes).hexdigest()
+            base_url = "https://evo-beta.akare.space/beta/0.9.0b3/weights/"
+            url_map = {
+                base_url + "crnn.onnx": onnx_bytes,
+                base_url + "crnn.onnx.meta.json": meta_bytes,
+            }
+
+            class _Resp:
+                def __init__(self, data: bytes):
+                    self._data = data
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def read(self, n=-1):
+                    return self._data if n < 0 else self._data[:n]
+
+            def _opener(req, timeout=0):
+                # 模拟下载期间另一进程先写入 dart160 索引
+                idx = ota_dir / beta_ota.ACTIVE_INDEX_NAME
+                if req.full_url.endswith(".meta.json"):
+                    ota_dir.mkdir(parents=True, exist_ok=True)
+                    idx.write_text(
+                        json.dumps({"dart160": {"id": "v2", "filename": "dart_keep.onnx", "sha256": "a" * 64, "meta_sha256": "b" * 64}}),
+                        encoding="utf-8",
+                    )
+                return _Resp(url_map[req.full_url])
+
+            spec = {
+                "crnn": {
+                    "id": "v2.5",
+                    "url": base_url + "crnn.onnx",
+                    "meta_url": base_url + "crnn.onnx.meta.json",
+                    "sha256": sha,
+                    "meta_sha256": msha,
+                }
+            }
+            with mock.patch.object(beta_gate_config, "BETA_GATE_ENABLED", True):
+                updated = beta_ota.sync_signed_weights(
+                    spec,
+                    in_match_active=False,
+                    ota_dir=ota_dir,
+                    opener=_opener,
+                    dry_run_fn=lambda *_a: True,
+                )
+                self.assertIn("crnn", updated)
+                self.assertIn(sha[:12], updated["crnn"].name)
+                active_doc = json.loads((ota_dir / beta_ota.ACTIVE_INDEX_NAME).read_text(encoding="utf-8"))
+                self.assertIn("dart160", active_doc)
+                self.assertIn("crnn", active_doc)
+                self.assertEqual(beta_ota.active_weight_path("crnn", ota_dir=ota_dir), updated["crnn"])
+
+                # 篡改或删除元文件均立即拒绝加载
+                meta_file = ota_dir / f"{updated['crnn'].name}.meta.json"
+                meta_file.write_bytes(b"{}")
+                self.assertIsNone(beta_ota.active_weight_path("crnn", ota_dir=ota_dir))
+                meta_file.unlink()
+                self.assertIsNone(beta_ota.active_weight_path("crnn", ota_dir=ota_dir))
+
+        # 十二版旧库升级到当前版本前自动留下旧版备份文件
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "evo.db"
+            conn = storage.connect(db_path)
+            conn.execute("PRAGMA user_version = 12")
+            conn.commit()
+            conn.close()
+            storage.invalidate_schema_cache(db_path)
+            conn2 = storage.connect(db_path)
+            try:
+                self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], storage.SCHEMA_VERSION)
+            finally:
+                conn2.close()
+            self.assertTrue((Path(tmp) / "evo.db.bak-v12").is_file())
 
 
 if __name__ == "__main__":

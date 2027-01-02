@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Any, Sequence
 
 import cv2
@@ -20,13 +21,15 @@ DEFAULT_CALIB_PATH = CONFIG_DIR / "crnn_hud" / "map_calibration.json"
 FULLMAP_CROP_SIZE = 512
 _ATLAS_PYR_CACHE: OrderedDict[tuple[str, int], "MapAtlasPyramid"] = OrderedDict()
 _ATLAS_PYR_CACHE_MAX = 1
+_ATLAS_PYR_LOCK = threading.Lock()
 
 
 def clear_atlas_pyramid_cache() -> int:
     """清空底图多尺度金字塔进程缓存并返回释放条目数"""
-    count = len(_ATLAS_PYR_CACHE)
-    _ATLAS_PYR_CACHE.clear()
-    return count
+    with _ATLAS_PYR_LOCK:
+        count = len(_ATLAS_PYR_CACHE)
+        _ATLAS_PYR_CACHE.clear()
+        return count
 
 
 def _to_sobel_mag_f32(img: np.ndarray) -> np.ndarray:
@@ -227,9 +230,12 @@ class MapAtlasPyramid:
                 cache_key = (str(fp.resolve()), int(st.st_mtime_ns))
             except OSError:
                 cache_key = None
-            if cache_key is not None and cache_key in _ATLAS_PYR_CACHE:
-                _ATLAS_PYR_CACHE.move_to_end(cache_key)
-                return _ATLAS_PYR_CACHE[cache_key]
+            if cache_key is not None:
+                with _ATLAS_PYR_LOCK:
+                    cached = _ATLAS_PYR_CACHE.get(cache_key)
+                    if cached is not None:
+                        _ATLAS_PYR_CACHE.move_to_end(cache_key)
+                        return cached
             # 走字节解码读取底图 兼容 Windows 中文目录路径
             try:
                 raw_buf = fp.read_bytes()
@@ -273,9 +279,11 @@ class MapAtlasPyramid:
             gray_1024=gray_1024,
         )
         if use_cache and cache_key is not None:
-            _ATLAS_PYR_CACHE[cache_key] = pyr
-            while len(_ATLAS_PYR_CACHE) > _ATLAS_PYR_CACHE_MAX:
-                _ATLAS_PYR_CACHE.popitem(last=False)
+            with _ATLAS_PYR_LOCK:
+                _ATLAS_PYR_CACHE[cache_key] = pyr
+                _ATLAS_PYR_CACHE.move_to_end(cache_key)
+                while len(_ATLAS_PYR_CACHE) > _ATLAS_PYR_CACHE_MAX:
+                    _ATLAS_PYR_CACHE.popitem(last=False)
         return pyr
 
 

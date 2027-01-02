@@ -7,7 +7,9 @@ import math
 import os
 import re
 import threading
+import time
 import urllib.parse
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -194,10 +196,17 @@ def _empty_state(tester_id: str) -> dict:
 def _save_json_atomic(path: Path, data: dict) -> None:
     """原子写入 JSON 状态文件"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        for idx in range(4):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if idx + 1 >= 4:
+                    raise
+                time.sleep(0.02)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)

@@ -1675,11 +1675,26 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
     # clock 用 lambda 包一层：测试时会把本文件的 time 换成假时钟
     engine = LazyEngine(SMALL_CROP_PARAMS, MODEL_IDLE_SECONDS, clock=lambda: time.monotonic())
     usage.engine = engine
-    beta_sess = beta_session.BetaCollectSession(db_path=db_path)
+    try:
+        beta_sess = beta_session.BetaCollectSession(db_path=db_path)
+    except Exception as err:  # noqa: BLE001
+        beta_sess = None
+        EVO_LOGW("live_collect", f"内测会话初始化失败已降级跳过 {err}")
+
+    def _beta_call(what, method, *args, **kwargs):
+        if beta_sess is None:
+            return None
+        try:
+            return getattr(beta_sess, method)(*args, **kwargs)
+        except Exception as err:  # noqa: BLE001
+            EVO_LOGW("live_collect", f"内测会话{what}异常已跳过 {err}")
+            return None
 
     def _on_meter_commit(record, _match_id):
         cur_mode = post.info.get("mode") or (summary.last_saved_mode if summary is not None else None)
-        beta_sess.on_match_committed(
+        _beta_call(
+            "对局结算",
+            "on_match_committed",
             record,
             game_mode=cur_mode,
             is_firing_range=cur_mode in ("firing_range", "range"),
@@ -1791,7 +1806,9 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
     summary = SummaryWatcher(engine, load_config("summary.json", lang), conn, post, run_dir, summary_timeout,
                              PlayerNameReader(engine, name_cfg), on_read=cues.summary_read, roi_resolver=roi_resolver,
                              on_roi_fallback=refresh_summary_rois,
-                             on_saved=lambda f, r, c: beta_sess.on_summary_saved(
+                             on_saved=lambda f, r, c: _beta_call(
+                                 "总结页暂存",
+                                 "on_summary_saved",
                                  f, r, c, lang=lang, bars=layout.bars(), res=f"{f.shape[1]}x{f.shape[0]}"))
     summary.on_roi_suspended = live_cal.on_profile_suspended
 
@@ -1836,8 +1853,10 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
                 "map": post.info.get("map"),
                 "legend": in_match.legend,
             }
+            sealed_seq = getattr(beta_sess, "match_seq", None) if beta_sess is not None else None
+
             def _on_replay_done(out_path, payload):
-                beta_sess.on_replay_sealed(payload)
+                _beta_call("复盘封存", "on_replay_sealed", payload, match_seq=sealed_seq)
                 EVO_LOGI(
                     "live_collect",
                     f"赛后复盘：已封存上一局 {out_path.name}（交火 {(payload.get('summary') or {}).get('fights_count', 0)} 波 / "
@@ -2003,7 +2022,9 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
         lobby.reader.cfg = load_config("lobby.json", lang)
 
     target_kind = "OBS 游戏源" if camera.method == "obs" else ("游戏窗口" if camera.method == "wgc" else "屏幕")
-    beta_sess.emit_init(
+    _beta_call(
+        "启动指纹",
+        "emit_init",
         res_wh=(camera.width, camera.height),
         aspect=layout.game_aspect(),
         bars=layout.bars(),
@@ -2467,13 +2488,13 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
             engine.release_if_idle()
             now_in_match = bool(in_match.active)
             if now_in_match and not was_in_match:
-                beta_sess.on_match_start(engine=engine, mem_mb=memory_mb()[0])
+                _beta_call("开局回调", "on_match_start", engine=engine, mem_mb=memory_mb()[0])
                 next_mem_sample = tick + 10.0
             elif now_in_match and tick >= next_mem_sample:
-                beta_sess.on_in_match_sample(memory_mb()[0])
+                _beta_call("局内内存采样", "on_in_match_sample", memory_mb()[0])
                 next_mem_sample = tick + 10.0
             was_in_match = now_in_match
-            beta_sess.on_idle_tick(in_match_active=now_in_match, engine=engine, mem_now_fn=lambda: memory_mb()[0])
+            _beta_call("空闲节拍", "on_idle_tick", in_match_active=now_in_match, engine=engine, mem_now_fn=lambda: memory_mb()[0])
             slow.lap("状态与收尾")
             meter.tick(in_match.active, saved, match_id=latest_match_id)
             usage.tick(frames, in_match.active, feed.stale, camera.label, feed.black, slow=slow, kind=kind)
@@ -2524,10 +2545,14 @@ def collect(db_path=None, interval=1.0, fast=0.3, summary_timeout=10.0, match_in
         step("放掉留着的对局截图", live_cal.discard_hud_frames)
         if recording is not None:
             recording_step("停录像、拼 MP4", recording.close, closing=True)  # 强杀时先保战绩
-        step("等待赛后复盘后台封存", lambda: replay_buf.wait_pending(5.0))
+        def _wait_replay_pending():
+            if replay_buf.wait_pending(12.0) is False:
+                EVO_LOGW("live_collect", "赛后复盘后台封存超时 退出时可能未完成最后一局落盘")
+
+        step("等待赛后复盘后台封存", _wait_replay_pending)
         step("清空未结束复盘缓存", replay_buf.discard)
         step("收占用统计", lambda: meter.finish(total(), match_id=latest_match_id))
-        step("收内测会话", beta_sess.stop)
+        step("收内测会话", lambda: _beta_call("停止", "stop"))
         step("收游戏画面比例", aspect.reset)
         step("收赛季", partial(seasons.stop, now))
         step("收速度", speed.stop)

@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable, Sequence
+import uuid
 
 from paths import DATA_DIR
 
@@ -213,14 +215,34 @@ def replay_path_for_video(video_path: str | Path, *, prefer_gz: bool = True) -> 
     return gz_p if prefer_gz else raw_p
 
 
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """Windows 下遇到短暂占用时重试原子替换"""
+    for attempt in range(4):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= 3:
+                raise
+            time.sleep(0.02)
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
     """原子写入普通紧凑 JSON 文件 防止读到半成品"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(path.name + ".part")
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    part = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.part")
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    part.write_text(data, encoding="utf-8")
-    os.replace(part, path)
-    return path
+    try:
+        part.write_text(data, encoding="utf-8")
+        _replace_with_retry(part, p)
+    except Exception:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return p
 
 
 def atomic_write_replay(
@@ -242,13 +264,20 @@ def atomic_write_replay(
         disk_obj.pop("samples", None)
 
     p.parent.mkdir(parents=True, exist_ok=True)
-    part = p.with_name(p.name + ".part")
+    part = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.part")
     raw_bytes = json.dumps(disk_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if use_gz:
-        part.write_bytes(gzip.compress(raw_bytes, compresslevel=6))
-    else:
-        part.write_bytes(raw_bytes)
-    os.replace(part, p)
+    try:
+        if use_gz:
+            part.write_bytes(gzip.compress(raw_bytes, compresslevel=6))
+        else:
+            part.write_bytes(raw_bytes)
+        _replace_with_retry(part, p)
+    except Exception:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     # 升级写成压缩侧车后清理同名旧未压缩副本 避免双份占位
     if use_gz:

@@ -184,13 +184,39 @@ def _validate_checkin_payload(payload: dict) -> bool:
     return bool(res)
 
 
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 4, delay_s: float = 0.02) -> None:
+    """Windows 短暂占用时重试原子替换"""
+    for idx in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if idx + 1 >= attempts:
+                raise
+            time.sleep(delay_s)
+
+
+def _replace_immutable(src: Path, dst: Path, expected_sha: str) -> None:
+    """安装不可变哈希权重文件 已存在同哈希文件时跳过覆盖"""
+    if dst.is_file() and _file_sha256_cached(dst) == expected_sha:
+        _unlink_quiet(src)
+        return
+    try:
+        _replace_with_retry(src, dst)
+    except PermissionError:
+        if dst.is_file() and _file_sha256_cached(dst) == expected_sha:
+            _unlink_quiet(src)
+            return
+        raise
+
+
 def _save_json_atomic(path: Path, data: dict) -> None:
     """原子写入 JSON 文件"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -299,6 +325,14 @@ def post_checkin(
         return True, None
 
     target_cache = Path(cache_path) if cache_path is not None else beta_pass.REMOTE_CACHE_PATH
+    existing_raw = _read_json_dict(target_cache)
+    if existing_raw is not None:
+        existing_manifest, _ = beta_pass.verify_manifest(existing_raw, pubkey, version, source="cache")
+        if existing_manifest is not None and (existing_manifest.config_rev, existing_manifest.issued_ts) > (
+            manifest.config_rev,
+            manifest.issued_ts,
+        ):
+            return True, None
     try:
         _save_json_atomic(target_cache, manifest.raw)
     except OSError as exc:
@@ -423,12 +457,20 @@ class CheckinScheduler:
 
 
 def _safe_weight_filename(kind: str, url: str, sha256_hex: str) -> str:
-    """从地址提取安全的模型文件名"""
+    """从地址提取带哈希后缀的安全模型文件名"""
+    sha12 = sha256_hex[:12].lower()
+    suffix = f"_{sha12}.onnx"
     parsed = urllib.parse.urlsplit(url)
     name = Path(parsed.path).name
     if _SAFE_NAME_RE.fullmatch(name) and ".." not in name:
-        return name
-    return f"{kind}_{sha256_hex[:12]}.onnx"
+        if name.endswith(suffix) and len(name) <= 100:
+            return name
+        stem = name[:-5][:80].rstrip("._-")
+        if stem:
+            candidate = f"{stem}{suffix}"
+            if _SAFE_NAME_RE.fullmatch(candidate) and ".." not in candidate:
+                return candidate
+    return f"{kind}_{sha12}.onnx"
 
 
 def _read_url_bytes(url: str, max_bytes: int, *, timeout: float = OTA_DOWNLOAD_TIMEOUT_S, opener=None) -> bytes | None:
@@ -520,10 +562,12 @@ def sync_signed_weights(
         spec = weights_policy.get(kind)
         if spec is None or (isinstance(spec, str) and spec.strip().lower() == "bundled"):
             # 显式置空或指定内置时清除对应热更覆盖并回退随包权重
-            if kind in active:
-                active.pop(kind, None)
+            latest = _read_json_dict(index_path) or {}
+            active = latest
+            if kind in latest:
+                latest.pop(kind, None)
                 try:
-                    _save_json_atomic(index_path, active)
+                    _save_json_atomic(index_path, latest)
                 except OSError as exc:
                     EVO_LOGW("beta_ota", f"清除热更权重索引失败 {kind} {exc}")
             continue
@@ -591,16 +635,18 @@ def sync_signed_weights(
                 _unlink_quiet(tmp_onnx)
                 _unlink_quiet(tmp_meta)
                 continue
-            os.replace(tmp_meta, final_meta)
-            os.replace(tmp_onnx, final_onnx)
+            _replace_immutable(tmp_meta, final_meta, meta_sha256)
+            _replace_immutable(tmp_onnx, final_onnx, sha256)
+            latest = _read_json_dict(index_path) or {}
             model_id = _normalize_model_id(spec.get("id") or meta_obj.get("release_version"), default="bundled")
-            active[kind] = {
+            latest[kind] = {
                 "id": model_id,
                 "filename": filename,
                 "sha256": sha256,
                 "meta_sha256": meta_sha256,
             }
-            _save_json_atomic(index_path, active)
+            active = latest
+            _save_json_atomic(index_path, latest)
             updated[kind] = final_onnx
         except Exception as exc:
             _unlink_quiet(tmp_onnx)
@@ -624,14 +670,18 @@ def active_weight_path(kind: str, *, ota_dir: Path | None = None) -> Path | None
         return None
     filename = entry.get("filename")
     expected_sha = entry.get("sha256")
+    expected_meta_sha = entry.get("meta_sha256")
     if not isinstance(filename, str) or not _SAFE_NAME_RE.fullmatch(filename):
         return None
-    if not _is_hex64(expected_sha):
+    if not _is_hex64(expected_sha) or not _is_hex64(expected_meta_sha):
         return None
     path = target_dir / filename
     if not path.is_file():
         return None
     if _file_sha256_cached(path) != expected_sha:
+        return None
+    meta_path = target_dir / f"{filename}.meta.json"
+    if not meta_path.is_file() or _file_sha256_cached(meta_path) != expected_meta_sha:
         return None
     return path
 

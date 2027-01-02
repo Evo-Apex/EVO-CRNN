@@ -992,12 +992,21 @@ class SealedMatchBuffer:
         th.start()
         return True
 
-    def wait_pending(self, timeout: float = 5.0) -> None:
-        """收尾阶段等待后台已切槽的赛后复盘封存线程落盘完成。"""
-        with self._lock:
-            threads = list(self._bg_threads)
-        for th in threads:
-            if th.is_alive():
-                th.join(timeout=max(0.1, float(timeout)))
-        with self._lock:
-            self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+    def wait_pending(self, timeout: float = 5.0) -> bool:
+        """收尾阶段在总超时预算内等待后台封存线程落盘完成 并返回是否全部结束"""
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while True:
+            with self._lock:
+                self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+                threads = list(self._bg_threads)
+            if not threads:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            for th in threads:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                if th.is_alive():
+                    th.join(timeout=remaining)

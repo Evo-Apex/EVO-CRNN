@@ -218,6 +218,7 @@ class BetaCollectSession:
         self._last_flush_ts = 0.0
         self._last_env: dict[str, Any] = {}
         self._last_replay_metrics: dict[str, Any] = {}
+        self._telemetry_threads: list[threading.Thread] = []
         self._last_mem_mb: float | None = None
         self._last_match_ok: bool | None = None
         self._mem_now_fn = None
@@ -299,7 +300,7 @@ class BetaCollectSession:
             self.manifest = manifest
             if self._in_match_active:
                 return
-        self._apply_policy()
+            self._apply_policy()
         self._sync_effective_weights(manifest)
 
     def request_manual_sync(self, *, debounce_s: float = beta_ota.MANUAL_SYNC_DEBOUNCE_S, clock=time.monotonic) -> bool:
@@ -440,11 +441,12 @@ class BetaCollectSession:
             on_complete=self._on_audit_done,
         )
 
-    def on_replay_sealed(self, payload: dict) -> None:
+    def on_replay_sealed(self, payload: dict, *, match_seq: int | None = None) -> None:
         """提取并输出赛后复盘封存总账日志"""
         metrics = dict((payload or {}).get("replay_metrics") or {})
         self._last_replay_metrics = metrics
-        crnn_diagnostics.emit_replay_match({"match_seq": self.match_seq, **metrics})
+        seq = self.match_seq if match_seq is None else int(match_seq)
+        crnn_diagnostics.emit_replay_match({"match_seq": seq, **metrics})
 
     def on_match_committed(
         self,
@@ -515,19 +517,22 @@ class BetaCollectSession:
         else:
             dur_s = 0.0
 
+        replay_metrics = dict(self._last_replay_metrics)
+        self._last_replay_metrics = {}
+
         sent_payload: dict[str, Any] | None = None
         if self._gate_active() and self.manifest is not None and self.trial_mgr is not None:
             crnn_id, crnn_sha8, dart_id, dart_sha8 = _resolve_model_ids()
             replay_dict = {
-                "map_id": self._last_replay_metrics.get("map_id"),
-                "mate_detector": self._last_replay_metrics.get("mate_detector") or (eff.mate_detector if eff else "unknown"),
-                "hue_fallback": bool(self._last_replay_metrics.get("hue_fallback", False)),
-                "hue_reason": self._last_replay_metrics.get("hue_reason"),
-                "seal_s": self._last_replay_metrics.get("seal_s"),
-                "blind_map": self._last_replay_metrics.get("blind_map"),
-                "vo_lock_rate": self._last_replay_metrics.get("vo_lock_rate"),
-                "dart160_cov": self._last_replay_metrics.get("dart160_cov"),
-                "jump_gt80_cnt": self._last_replay_metrics.get("jump_gt80_cnt"),
+                "map_id": replay_metrics.get("map_id"),
+                "mate_detector": replay_metrics.get("mate_detector") or (eff.mate_detector if eff else "unknown"),
+                "hue_fallback": bool(replay_metrics.get("hue_fallback", False)),
+                "hue_reason": replay_metrics.get("hue_reason"),
+                "seal_s": replay_metrics.get("seal_s"),
+                "blind_map": replay_metrics.get("blind_map"),
+                "vo_lock_rate": replay_metrics.get("vo_lock_rate"),
+                "dart160_cov": replay_metrics.get("dart160_cov"),
+                "jump_gt80_cnt": replay_metrics.get("jump_gt80_cnt"),
             }
             payload, errors = beta_telemetry.build_and_validate_telemetry(
                 tester_id=self.tester_id,
@@ -559,13 +564,17 @@ class BetaCollectSession:
                 if in_match_active:
                     beta_telemetry.send_telemetry(payload, in_match_active=True)
                 else:
-                    threading.Thread(
+                    tel_thread = threading.Thread(
                         target=beta_telemetry.send_telemetry,
                         args=(payload,),
                         kwargs={"in_match_active": False},
                         name="evo-beta-telemetry",
                         daemon=True,
-                    ).start()
+                    )
+                    with self._lock:
+                        self._telemetry_threads = [t for t in self._telemetry_threads if t.is_alive()]
+                        self._telemetry_threads.append(tel_thread)
+                    tel_thread.start()
             elif errors:
                 EVO_LOGW("beta_session", f"单局遥测校验未通过 {errors[:2]}")
             self.trial_mgr.record_match_result(
@@ -574,7 +583,8 @@ class BetaCollectSession:
                 is_firing_range=is_firing_range,
                 db_saved=db_saved,
             )
-            self._apply_policy()
+            with self._lock:
+                self._apply_policy()
             if not in_match_active and self._scheduler is not None:
                 self._scheduler.trigger_async("post_match")
 
@@ -611,10 +621,19 @@ class BetaCollectSession:
             self._scheduler.start()
 
     def stop(self) -> None:
-        """退出采集时取消暗审并停止后台签到调度"""
+        """退出采集时取消暗审 停止后台签到调度并等待遥测线程收尾"""
         self.audit_runner.cancel()
         if self._scheduler is not None:
             self._scheduler.stop()
+        with self._lock:
+            threads = [t for t in self._telemetry_threads if t.is_alive()]
+            self._telemetry_threads = []
+        deadline = time.monotonic() + 2.0
+        for t in threads:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            t.join(timeout=rem)
         with _ACTIVE_SESSION_LOCK:
             global _ACTIVE_SESSION
             if _ACTIVE_SESSION is self:

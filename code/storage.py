@@ -290,9 +290,9 @@ def _schema_cache_key(db_path, user_ver, schema_ver):
     return (os.path.normcase(str(resolved)), st.st_ino, st.st_ctime_ns, user_ver, schema_ver)
 
 
-def _backup_before_v12(conn, db_path, version):
-    """旧库升级到 v12 前自动留一份不可逆升级备份（如 evo.db.bak-v10）已有同名备份则保留原件"""
-    if db_path is None or not (0 < version < 12):
+def _backup_before_upgrade(conn, db_path, version):
+    """旧库升级前自动留一份升级前备份 已有同名备份则保留原件"""
+    if db_path is None or not (0 < version < SCHEMA_VERSION):
         return
     target = Path(db_path).with_name(f"{Path(db_path).name}.bak-v{version}")
     if target.exists():
@@ -311,6 +311,11 @@ def _backup_before_v12(conn, db_path, version):
             part.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _backup_before_v12(conn, db_path, version):
+    """兼容旧调用名 统一走升级前自动备份"""
+    _backup_before_upgrade(conn, db_path, version)
 
 
 @contextmanager
@@ -343,8 +348,8 @@ def _upgrade(conn, db_path=None):
     先锁住数据库再看版本号：面板和记录程序同时打开一个旧数据库时，只会升级一次；中途出错就整个撤回。"""
     # 在 BEGIN IMMEDIATE 之前做在线备份，避免 conn 持写锁期间调用 conn.backup() 自死锁
     pre_ver = _version(conn)
-    if 0 < pre_ver < 12:
-        _backup_before_v12(conn, db_path, pre_ver)
+    if 0 < pre_ver < SCHEMA_VERSION:
+        _backup_before_upgrade(conn, db_path, pre_ver)
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = _version(conn)

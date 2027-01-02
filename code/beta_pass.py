@@ -4,8 +4,11 @@ import base64
 import hashlib
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -248,10 +251,17 @@ def _read_json_file(path: Path) -> dict | None:
 def _save_json_atomic(path: Path, data: dict) -> None:
     """原子写入 JSON 缓存文件"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        temp.replace(path)
+        for idx in range(4):
+            try:
+                temp.replace(path)
+                break
+            except PermissionError:
+                if idx + 1 >= 4:
+                    raise
+                time.sleep(0.02)
     except Exception:
         try:
             temp.unlink(missing_ok=True)
@@ -341,10 +351,17 @@ def load_active_manifest(
         return None, best_error
 
     if best_manifest.source == "remote" and (best_local_key is None or best_key >= best_local_key):
-        try:
-            _save_json_atomic(cache, best_manifest.raw)
-        except OSError as exc:
-            EVO_LOGW("beta_pass", f"写入远程内测清单缓存失败 {exc}")
+        disk_newer = False
+        existing_raw = _read_json_file(cache)
+        if existing_raw is not None:
+            existing_manifest, _ = verify_manifest(existing_raw, pubkey, version, source="cache", now=now)
+            if existing_manifest is not None and (existing_manifest.config_rev, existing_manifest.issued_ts) > best_key:
+                disk_newer = True
+        if not disk_newer:
+            try:
+                _save_json_atomic(cache, best_manifest.raw)
+            except OSError as exc:
+                EVO_LOGW("beta_pass", f"写入远程内测清单缓存失败 {exc}")
 
     return best_manifest, "ok"
 
