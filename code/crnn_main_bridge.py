@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 XP_NUMERIC_ROIS: dict[str, tuple[tuple[int, int, int, int], str]] = {
@@ -19,9 +22,16 @@ _TOP_FIELDS = ("squads_left", "rp_delta", "damage", "kills", "assists", "partici
 _KP_ANCHORS = ("skull", "handshake", "participation")
 _INT_RE = re.compile(r"^[+-]?\d+$")
 
-_AB_LOG_INTERVAL_SEC = 5.0
 _AB_LOG_LOCK = threading.Lock()
-_AB_LOG_LAST: dict[tuple[str, str], float] = {}
+_AB_DEDUP: dict[tuple[int, str, str, str, str, str], int] = {}
+_AB_CARRIED_SUPPRESSED: dict[tuple[int, str, str], int] = {}
+_AB_CROPS_ENABLED = True
+
+
+def set_ab_crops_enabled(enabled: bool) -> None:
+    """设置默认是否保存纯数字差异微裁片"""
+    global _AB_CROPS_ENABLED
+    _AB_CROPS_ENABLED = bool(enabled)
 
 
 def is_production_engine(engine: Any) -> bool:
@@ -37,6 +47,13 @@ def is_production_engine(engine: Any) -> bool:
     return lazy_cls is not None and isinstance(engine, lazy_cls)
 
 
+def effective_main_crnn_mode() -> str:
+    """返回主链路原始配置模式"""
+    import crnn_runtime
+
+    return crnn_runtime.main_crnn_mode()
+
+
 def resolve_main_crnn(engine: Any, *, crnn: Any = None) -> tuple[str, Any]:
     """解析主链路模式与共享推理器实例"""
     if crnn is False:
@@ -45,7 +62,9 @@ def resolve_main_crnn(engine: Any, *, crnn: Any = None) -> tuple[str, Any]:
         import crnn_runtime
 
         mode = crnn_runtime.main_crnn_mode()
-        return (mode if mode != "off" else "primary", crnn)
+        if mode == "off":
+            return ("off", None)
+        return ("primary" if mode == "primary_audit" else mode, crnn)
     if not is_production_engine(engine):
         return ("off", None)
     import crnn_runtime
@@ -56,7 +75,43 @@ def resolve_main_crnn(engine: Any, *, crnn: Any = None) -> tuple[str, Any]:
     inf = crnn_runtime.get_shared_crnn_inferencer()
     if inf is None:
         return ("off", None)
-    return (mode, inf)
+    return ("primary" if mode == "primary_audit" else mode, inf)
+
+
+def reset_ab_dedup(match_seq: int | None = None) -> None:
+    """清空差异日志值对去重状态"""
+    with _AB_LOG_LOCK:
+        if match_seq is None:
+            _AB_DEDUP.clear()
+            _AB_CARRIED_SUPPRESSED.clear()
+            return
+        seq = int(match_seq)
+        for key in [k for k in _AB_DEDUP if k[0] == seq]:
+            del _AB_DEDUP[key]
+        for fkey in [k for k in _AB_CARRIED_SUPPRESSED if k[0] == seq]:
+            del _AB_CARRIED_SUPPRESSED[fkey]
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, tuple):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, float):
+        return round(value, 4) if math.isfinite(value) else None
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    return str(value)
+
+
+def _round_prob(value: float | None) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(num, 4) if math.isfinite(num) else None
 
 
 def log_crnn_ab_diff(
@@ -66,26 +121,88 @@ def log_crnn_ab_diff(
     crnn_conf: float | None,
     ocr_val: Any,
     ocr_conf: float | None,
-) -> None:
-    """按作用域与字段五秒节流记录差异日志"""
-    now = time.monotonic()
-    key = (str(scope), str(field))
+    *,
+    kind: str | None = None,
+    valid_prob: float | None = None,
+    reason: str = "",
+    bars: str | None = None,
+    res: str | None = None,
+    lang: str | None = None,
+    match_seq: int | None = None,
+    crop_bgr: Any = None,
+    crop_field: str | None = None,
+    crops_dir: Path | None = None,
+    ab_crops_enabled: bool | None = None,
+) -> bool:
+    """按局内值对去重并以单行紧凑格式记录双向差异"""
+    import crnn_diagnostics
+
+    diag = crnn_diagnostics.current_diagnostics()
+    eff_seq = diag.match_seq if match_seq is None else max(0, int(match_seq))
+    s_scope = str(scope)
+    s_field = str(field)
+    s_reason = str(reason or "")
+    key = (eff_seq, s_scope, s_field, repr(crnn_val), repr(ocr_val), s_reason)
+    field_key = (eff_seq, s_scope, s_field)
     with _AB_LOG_LOCK:
-        prev = _AB_LOG_LAST.get(key)
-        if prev is not None and now - prev < _AB_LOG_INTERVAL_SEC:
-            return
-        _AB_LOG_LAST[key] = now
+        if key in _AB_DEDUP:
+            _AB_DEDUP[key] += 1
+            _AB_CARRIED_SUPPRESSED[field_key] = _AB_DEDUP[key]
+            return False
+        carried = _AB_CARRIED_SUPPRESSED.get(field_key, 0)
+
+    if kind is None:
+        if crnn_val is not None and ocr_val is None:
+            eff_kind = "CRNN_ONLY"
+        elif crnn_val is None and ocr_val is not None:
+            eff_kind = "OCR_ONLY"
+        else:
+            eff_kind = "DIFF_VAL"
+    else:
+        eff_kind = str(kind)
+
+    crop_id: str | None = None
+    eff_crops_enabled = _AB_CROPS_ENABLED if ab_crops_enabled is None else bool(ab_crops_enabled)
+    if crop_bgr is not None and eff_crops_enabled:
+        crop_id = crnn_diagnostics.save_ab_crop(
+            crop_field or s_field,
+            crop_bgr,
+            match_seq=eff_seq,
+            kind=eff_kind,
+            crops_dir=crops_dir,
+            enabled=True,
+        )
+
+    payload = {
+        "kind": eff_kind,
+        "scope": s_scope,
+        "field": s_field,
+        "crnn_val": _json_safe(crnn_val),
+        "crnn_conf": _round_prob(crnn_conf),
+        "valid_prob": _round_prob(valid_prob),
+        "ocr_val": _json_safe(ocr_val),
+        "ocr_conf": _round_prob(ocr_conf),
+        "reason": s_reason,
+        "bars": bars,
+        "res": res,
+        "lang": lang,
+        "match_seq": eff_seq,
+        "suppressed": carried,
+        "crop_id": crop_id,
+    }
     try:
         from evo_log import EVO_LOGI
 
-        c_conf = "-" if crnn_conf is None else f"{crnn_conf:.3f}"
-        o_conf = "-" if ocr_conf is None else f"{ocr_conf:.3f}"
-        EVO_LOGI(
-            "crnn_ab",
-            f"{scope} {field} crnn={crnn_val}({c_conf}) ocr={ocr_val}({o_conf})",
-        )
+        EVO_LOGI("crnn_ab", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     except Exception:
-        pass
+        return False
+
+    with _AB_LOG_LOCK:
+        _AB_DEDUP[key] = 0
+        if _AB_CARRIED_SUPPRESSED.get(field_key) == carried:
+            _AB_CARRIED_SUPPRESSED[field_key] = 0
+    diag.note_ab_diff(eff_kind)
+    return True
 
 
 def _parse_int(text: str | None) -> int | None:
@@ -164,8 +281,14 @@ def read_top_via_crnn(
     hud_inst: Any,
     snip: Any,
     inferencer: Any,
+    *,
+    out_crops: dict[str, Any] | None = None,
+    out_valid_probs: dict[str, float] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], set[str], set[str]] | None:
     """用共享推理器批量读取右上角数字 返回数值 置信度 可见集与回退字段集"""
+    import crnn_diagnostics
+
+    diag = crnn_diagnostics.current_diagnostics()
     top = hud_inst.cfg["top_right"]
     is_custom = bool(getattr(snip, "custom", False))
     if getattr(snip, "custom_roi", False) or getattr(snip, "regions", None):
@@ -209,17 +332,35 @@ def read_top_via_crnn(
                     fallback_fields.add(name)
 
     if batch_crops:
+        t0 = time.perf_counter()
         decs = inferencer.infer_crops(batch_crops, fields=batch_fields, width=96)
-        for name, dec in zip(batch_fields, decs):
-            val = None if dec.rejected else _parse_int(dec.text)
-            lo, hi = _bounds_for_field(top, name)
-            if val is not None and lo <= val <= hi:
-                values[name] = val
-                scores[name] = dec.confidence
-                if name == "rp_delta" and "rp" in anchors_hit:
-                    scores["ranked_rp"] = dec.confidence
-            else:
-                fallback_fields.add(name)
+        diag.note_attempt(len(batch_crops))
+        diag.note_infer_ms((time.perf_counter() - t0) * 1000.0)
+        if len(decs) != len(batch_crops):
+            fallback_fields.update(batch_fields)
+            diag.note_ocr_fallback(len(batch_fields))
+        else:
+            for name, piece, dec in zip(batch_fields, batch_crops, decs):
+                if out_crops is not None:
+                    out_crops[name] = piece
+                if out_valid_probs is not None:
+                    out_valid_probs[name] = float(dec.valid_prob)
+                if dec.rejected:
+                    diag.note_low_conf()
+                    fallback_fields.add(name)
+                    diag.note_ocr_fallback()
+                    continue
+                val = _parse_int(dec.text)
+                lo, hi = _bounds_for_field(top, name)
+                if val is not None and lo <= val <= hi:
+                    values[name] = val
+                    scores[name] = dec.confidence
+                    diag.note_accepted()
+                    if name == "rp_delta" and "rp" in anchors_hit:
+                        scores["ranked_rp"] = dec.confidence
+                else:
+                    fallback_fields.add(name)
+                    diag.note_ocr_fallback()
 
     shown = {k for k in _TOP_FIELDS if values[k] is not None}
     if row_shown:
@@ -235,13 +376,17 @@ def read_rp_via_crnn(
     inferencer: Any,
     *,
     out_confs: dict[str, float] | None = None,
+    out_crops: dict[str, Any] | None = None,
+    out_valid_probs: dict[str, float] | None = None,
 ) -> tuple[int | None, dict[str, str] | None]:
     """用共享推理器批量读取经验值页四个合计框 并校验代数恒等式"""
     if img is None or getattr(img, "size", 0) == 0:
         return None, None
+    import crnn_diagnostics
     import layout
     from replay_vision import summary_gate
 
+    diag = crnn_diagnostics.current_diagnostics()
     fh, fw = img.shape[:2]
     base = cfg["base_resolution"]
     aspect = layout.game_aspect()
@@ -262,16 +407,28 @@ def read_rp_via_crnn(
             return None, None
         crops.append(piece)
 
+    t0 = time.perf_counter()
     decs = inferencer.infer_crops(crops, fields=field_names, width="auto")
+    diag.note_attempt(len(crops))
+    diag.note_infer_ms((time.perf_counter() - t0) * 1000.0)
     if len(decs) != len(field_names):
+        diag.note_ocr_fallback(len(field_names))
         return None, None
+
+    if out_crops is not None:
+        out_crops["rp_delta"] = crops[0]
+    if out_valid_probs is not None:
+        out_valid_probs["rp_delta"] = min(float(dec.valid_prob) for dec in decs)
 
     parsed: dict[str, int] = {}
     for name, dec in zip(field_names, decs):
         if dec.rejected:
+            diag.note_low_conf()
+            diag.note_ocr_fallback()
             return None, None
         val = _parse_int(dec.text)
         if val is None:
+            diag.note_ocr_fallback()
             return None, None
         parsed[name] = val
 
@@ -280,8 +437,11 @@ def read_rp_via_crnn(
     bonus = parsed["xp_bonus_total"]
     placement = parsed["xp_placement_total"]
     if not (-500 <= rp_shown <= 5000) or (combat + bonus + placement != rp_shown):
+        diag.note_algebra_fail()
+        diag.note_ocr_fallback()
         return None, None
 
+    diag.note_accepted(len(field_names))
     if out_confs is not None:
         conf_map = {name: float(dec.confidence) for name, dec in zip(field_names, decs)}
         out_confs["rp_shown"] = conf_map["xp_rp_shown"]

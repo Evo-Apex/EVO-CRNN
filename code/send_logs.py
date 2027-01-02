@@ -115,6 +115,37 @@ def log_files(log_dir=None):
     return sorted(found, key=lambda p: (p.suffix != ".log", int(p.suffix[1:]) if p.suffix != ".log" else 0, p.name))
 
 
+def ab_crop_files(log_dir=None):
+    """扫描白名单纯数字微裁片并限制数量和总体积"""
+    import crnn_diagnostics
+
+    folder = Path(log_dir or LOG_DIR) / "ab_crops"
+    if not folder.is_dir():
+        return []
+    candidates = []
+    for path in folder.glob("*.png"):
+        try:
+            if not path.is_file() or not crnn_diagnostics.is_ab_crop_filename_allowed(path.name):
+                continue
+            st = path.stat()
+            if st.st_size <= 0 or st.st_size > crnn_diagnostics.AB_CROPS_MAX_BYTES:
+                continue
+            candidates.append((st.st_mtime_ns, path.name, st.st_size, path))
+        except OSError:
+            continue
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    kept = []
+    total = 0
+    for _, _, size, path in candidates:
+        if len(kept) >= crnn_diagnostics.AB_CROPS_MAX_FILES:
+            break
+        if total + size > crnn_diagnostics.AB_CROPS_MAX_BYTES:
+            continue
+        kept.append(path)
+        total += size
+    return sorted(kept, key=lambda p: p.name)
+
+
 def is_secret_name(name):
     """键名像不像密码、口令、密钥：password、obs_password、apiKey、mirrorchyan_cdk 算，port、hotkey、keyframe 不算。"""
     name = str(name)
@@ -178,12 +209,32 @@ def _safe(func, *args):
 
 
 def collect_info():
-    """电脑和 Evo 的基本信息（info.json）。显示器、显卡、Apex 设置用测试工具那几个读法（tester_info.py，只读）。"""
+    """电脑和 Evo 的基本信息"""
+    import crnn_diagnostics
     import tester_info  # 用到时才加载
 
+    evo_info = {"版本": storage.APP_VERSION, "运行方式": "安装版" if FROZEN else "源码",
+                "数据文件夹": mask_user(str(DATA_DIR)), "设置": settings_subset(),
+                "overlays": _safe(crnn_diagnostics.detect_active_overlays)}
+    if not isinstance(evo_info["overlays"], list):
+        evo_info["overlays"] = []
+    try:
+        import beta_pass
+
+        if beta_pass.is_gate_enabled():
+            tid_fn = getattr(beta_pass, "current_tester_id", None)
+            tid = tid_fn() if callable(tid_fn) else None
+            if isinstance(tid, str) and tid:
+                evo_info["tester_id"] = tid
+            rev_fn = getattr(beta_pass, "current_config_rev", None)
+            rev = rev_fn() if callable(rev_fn) else None
+            if isinstance(rev, int) and not isinstance(rev, bool):
+                evo_info["config_rev"] = rev
+    except Exception:
+        pass
+
     info = {
-        "Evo": {"版本": storage.APP_VERSION, "运行方式": "安装版" if FROZEN else "源码",
-                "数据文件夹": mask_user(str(DATA_DIR)), "设置": settings_subset()},
+        "Evo": evo_info,
         "Windows": {"系统": platform.platform(), "版本号": platform.version(), "处理器架构": platform.machine()},
         "显示器": _safe(tester_info.monitors),
         "显卡": _safe(tester_info.gpus),
@@ -207,8 +258,8 @@ def _graphics_exes():
     return exes
 
 
-def render_info(info, files, obs_files=()):
-    """info.json → 给人看的 info.txt。files：带上的日志 [(名字, 大小)]；obs_files：带上的内置 OBS 日志（同样）。"""
+def render_info(info, files, obs_files=(), ab_crop_items=()):
+    """将信息字典转成可读文本"""
     evo, win = info["Evo"], info["Windows"]
     lines = [f"Evo {evo['版本']}（{evo['运行方式']}），打包时间 {datetime.now():%Y-%m-%d %H:%M:%S}",
              "", "[电脑]", f"  {win['系统']}（{win['版本号']}，{win['处理器架构']}）"]
@@ -240,14 +291,17 @@ def render_info(info, files, obs_files=()):
         lines.append("  每份 Evo 日志按写入顺序（从旧到新）排列，异常栈保持原顺序。更早的记录见 .1、.2 等备份。")
     lines.append("  内置 OBS 的日志：" + ("、".join(f"{name}（{size // 1024} KB）" for name, size in obs_files)
                                       or "没有（没开过录像，或者录制策略不是 Evo）"))
+    if ab_crop_items:
+        total_kb = sum(size for _, size in ab_crop_items) // 1024
+        lines.append(f"  纯数字微裁片：{len(ab_crop_items)} 张（{total_kb} KB）")
     usage = info.get("对局中 Evo 的占用")
     if usage:
         lines += ["", "[最近几局对局中 Evo 的占用]（usage.json）", f"  {json.dumps(usage, ensure_ascii=False)[:2000]}"]
     return "\n".join(lines) + "\n"
 
 
-def _snapshot(logs, obs_logs):
-    """同次发送只读取、脱敏一次。每组最多保留 8 MiB 原始内容，OBS 的 3 份日志和 1 份崩溃报告都有份。"""
+def _snapshot(logs, obs_logs, ab_crops=()):
+    """同次发送只读取并脱敏一次 同时可选读取白名单微裁片"""
     entries = {}
     for folder, paths in (("evo_logs", logs), (None, obs_logs)):
         remaining = 4 * MAX_LOG_BYTES
@@ -273,6 +327,25 @@ def _snapshot(logs, obs_logs):
                     continue
             text = mask_user(raw.decode("utf-8", errors="replace"))
             entries[name] = text.encode("utf-8")
+    if ab_crops:
+        import crnn_diagnostics
+
+        ab_count = 0
+        ab_bytes = 0
+        for path in ab_crops:
+            if ab_count >= crnn_diagnostics.AB_CROPS_MAX_FILES:
+                break
+            if not crnn_diagnostics.is_ab_crop_filename_allowed(path.name):
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            if not raw or ab_bytes + len(raw) > crnn_diagnostics.AB_CROPS_MAX_BYTES:
+                continue
+            entries[f"ab_crops/{path.name}"] = raw
+            ab_count += 1
+            ab_bytes += len(raw)
     return entries
 
 
@@ -302,47 +375,54 @@ def _fingerprint(entries, note, settings):
     return h.hexdigest()
 
 
-def _write_zip(logs, info, note, obs_logs=()):
-    """打一个压缩包：返回 (bytes, 带上的日志 [(名字, 大小)]，内置 OBS 的日志在后面、名字带 obs_logs/ 这样的文件夹)。"""
+def _write_zip(logs, info, note, obs_logs=(), ab_crops=()):
+    """打包并返回压缩字节和清单"""
     buf = io.BytesIO()
-    files, obs_files = [], []
+    files, obs_files, ab_crop_items = [], [], []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for prefix, items, into in (("evo_logs/", logs, files), ("", obs_logs, obs_files)):
+        for prefix, items, into in (("evo_logs/", logs, files), ("", obs_logs, obs_files),
+                                    ("ab_crops/", ab_crops, ab_crop_items)):
             for name, payload in items:
                 zf.writestr(prefix + name, payload)
                 into.append((name, len(payload)))
-        zf.writestr("info.json", json.dumps(info, ensure_ascii=False, indent=2))
-        zf.writestr("info.txt", "\ufeff" + render_info(info, files, obs_files))
+        pack_info = dict(info)
+        if ab_crop_items:
+            ab_total_bytes = sum(size for _, size in ab_crop_items)
+            pack_info["ab_crops"] = {"count": len(ab_crop_items), "kb": round(ab_total_bytes / 1024, 2)}
+        zf.writestr("info.json", json.dumps(pack_info, ensure_ascii=False, indent=2))
+        zf.writestr("info.txt", "\ufeff" + render_info(pack_info, files, obs_files, ab_crop_items))
         if note:
             zf.writestr("feedback.txt", "\ufeff" + note)
-    return buf.getvalue(), files + obs_files
+    return buf.getvalue(), files + obs_files + [(f"ab_crops/{n}", s) for n, s in ab_crop_items]
 
 
 def build_zip(note="", log_dir=None, info=None, obs_folder=None):
-    """打包：返回 (压缩包 bytes, 带上的日志 [(名字, 大小)]，内置 OBS 的在后面)。obs_folder：内置 OBS 的设置文件夹
-    （测试用，见 obs_log_files）。超过 MAX_ZIP 时先从最大编号起丢 Evo 日志的轮换备份，
-    再丢普通 OBS 日志、崩溃报告，活动的 evo.log 和 packs.log 最后丢。"""
+    """打包日志与白名单微裁片 超过上限时优先丢弃轮换备份和微裁片"""
     info = collect_info() if info is None else info
-    return _pack(_snapshot(log_files(log_dir), obs_log_files(obs_folder)), info, note)
+    return _pack(_snapshot(log_files(log_dir), obs_log_files(obs_folder), ab_crop_files(log_dir)), info, note)
 
 
 def _pack(entries, info, note):
     note = (note or "").strip()[:MAX_NOTE]
-    logs, obs_logs, crashes = [], [], []
+    logs, obs_logs, crashes, ab_crops = [], [], [], []
     for name, payload in entries.items():
         if name.startswith("evo_logs/"):
             logs.append((name.removeprefix("evo_logs/"), payload))
         elif name.startswith("obs_crashes/"):
             crashes.append((name, payload))
+        elif name.startswith("ab_crops/"):
+            ab_crops.append((name.removeprefix("ab_crops/"), payload))
         else:
             obs_logs.append((name, payload))
     while True:
-        data, files = _write_zip(logs, info, note, obs_logs + crashes)
+        data, files = _write_zip(logs, info, note, obs_logs + crashes, ab_crops)
         if len(data) <= MAX_ZIP:
             return data, files
         del data  # 重打包前释放上一次的压缩结果
         if logs and not logs[-1][0].endswith(".log"):
             logs.pop()
+        elif ab_crops:
+            ab_crops.pop()
         elif obs_logs:
             obs_logs.pop()
         elif crashes:
@@ -415,7 +495,7 @@ def send(note=""):
     target_url = telemetry.STATS_URL
     try:
         info = collect_info()
-        entries = _snapshot(log_files(), obs_log_files())
+        entries = _snapshot(log_files(), obs_log_files(), ab_crop_files())
         fp = _fingerprint(entries, note, info["Evo"]["设置"])
     except Exception as e:
         EVO_LOGW("send_logs", "发送日志：打包出错（%s: %s）", type(e).__name__, e)

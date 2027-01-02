@@ -92,6 +92,8 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
     才在 fallback 上再读这一项，读准了就用（2026-12-06 用户定的：新的优先，新的没读准再用旧的补）。
     两帧都读准时只用 img 的，平时（fallback 为 None）不多读。
     roi_overrides：已启用的总结页像素框，缺少的队友字段沿用官方区域。"""
+    import crnn_diagnostics
+
     team, name_cfg = cfg["teammates"], load_config(NAME_CONFIG)
     skip = set(skip_fields(cfg, mode))
     frames = [img] if fallback is None else [img, fallback]
@@ -100,6 +102,9 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
     crnn_postmatch_bridge = None
     frame_crnn = {}
     frame_crnn_confs = {}
+    frame_crnn_crops = {}
+    frame_crnn_vprobs = {}
+    ocr_scores = {}
     if not roi_overrides:
         import crnn_main_bridge as _bridge
 
@@ -115,10 +120,14 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
         key = id(frame)
         if key not in frame_crnn:
             confs = {}
+            crops = {}
+            vprobs = {}
             frame_crnn[key] = crnn_postmatch_bridge.read_teammates_numeric_via_crnn(
-                frame, cfg, inf, skip=skip, out_confs=confs
+                frame, cfg, inf, skip=skip, out_confs=confs, out_crops=crops, out_valid_probs=vprobs
             )
             frame_crnn_confs[key] = confs
+            frame_crnn_crops[key] = crops
+            frame_crnn_vprobs[key] = vprobs
         return frame_crnn[key]
 
     # 补读帧尺寸不同时，不能直接照搬当前截图的像素坐标。
@@ -127,88 +136,108 @@ def read_teammates(engine, img, cfg, mode=None, fallback=None, *, roi_overrides=
         base_transform=base_transform(Mapping(img.shape, cfg["base_resolution"], cfg.get("anchor"))))
         if roi_overrides else {})
     mates = []
-    for slot, dx in team["offsets"].items():
-        prefix = f"teammate_{slot}_"
-        # 主模式且无自定义覆盖时 空槽位直接跳过整槽 省下姓名与编号识别
-        if crnn_mode == "primary" and crnn_postmatch_bridge is not None and not roi_overrides:
-            if all(slot in get_frame_crnn(frame)[2] for frame in frames):
-                continue
+    with crnn_diagnostics.caller_scope("teammates"):
+        for slot, dx in team["offsets"].items():
+            prefix = f"teammate_{slot}_"
+            # 主模式且无自定义覆盖时 空槽位直接跳过整槽 省下姓名与编号识别
+            if crnn_mode == "primary" and crnn_postmatch_bridge is not None and not roi_overrides:
+                if all(slot in get_frame_crnn(frame)[2] for frame in frames):
+                    continue
 
-        def pixel_roi(frame, name):
-            return boxes.get(prefix + name) if boxes and frame.shape[:2] == img.shape[:2] else None
+            def pixel_roi(frame, name):
+                return boxes.get(prefix + name) if boxes and frame.shape[:2] == img.shape[:2] else None
 
-        values, problems, patched = {}, [], []
-        for name in team["fields"]:
-            if name in skip:  # 外卡：最后两行不是普通的急救、重生，不读
-                values[name] = None
-                continue
-            spec = {**cfg["fields"][name], "roi": shift(cfg["fields"][name]["roi"], dx)}
+            values, problems, patched = {}, [], []
+            for name in team["fields"]:
+                if name in skip:  # 外卡：最后两行不是普通的急救、重生，不读
+                    values[name] = None
+                    continue
+                spec = {**cfg["fields"][name], "roi": shift(cfg["fields"][name]["roi"], dx)}
 
-            def field(frame, name=name, spec=spec, slot=slot):
-                if crnn_mode == "primary" and crnn_postmatch_bridge is not None:
-                    vals_map, fb_map, empty_slots = get_frame_crnn(frame)
-                    if slot in empty_slots:
-                        # 空槽位跳过数字字段识别 避免唤醒旧引擎
+                def field(frame, name=name, spec=spec, slot=slot):
+                    if crnn_mode == "primary" and crnn_postmatch_bridge is not None:
+                        vals_map, fb_map, empty_slots = get_frame_crnn(frame)
+                        if slot in empty_slots:
+                            # 空槽位跳过数字字段识别 避免唤醒旧引擎
+                            return None
+                        if name in vals_map.get(slot, {}) and name not in fb_map.get(slot, set()):
+                            return vals_map[slot][name]
+                    box = pixel_roi(frame, name)
+
+                    def read(roi):
+                        options = {"pixel_roi": roi, "strict": True} if roi is not None else {}
+                        r = read_field(engine, frame, name, spec, cfg, False, **options)
+                        # 官方框放大后读全了但置信度低，按配置里的基准尺寸复核。三项必须完全一致。
+                        if roi is None and name == "kda" and r["status"] == "low_score" and cfg["upscale"] > 1:
+                            retry_cfg = {**cfg, "upscale": 1}
+                            retry = read_field(engine, frame, name, spec, retry_cfg, False, strict=True)
+                            if retry["status"] == "ok" and retry["value"] == r["value"]:
+                                ocr_scores[(id(frame), slot, name)] = retry.get("score")
+                                return retry["value"]
+                        if r["status"] == "ok":
+                            ocr_scores[(id(frame), slot, name)] = r.get("score")
+                            return r["value"]
                         return None
-                    if name in vals_map.get(slot, {}) and name not in fb_map.get(slot, set()):
-                        return vals_map[slot][name]
-                box = pixel_roi(frame, name)
 
-                def read(roi):
-                    options = {"pixel_roi": roi, "strict": True} if roi is not None else {}
-                    r = read_field(engine, frame, name, spec, cfg, False, **options)
-                    # 官方框放大后读全了但置信度低，按配置里的基准尺寸复核。三项必须完全一致。
-                    if roi is None and name == "kda" and r["status"] == "low_score" and cfg["upscale"] > 1:
-                        retry_cfg = {**cfg, "upscale": 1}
-                        retry = read_field(engine, frame, name, spec, retry_cfg, False, strict=True)
-                        if retry["status"] == "ok" and retry["value"] == r["value"]:
-                            return retry["value"]
-                    return r["value"] if r["status"] == "ok" else None
+                    return _read_with_margin(read, box, prefix + name not in (roi_overrides or {}))
 
-                return _read_with_margin(read, box, prefix + name not in (roi_overrides or {}))
+                values[name], index = first_read(frames, field)
+                if crnn_mode == "shadow" and crnn_postmatch_bridge is not None and crnn_main_bridge is not None:
+                    # 影子模式按命中帧对齐并双向记录差异
+                    hit_frame = frames[index] if index is not None else img
+                    hit_key = id(hit_frame)
+                    vals_map, _, _ = get_frame_crnn(hit_frame)
+                    cr_val = vals_map.get(slot, {}).get(name)
+                    ocr_val = values[name]
+                    if (cr_val is not None or ocr_val is not None) and cr_val != ocr_val:
+                        cr_conf = frame_crnn_confs.get(hit_key, {}).get(slot, {}).get(name)
+                        cr_vp = frame_crnn_vprobs.get(hit_key, {}).get(slot, {}).get(name)
+                        cr_crop = frame_crnn_crops.get(hit_key, {}).get(slot, {}).get(name)
+                        ocr_conf = ocr_scores.get((hit_key, slot, name))
+                        crnn_main_bridge.log_crnn_ab_diff(
+                            "teammates",
+                            f"{slot}_{name}",
+                            cr_val,
+                            cr_conf,
+                            ocr_val,
+                            ocr_conf,
+                            valid_prob=cr_vp,
+                            crop_bgr=cr_crop,
+                            crop_field=f"{slot}_{name}",
+                        )
+                if values[name] is None:
+                    problems.append(spec["label"])
+                elif index:
+                    patched.append(spec["label"])
+            name_roi, id_roi = shift(team["name"]["roi"], dx), shift(team["player_id"]["roi"], dx)
 
-            values[name], index = first_read(frames, field)
-            if crnn_mode == "shadow" and crnn_postmatch_bridge is not None and crnn_main_bridge is not None:
-                # 影子模式保留旧引擎数值 仅记录非空差异
-                vals_map, _, _ = get_frame_crnn(img)
-                cr_val = vals_map.get(slot, {}).get(name)
-                if cr_val is not None and cr_val != values[name]:
-                    cr_conf = frame_crnn_confs.get(id(img), {}).get(slot, {}).get(name)
-                    crnn_main_bridge.log_crnn_ab_diff(
-                        "teammates", f"{slot}_{name}", cr_val, cr_conf, values[name], None
-                    )
-            if values[name] is None:
-                problems.append(spec["label"])
-            elif index:
-                patched.append(spec["label"])
-        name_roi, id_roi = shift(team["name"]["roi"], dx), shift(team["player_id"]["roi"], dx)
-        def read_mate_name(frame):
-            return _read_with_margin(
-                lambda roi: read_name(engine, frame, name_roi, cfg, name_cfg, pixel_roi=roi),
-                pixel_roi(frame, "name"), prefix + "name" not in (roi_overrides or {}), name=True)
+            def read_mate_name(frame):
+                return _read_with_margin(
+                    lambda roi: read_name(engine, frame, name_roi, cfg, name_cfg, pixel_roi=roi),
+                    pixel_roi(frame, "name"), prefix + "name" not in (roi_overrides or {}), name=True)
 
-        mate_name, name_index = first_read(frames, read_mate_name)
-        player_id, id_index = first_read(
-            frames, lambda frame: read_player_id(engine, frame, id_roi, cfg, team["player_id"]["length"],
-                                                 pixel_roi=pixel_roi(frame, "id")))
-        patched += [label for label, index in (("名字", name_index), ("ID", id_index)) if index]
-        kills, assists, knockdowns = values["kda"] or (None, None, None)
-        mate = {
-            "slot": slot,
-            "name": mate_name,
-            "player_id": player_id,
-            "kills": kills,
-            "assists": assists,
-            "knockdowns": knockdowns,
-            "damage": values["damage"],
-            "survival_time": to_seconds(values["survival_time"]),
-            "revives": values["revives"],
-            "respawns": values["respawns"],
-        }
-        mate["problems"] = problems + [label for key, label in (("name", "名字"), ("player_id", "ID")) if mate[key] is None]
-        mate["patched"] = patched
-        if mate["name"] or mate["player_id"] or values["kda"]:
-            mates.append(mate)
+            mate_name, name_index = first_read(frames, read_mate_name)
+            player_id, id_index = first_read(
+                frames, lambda frame: read_player_id(engine, frame, id_roi, cfg, team["player_id"]["length"],
+                                                     pixel_roi=pixel_roi(frame, "id")))
+            patched += [label for label, index in (("名字", name_index), ("ID", id_index)) if index]
+            kills, assists, knockdowns = values["kda"] or (None, None, None)
+            mate = {
+                "slot": slot,
+                "name": mate_name,
+                "player_id": player_id,
+                "kills": kills,
+                "assists": assists,
+                "knockdowns": knockdowns,
+                "damage": values["damage"],
+                "survival_time": to_seconds(values["survival_time"]),
+                "revives": values["revives"],
+                "respawns": values["respawns"],
+            }
+            mate["problems"] = problems + [label for key, label in (("name", "名字"), ("player_id", "ID")) if mate[key] is None]
+            mate["patched"] = patched
+            if mate["name"] or mate["player_id"] or values["kda"]:
+                mates.append(mate)
     return mates
 
 

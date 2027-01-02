@@ -5,6 +5,7 @@
 """
 
 import logging
+import queue as _queue
 import re
 import sys
 import threading
@@ -75,18 +76,36 @@ class EvoFormatter(logging.Formatter):
 
 
 class QueueLogHandler(logging.Handler):
-    """把子进程里写进 evo 日志器的记录带真实级别、时间和模块转发回托盘主进程。"""
+    """把子进程里写进 evo 日志器的记录带真实级别 时刻和模块转发回托盘主进程"""
 
     def __init__(self, queue):
         super().__init__(logging.DEBUG)
         self.queue = queue
+        self.dropped_count = 0
+        self._drop_lock = threading.Lock()
         self.setFormatter(logging.Formatter("%(message)s"))
 
     def emit(self, record):
         try:
             mono, created, module = log_meta(record)
-            self.queue.put(("log", record.levelno, self.format(record), mono, created, module))
-        except Exception:  # noqa: BLE001 子进程日志转发失败不能反向打断主业务
+            with self._drop_lock:
+                dropped = self.dropped_count
+            if dropped > 0:
+                notice = f"日志队列已满曾丢弃 {dropped} 条记录"
+                try:
+                    self.queue.put_nowait(("log", logging.WARNING, notice, time.monotonic(), time.time(), "evo_log"))
+                except _queue.Full:
+                    with self._drop_lock:
+                        self.dropped_count += 1
+                    return
+                with self._drop_lock:
+                    self.dropped_count = max(0, self.dropped_count - dropped)
+            try:
+                self.queue.put_nowait(("log", record.levelno, self.format(record), mono, created, module))
+            except _queue.Full:
+                with self._drop_lock:
+                    self.dropped_count += 1
+        except Exception:  # noqa: BLE001 子进程日志转发失败不能打断主业务
             pass
 
 

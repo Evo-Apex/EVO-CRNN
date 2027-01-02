@@ -710,7 +710,7 @@
           <span data-export-label>导出日志文件</span>
         </button>
       </div>
-      <div class="setting-desc" id="export-logs-desc">导出日志文件只保存到桌面（<span class="num">EVOLogs-日期.zip</span>），不会上传；发送日志会上传到服务器，换一个短码发给开发者。</div>
+      <div class="setting-desc" id="export-logs-desc">导出日志文件只保存到桌面（<span class="num">EVOLogs-日期.zip</span>），不会上传；发送日志会上传到服务器，换一个短码发给开发者。{% if beta_info or (version is defined and 'b' in version) %}本次内测日志包附带少量纯数字比分微裁片（不含昵称与游戏画面）。{% endif %}</div>
       <p class="logs-status" id="export-logs-status" role="status" aria-live="polite"></p>
     </div>
     {# 支持我（2026-10-28 用户要求）：连着三个弹窗，前两个劝一劝（文字是用户写的原文），第三个才是开发者的微信收款码。
@@ -874,7 +874,7 @@
     <div data-logs-step="ask">
       <p class="support-text">把 Evo 的运行记录发给开发者，方便查问题。发送后会得到一个短码，把它发到 QQ 群告诉开发者就行。</p>
       <div class="logs-what">
-        <p><span class="logs-what-label">会发送</span>Evo 的运行记录（里面有你和队友的游戏名、识别结果、出错信息）、Evo 版本、系统和显卡、屏幕分辨率、Apex 的视频设置，以及 Evo 里识别、录像、更新相关的设置；开过录像的话，还有录像用的内置 OBS 的运行记录（里面有显卡、声音设备的名字）。</p>
+        <p><span class="logs-what-label">会发送</span>Evo 的运行记录（里面有你和队友的游戏名、识别结果、出错信息）、Evo 版本、系统和显卡、屏幕分辨率、Apex 的视频设置，以及 Evo 里识别、录像、更新相关的设置；开过录像的话，还有录像用的内置 OBS 的运行记录（里面有显卡、声音设备的名字）。{% if beta_info or (version is defined and 'b' in version) %}本次内测日志包附带少量纯数字比分微裁片（不含昵称与游戏画面）。{% endif %}</p>
         <p><span class="logs-what-label">不发送</span>截图、录像、你的战绩数据库；路径里的 Windows 用户名会换成 ***。日志保存 30 天后自动删除。</p>
       </div>
       <p class="setting-desc">只想保存到本地、不上传的话，关掉这个弹窗点「导出日志文件」。</p>

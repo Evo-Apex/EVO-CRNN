@@ -166,35 +166,47 @@ def _resolve_progress(progress, rank, next_text):
     return None
 
 
-def read_field(engine, img, name, spec, cfg, pixel_roi=None):
-    """读一项，返回文字（置信度不够为 ""）。这一项写了 pattern（格式）时，读到的不合格式就依次再读 also 里的
-    几处（每处只写和主区域不一样的项，如第 30 赛季的位置和写法，见 xp.json），都不合格式返回 ""。"""
+def read_field_with_score(engine, img, name, spec, cfg, pixel_roi=None):
+    """读取字段并返回文字和置信度 供诊断比对透传"""
+    last_score = None
     for spot in [spec, *({**spec, **other} for other in spec.get("also", []))]:
         if pixel_roi is None:
             text, score = read_text(engine, img, spot, cfg)
         else:
             text, score = read_text(engine, img, spot, cfg, pixel_roi)
+        last_score = score
         if name != "next_rank":  # 数字那几行修正常见误读（英文把"0 RP"读成"O RP"）；段位名不改（"BRONZE"里有 O）
             for wrong, right in cfg.get("replace", {}).items():
                 text = text.replace(wrong, right)
         text = text if score is not None and score >= spot.get("min_score", cfg["min_score"]) else ""  # 有的行单独定门槛
         if "pattern" not in spot or re.match(spot["pattern"], text):
-            return text
-    return ""
+            return text, score
+    return "", last_score
 
 
-def _read_progress_by_layout(engine, img, spec, cfg, next_text, pixel_roi=None):
-    """繁体、英文新旧界面都写 RP：先看下一段位行确定布局（旧界面写"下個排名：""NEXT RANK:"，规则里的 old_layout；
-    新界面是"719 RP ▶ 白金 I"），分不出时不把旧界面的起点 0 当作进度。"""
+def read_field(engine, img, name, spec, cfg, pixel_roi=None):
+    """读一项，返回文字（置信度不够为 ""）。这一项写了 pattern（格式）时，读到的不合格式就依次再读 also 里的
+    几处（每处只写和主区域不一样的项，如第 30 赛季的位置和写法，见 xp.json），都不合格式返回 ""。"""
+    return read_field_with_score(engine, img, name, spec, cfg, pixel_roi)[0]
+
+
+def _read_progress_by_layout_with_score(engine, img, spec, cfg, next_text, pixel_roi=None):
+    """按下一段位行布局读取进度并返回置信度"""
     text = next_text.replace(" ", "")
     if re.search(spec["old_layout"], text):
         spot = {**spec, **spec["also"][0]}
     elif re.match(r"[0-9Oo,，]+RP", text, re.IGNORECASE):
         spot = spec
     else:
-        return ""
+        return "", None
     # 布局已经确定，不能在另一种布局的位置回退。
-    return read_field(engine, img, "progress", {**spot, "also": []}, cfg, pixel_roi)
+    return read_field_with_score(engine, img, "progress", {**spot, "also": []}, cfg, pixel_roi)
+
+
+def _read_progress_by_layout(engine, img, spec, cfg, next_text, pixel_roi=None):
+    """繁体、英文新旧界面都写 RP：先看下一段位行确定布局（旧界面写"下個排名：""NEXT RANK:"，规则里的 old_layout；
+    新界面是"719 RP ▶ 白金 I"），分不出时不把旧界面的起点 0 当作进度。"""
+    return _read_progress_by_layout_with_score(engine, img, spec, cfg, next_text, pixel_roi)[0]
 
 
 RP_FIELDS = ("rp_shown", "combat_total", "bonus_total", "placement_total")  # 顶部的数字和三个合计
@@ -204,6 +216,8 @@ def read_rp(engine, img, cfg, field_rois=None, *, crnn=None):
     """只读 RP 那四格（顶部的数字和三个合计，约整页的四成时间）：三个合计加起来等于顶部的数字才算读到。
     返回 (RP 或 None, 这四格读到的原文：交给 read_xp 的 known，不用再读一遍)。
     "排位分数已记录"那一声先看它：读整页、存截图要将近一秒，玩家看到数字停了常常马上就走（2026-11-04）。"""
+    import crnn_diagnostics
+
     mode, inf = "off", None
     crnn_main_bridge = None
     if not field_rois:
@@ -215,8 +229,9 @@ def read_rp(engine, img, cfg, field_rois=None, *, crnn=None):
             rp_val, raw_crnn = crnn_main_bridge.read_rp_via_crnn(img, cfg, inf)
             if rp_val is not None and raw_crnn is not None:
                 return rp_val, raw_crnn
-    raw = {name: read_field(engine, img, name, cfg["fields"][name], cfg, (field_rois or {}).get(name))
-           for name in RP_FIELDS}
+    with crnn_diagnostics.caller_scope("xp_rp"):
+        raw = {name: read_field(engine, img, name, cfg["fields"][name], cfg, (field_rois or {}).get(name))
+               for name in RP_FIELDS}
     parts = [re.match(cfg["patterns"]["points"], raw[name]) for name in RP_FIELDS[1:]]
     shown = re.fullmatch(r"[+-]?\d+", raw["rp_shown"])
     if shown is None or None in parts:
@@ -237,37 +252,51 @@ def read_rp(engine, img, cfg, field_rois=None, *, crnn=None):
 def read_xp(engine, img, cfg, known=None, field_rois=None, *, crnn=None):
     """识别一张经验值页。返回 (结果, 问题列表)。结果里读不出的项为 None。
     known：已经读过的几格的原文（read_rp 读的那四格），不再读一遍。"""
+    import crnn_diagnostics
+
     known = known or {}
     rois = field_rois or {}
     fields = cfg["fields"]
     work_known = known
     mode, inf = "off", None
     crnn_main_bridge = None
-    if not field_rois:
-        import crnn_main_bridge as _bridge
+    raw_scores = {}
+    with crnn_diagnostics.caller_scope("xp_detail"):
+        if not field_rois:
+            import crnn_main_bridge as _bridge
 
-        crnn_main_bridge = _bridge
-        mode, inf = crnn_main_bridge.resolve_main_crnn(engine, crnn=crnn)
-        if mode == "primary" and inf is not None:
-            # 先读下一段位 再调用共享推理器填充明细字段
-            next_rank_text = (
-                known["next_rank"]
-                if "next_rank" in known
-                else read_field(engine, img, "next_rank", fields["next_rank"], cfg, rois.get("next_rank"))
-            )
-            import crnn_postmatch_bridge
+            crnn_main_bridge = _bridge
+            mode, inf = crnn_main_bridge.resolve_main_crnn(engine, crnn=crnn)
+            if mode == "primary" and inf is not None:
+                # 先读下一段位 再调用共享推理器填充明细字段
+                if "next_rank" in known:
+                    next_rank_text = known["next_rank"]
+                else:
+                    next_rank_text, raw_scores["next_rank"] = read_field_with_score(
+                        engine, img, "next_rank", fields["next_rank"], cfg, rois.get("next_rank")
+                    )
+                import crnn_postmatch_bridge
 
-            crnn_raw = crnn_postmatch_bridge.read_xp_details_via_crnn(
-                img, cfg, inf, known=known, next_rank_text=next_rank_text
-            )
-            work_known = {**crnn_raw, **known, "next_rank": next_rank_text}
+                crnn_raw = crnn_postmatch_bridge.read_xp_details_via_crnn(
+                    img, cfg, inf, known=known, next_rank_text=next_rank_text
+                )
+                work_known = {**crnn_raw, **known, "next_rank": next_rank_text}
 
-    raw = {name: work_known[name] if name in work_known else read_field(engine, img, name, spec, cfg, rois.get(name))
-           for name, spec in fields.items() if name != "progress" or not spec.get("layout_from_next_rank")}
-    if fields["progress"].get("layout_from_next_rank"):
-        raw["progress"] = (work_known["progress"] if "progress" in work_known else
-                           _read_progress_by_layout(engine, img, fields["progress"], cfg, raw["next_rank"],
-                                                    rois.get("progress")))
+        raw = {}
+        for name, spec in fields.items():
+            if name == "progress" and spec.get("layout_from_next_rank"):
+                continue
+            if name in work_known:
+                raw[name] = work_known[name]
+            else:
+                raw[name], raw_scores[name] = read_field_with_score(engine, img, name, spec, cfg, rois.get(name))
+        if fields["progress"].get("layout_from_next_rank"):
+            if "progress" in work_known:
+                raw["progress"] = work_known["progress"]
+            else:
+                raw["progress"], raw_scores["progress"] = _read_progress_by_layout_with_score(
+                    engine, img, fields["progress"], cfg, raw["next_rank"], rois.get("progress")
+                )
     patterns = cfg["patterns"]
     glued = cfg.get("split_glued", True)  # 次数和分数连在一起时（"00排位点数"）去拆；英文中间隔得远，不会连在一起，不拆
 
@@ -334,45 +363,75 @@ def read_xp(engine, img, cfg, known=None, field_rois=None, *, crnn=None):
         "raw": raw,
     }
     if not field_rois and mode == "shadow" and inf is not None and crnn_main_bridge is not None:
-        # 影子模式保留旧引擎结果 按解析值比对差异
+        # 影子模式保留旧引擎结果 按解析值双向比对差异
         import crnn_postmatch_bridge
 
         cr_confs = {}
+        cr_crops = {}
+        cr_vprobs = {}
         crnn_raw = crnn_postmatch_bridge.read_xp_details_via_crnn(
-            img, cfg, inf, known={}, next_rank_text=raw.get("next_rank", ""), out_confs=cr_confs
+            img,
+            cfg,
+            inf,
+            known=known,
+            next_rank_text=raw.get("next_rank", ""),
+            out_confs=cr_confs,
+            out_crops=cr_crops,
+            out_valid_probs=cr_vprobs,
         )
 
         def _xp_cmp_val(name, text):
+            norm = normalize(text or "")
+            if not norm:
+                return None
             if name == "rp_shown":
-                m_val = re.fullmatch(r"[+-]?\d+", text)
-                return int(m_val[0]) if m_val else normalize(text)
+                m_val = re.fullmatch(r"[+-]?\d+", norm)
+                return int(m_val[0]) if m_val else norm
             if name in ("combat_total", "bonus_total", "placement_total", "entry_fee", "progress"):
-                m_val = re.match(patterns["points"], text)
-                return int(m_val[1]) if m_val else normalize(text)
+                m_val = re.match(patterns["points"], norm)
+                return int(m_val[1]) if m_val else norm
             if name in ("kills", "assists"):
-                m_val = re.match(patterns["count_points"], text)
+                m_val = re.match(patterns["count_points"], norm)
                 if m_val:
                     if m_val[2]:
                         return (int(m_val[1]), int(m_val[2]))
                     parsed = split_count_points(m_val[1]) if glued else None
                     if parsed is not None:
                         return parsed
-                return normalize(text)
+                return norm
             if name == "placement":
-                m_val = re.match(patterns["placement_points"], text)
+                m_val = re.match(patterns["placement_points"], norm)
                 if m_val:
-                    return (int(m_val[1]), int(m_val[2])) if m_val[2] else int(m_val[1])
-                return normalize(text)
-            return normalize(text)
+                    if m_val[2]:
+                        return (int(m_val[1]), int(m_val[2]))
+                    if glued and placement_total is not None and fee is not None:
+                        expected = str(placement_total - fee)
+                        if m_val[1].endswith(expected) and len(m_val[1]) > len(expected):
+                            return (int(m_val[1][:-len(expected)]), int(expected))
+                    return int(m_val[1])
+                return norm
+            return norm
 
-        for k, cr_text in crnn_raw.items():
-            if not cr_text or k not in raw:
+        cmp_fields = sorted(
+            set(crnn_raw) | {k for k in raw if k in crnn_postmatch_bridge._XP_FIELD_ROIS and k not in known}
+        )
+        for k in cmp_fields:
+            cr_cmp = _xp_cmp_val(k, crnn_raw.get(k, ""))
+            ocr_cmp = _xp_cmp_val(k, raw.get(k, ""))
+            if cr_cmp is None and ocr_cmp is None:
                 continue
-            cr_cmp = _xp_cmp_val(k, cr_text)
-            ocr_cmp = _xp_cmp_val(k, raw[k])
             if cr_cmp != ocr_cmp:
+                crop_field = "xp_progress" if k == "progress" else k
                 crnn_main_bridge.log_crnn_ab_diff(
-                    "xp_detail", k, cr_cmp, cr_confs.get(k), ocr_cmp, None
+                    "xp_detail",
+                    k,
+                    cr_cmp,
+                    cr_confs.get(k),
+                    ocr_cmp,
+                    raw_scores.get(k),
+                    valid_prob=cr_vprobs.get(k),
+                    crop_bgr=cr_crops.get(k),
+                    crop_field=crop_field,
                 )
     return result, problems
 

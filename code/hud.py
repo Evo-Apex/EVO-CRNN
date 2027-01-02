@@ -460,30 +460,33 @@ class Hud:
         return best
 
     def _read_top_ocr(self, snip, only_fields=None):
+        import crnn_diagnostics
+
         top = self.cfg["top_right"]
         values, scores = {}, {}
-        for name, spec in top["fields"].items():  # 剩余小队数、RP（击杀那一行见下面）
-            if only_fields is not None and name not in only_fields:
-                continue
-            if name == "rp_delta" and snip.custom:
-                values[name] = scores[name] = None
-                continue
-            piece = snip.region(spec["roi"]).crop(spec["roi"], top["upscale"], pad=top["pad"])
-            texts = self._texts(piece)
-            values[name], scores[name] = self._number_from_texts(texts, spec["pattern"], spec["range"], top)
-            if spec.get("mode_pattern"):
-                _, scores["ranked_rp"] = self._number_from_texts(texts, spec["mode_pattern"], spec["range"], top)
         icon = False
-        if only_fields is None or "damage" in only_fields:
-            values["damage"], scores["damage"], icon = self._damage(snip, top)
         row_shown = False
-        if only_fields is None or any(name in only_fields for name in KP_ROW):
-            icons = self._kp_icons(snip, top["kp_row"])
-            row_shown = any(name in icons for name in KP_ROW)
-            for name in KP_ROW:
+        with crnn_diagnostics.caller_scope("hud"):
+            for name, spec in top["fields"].items():  # 剩余小队数、RP（击杀那一行见下面）
                 if only_fields is not None and name not in only_fields:
                     continue
-                values[name], scores[name] = self._kp_number(snip, top, icons, name) if row_shown else (None, None)
+                if name == "rp_delta" and snip.custom:
+                    values[name] = scores[name] = None
+                    continue
+                piece = snip.region(spec["roi"]).crop(spec["roi"], top["upscale"], pad=top["pad"])
+                texts = self._texts(piece)
+                values[name], scores[name] = self._number_from_texts(texts, spec["pattern"], spec["range"], top)
+                if spec.get("mode_pattern"):
+                    _, scores["ranked_rp"] = self._number_from_texts(texts, spec["mode_pattern"], spec["range"], top)
+            if only_fields is None or "damage" in only_fields:
+                values["damage"], scores["damage"], icon = self._damage(snip, top)
+            if only_fields is None or any(name in only_fields for name in KP_ROW):
+                icons = self._kp_icons(snip, top["kp_row"])
+                row_shown = any(name in icons for name in KP_ROW)
+                for name in KP_ROW:
+                    if only_fields is not None and name not in only_fields:
+                        continue
+                    values[name], scores[name] = self._kp_number(snip, top, icons, name) if row_shown else (None, None)
         shown = {k for k in values if values[k] is not None}
         if row_shown:
             shown |= set(KP_ROW)
@@ -516,15 +519,42 @@ class Hud:
                 return values, scores, shown
         values, scores, shown = self._read_top_ocr(snip)
         if mode == "shadow":
-            res = crnn_main_bridge.read_top_via_crnn(self, snip, inf)
+            c_crops = {}
+            c_vprobs = {}
+            res = crnn_main_bridge.read_top_via_crnn(
+                self, snip, inf, out_crops=c_crops, out_valid_probs=c_vprobs
+            )
             if res is not None:
-                c_vals, c_scores, _, _ = res
+                c_vals, c_scores, c_shown, _ = res
                 for name in TOP_FIELDS:
                     cv = c_vals.get(name)
-                    if cv is not None and cv != values.get(name):
+                    ov = values.get(name)
+                    if (cv is not None or ov is not None) and cv != ov:
                         crnn_main_bridge.log_crnn_ab_diff(
-                            "hud_top", name, cv, c_scores.get(name), values.get(name), scores.get(name)
+                            "hud_top",
+                            name,
+                            cv,
+                            c_scores.get(name),
+                            ov,
+                            scores.get(name),
+                            valid_prob=c_vprobs.get(name),
+                            crop_bgr=c_crops.get(name),
                         )
+                if c_shown != shown:
+                    crnn_main_bridge.log_crnn_ab_diff(
+                        "hud_top", "shown", sorted(c_shown), None, sorted(shown), None
+                    )
+                cr_rp_flag = c_scores.get("ranked_rp") is not None
+                ocr_rp_flag = scores.get("ranked_rp") is not None
+                if cr_rp_flag != ocr_rp_flag:
+                    crnn_main_bridge.log_crnn_ab_diff(
+                        "hud_top",
+                        "ranked_rp",
+                        cr_rp_flag,
+                        c_scores.get("ranked_rp"),
+                        ocr_rp_flag,
+                        scores.get("ranked_rp"),
+                    )
         return values, scores, shown
 
     def _kp_icons(self, snip, row):

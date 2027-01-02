@@ -157,44 +157,56 @@ def _read_piece(engine, piece, name, spec, cfg, *, strict=False):
 
 def read_summary(engine, img, cfg, save_crops=False, memo=None, roi_overrides=None, *, crnn=None):
     """memo：同一次停在总结页时传同一个字典，没变的项不再识别（见 read_field）。"""
+    import crnn_diagnostics
+
     mode, inf = "off", None
     crnn_main_bridge = None
-    if not roi_overrides and not save_crops:
-        import crnn_main_bridge as _bridge
+    with crnn_diagnostics.caller_scope("summary"):
+        if not roi_overrides and not save_crops:
+            import crnn_main_bridge as _bridge
 
-        crnn_main_bridge = _bridge
-        mode, inf = crnn_main_bridge.resolve_main_crnn(engine, crnn=crnn)
-        if mode == "primary" and inf is not None:
-            # 主模式优先批量识别 单字段缺失或拒识时单独回退
-            import crnn_postmatch_bridge
+            crnn_main_bridge = _bridge
+            mode, inf = crnn_main_bridge.resolve_main_crnn(engine, crnn=crnn)
+            if mode == "primary" and inf is not None:
+                # 主模式优先批量识别 单字段缺失或拒识时单独回退
+                import crnn_postmatch_bridge
 
-            partial, fallback_fields = crnn_postmatch_bridge.read_summary_via_crnn(
-                img, cfg, inf, memo=memo
-            )
-            results = {}
-            for name, spec in cfg["fields"].items():
-                if name in partial and name not in fallback_fields:
-                    results[name] = partial[name]
-                else:
-                    results[name] = read_field(engine, img, name, spec, cfg, save_crops, memo, roi_overrides)
-            return results, summary_problems(results)
+                partial, fallback_fields = crnn_postmatch_bridge.read_summary_via_crnn(
+                    img, cfg, inf, memo=memo
+                )
+                results = {}
+                for name, spec in cfg["fields"].items():
+                    if name in partial and name not in fallback_fields:
+                        results[name] = partial[name]
+                    else:
+                        results[name] = read_field(engine, img, name, spec, cfg, save_crops, memo, roi_overrides)
+                return results, summary_problems(results)
 
-    results = {name: read_field(engine, img, name, spec, cfg, save_crops, memo, roi_overrides)
-               for name, spec in cfg["fields"].items()}
+        results = {name: read_field(engine, img, name, spec, cfg, save_crops, memo, roi_overrides)
+                   for name, spec in cfg["fields"].items()}
     if not roi_overrides and not save_crops and mode == "shadow" and inf is not None and crnn_main_bridge is not None:
-        # 影子模式保留旧引擎结果 仅记录数值差异
+        # 影子模式保留旧引擎结果 复用独立缓存键并双向记录差异
         import crnn_postmatch_bridge
 
-        partial, _ = crnn_postmatch_bridge.read_summary_via_crnn(img, cfg, inf, memo=None)
-        for name, cr_row in partial.items():
-            if name in results and cr_row.get("status") == "ok" and cr_row.get("value") != results[name].get("value"):
+        cr_crops = {}
+        cr_vprobs = {}
+        partial, _ = crnn_postmatch_bridge.read_summary_via_crnn(
+            img, cfg, inf, memo=memo, out_crops=cr_crops, out_valid_probs=cr_vprobs
+        )
+        for name, ocr_row in results.items():
+            cr_row = partial.get(name)
+            cr_val = cr_row.get("value") if cr_row and cr_row.get("status") == "ok" else None
+            ocr_val = ocr_row.get("value") if ocr_row.get("status") == "ok" else None
+            if (cr_val is not None or ocr_val is not None) and cr_val != ocr_val:
                 crnn_main_bridge.log_crnn_ab_diff(
                     "summary",
                     name,
-                    cr_row["value"],
-                    cr_row.get("score"),
-                    results[name].get("value"),
-                    results[name].get("score"),
+                    cr_val,
+                    cr_row.get("score") if cr_row else None,
+                    ocr_val,
+                    ocr_row.get("score"),
+                    valid_prob=cr_vprobs.get(name),
+                    crop_bgr=cr_crops.get(name),
                 )
     return results, summary_problems(results)
 
@@ -217,6 +229,8 @@ def summary_problems(results):
 def is_champion(engine, img, cfg, memo=None, roi_overrides=None):
     """总结页顶部的大字是不是"捍卫者"（拿冠军；被淘汰时是"全军覆没"）。配置里可以写几种（别的语言还没核实时）。
     memo：和 read_field 的一样，这一块没变就沿用上次的结果。"""
+    import crnn_diagnostics
+
     banner = cfg["banner"]
     names = [banner["champion"]] if isinstance(banner["champion"], str) else banner["champion"]
     pixel_roi = roi_overrides.get("banner") if roi_overrides else None
@@ -224,7 +238,8 @@ def is_champion(engine, img, cfg, memo=None, roi_overrides=None):
     before = memo.get("banner") if memo is not None else None
     if before is not None and "unchanged" in cfg and same_piece(before[0], piece, cfg["unchanged"]):
         return before[1]
-    result = engine(piece)
+    with crnn_diagnostics.caller_scope("mode_banner"):
+        result = engine(piece)
     found = any(name.lower() in text.lower() for text in result.txts or () for name in names)
     if memo is not None:
         memo["banner"] = (piece, found)
@@ -237,6 +252,8 @@ def detect_mode(engine, img, cfg, memo=None):
     每个玩法配了几种写法就认几种（配置里是列表，引擎偶尔读成简体也算）；只对上一行不算（别把普通大逃杀的
     总结页认成轮换玩法）。没配标签的玩法（还没实拍核对）直接跳过，不跑识别。
     memo：和 read_field 的一样，没变就不重读。"""
+    import crnn_diagnostics
+
     for key, mode in modes.summary_modes().items():
         rule = cfg.get(key)
         if not rule:
@@ -253,7 +270,8 @@ def detect_mode(engine, img, cfg, memo=None):
             if before is not None and "unchanged" in cfg and same_piece(before[0], piece, cfg["unchanged"]):
                 found.append(before[1])
                 continue
-            result = engine(piece)
+            with crnn_diagnostics.caller_scope("mode_banner"):
+                result = engine(piece)
             text = "".join(result.txts or ())
             names = names if isinstance(names, list) else [names]
             hit = any(name in text for name in names)
