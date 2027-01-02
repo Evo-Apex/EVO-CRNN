@@ -7,6 +7,9 @@ import hashlib
 import json
 import os
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,6 +23,13 @@ DEFAULT_VERSION = "0.9.0b3"
 DEFAULT_DAYS = 14
 DEFAULT_SALT = "evo-beta-0.9.0b3-v1"
 DEFAULT_DOWNLOAD_URL = "https://evotracker.cn/#download"
+BETA_HOST = "evo-beta.akare.space"
+BETA_ORIGIN_PREFIX = "https://evo-beta.akare.space/beta/0.9.0b3/"
+DEFAULT_PUSH_URL = "https://evo-beta.akare.space/beta/0.9.0b3/manifest"
+DEFAULT_WEIGHTS_BASE_URL = "https://evo-beta.akare.space/beta/0.9.0b3/weights/"
+ENV_ADMIN_TOKEN = "EVO_BETA_ADMIN_TOKEN"
+ENV_SESSION_FILE = "EVO_BETA_SESSION_FILE"
+MAX_OTA_BYTES_CAP = 1_048_576
 EMAIL_HEADERS = {"email", "邮箱", "mail"}
 
 
@@ -78,6 +88,222 @@ def _hash_email(salt: str, email: str) -> str:
 def _is_hex64(value: object) -> bool:
     """校验 64 位小写十六进制字符串"""
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _is_hex16(value: object) -> bool:
+    """校验十六位小写十六进制字符串"""
+    return isinstance(value, str) and len(value) == 16 and all(c in "0123456789abcdef" for c in value)
+
+
+def _is_allowed_beta_url(url: object, *, subprefix: str = "") -> bool:
+    """校验地址是否严格属于内测允许前缀"""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch.isspace() for ch in url) or "\\" in url or ".." in url:
+        return False
+    if not url.startswith(BETA_ORIGIN_PREFIX + subprefix):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme == "https" and parsed.netloc == BETA_HOST
+
+
+def _validate_policy(policy: dict) -> dict:
+    """校验可选云控策略字典结构"""
+    if not isinstance(policy, dict):
+        raise ValueError("策略字段必须为对象")
+    cloned = json.loads(json.dumps(policy, ensure_ascii=False))
+    if "config_rev" in cloned:
+        rev = cloned["config_rev"]
+        if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
+            raise ValueError("策略 config_rev 必须为非负整数")
+    for url_key in ("checkin_url", "telemetry_url"):
+        if url_key in cloned and not _is_allowed_beta_url(cloned[url_key]):
+            raise ValueError(f"策略地址超出内测允许前缀 {url_key}")
+    overrides = cloned.get("tester_overrides")
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise ValueError("策略 tester_overrides 必须为对象")
+        for tid, spec in overrides.items():
+            if not _is_hex16(tid) or not isinstance(spec, dict):
+                raise ValueError(f"策略覆写项无效 {tid}")
+    weights = cloned.get("weights")
+    if weights is not None:
+        if not isinstance(weights, dict):
+            raise ValueError("策略 weights 必须为对象")
+        for kind, spec in weights.items():
+            if kind not in ("crnn", "dart160") or not isinstance(spec, dict):
+                raise ValueError(f"策略权重项无效 {kind}")
+            if not _is_allowed_beta_url(spec.get("url"), subprefix="weights/"):
+                raise ValueError(f"权重下载地址超出白名单 {kind}")
+            if not _is_allowed_beta_url(spec.get("meta_url"), subprefix="weights/"):
+                raise ValueError(f"权重元数据地址超出白名单 {kind}")
+            if not _is_hex64(spec.get("sha256")) or not _is_hex64(spec.get("meta_sha256")):
+                raise ValueError(f"权重哈希必须为六十四位小写十六进制 {kind}")
+            max_bytes = spec.get("max_bytes", MAX_OTA_BYTES_CAP)
+            if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0 or max_bytes > MAX_OTA_BYTES_CAP:
+                raise ValueError(f"权重大小上限无效 {kind}")
+    return cloned
+
+
+def _origin_of(url: str) -> str:
+    """提取地址的协议与主机来源"""
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return url.strip().rstrip("/").lower()
+
+
+def _resolve_session_path(cli_session_file: str | None = None) -> Path:
+    """解析运维登录会话文件路径"""
+    if cli_session_file:
+        return Path(cli_session_file)
+    env_path = os.environ.get(ENV_SESSION_FILE, "").strip()
+    if env_path:
+        return Path(env_path)
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    return base / "EvoBetaOps" / "session.json"
+
+
+def _load_session(path: Path) -> dict | None:
+    """读取本机运维会话 JSON"""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_session_expired(session: dict, now: datetime | None = None) -> bool:
+    """判断本机运维会话是否已过期"""
+    exp_raw = session.get("expires_at")
+    if not exp_raw:
+        return False
+    exp_dt = _parse_utc_iso(str(exp_raw))
+    if exp_dt is None:
+        return False
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    return exp_dt <= now_dt
+
+
+def resolve_push_token(
+    cli_token: str | None = None,
+    *,
+    session_file: str | None = None,
+    target_url: str | None = None,
+) -> str | None:
+    """按参数 环境变量 本机登录会话顺序解析推送令牌"""
+    if cli_token:
+        return cli_token.strip()
+    env_val = os.environ.get(ENV_ADMIN_TOKEN, "").strip()
+    if env_val:
+        return env_val
+    session = _load_session(_resolve_session_path(session_file))
+    if not session:
+        return None
+    sess_token = str(session.get("access_token") or "").strip()
+    if not sess_token:
+        return None
+    sess_origin = str(session.get("origin") or "").strip()
+    if target_url and sess_origin and _origin_of(sess_origin) != _origin_of(target_url):
+        return None
+    if _is_session_expired(session):
+        return None
+    return sess_token
+
+
+def push_signed_manifest(
+    manifest: dict,
+    *,
+    url: str = DEFAULT_PUSH_URL,
+    token: str,
+    timeout: float = 30.0,
+) -> dict:
+    """推送已签名的内测清单到云端受保护接口"""
+    if not _is_allowed_beta_url(url):
+        raise ValueError(f"推送地址不在允许的内测前缀内 {url}")
+    if not token or not str(token).strip():
+        raise ValueError("缺少推送鉴权令牌")
+    data = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {str(token).strip()}",
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return {"ok": True, "status": resp.status}
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {"ok": True, "status": resp.status}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"推送清单失败 状态码 {exc.code} {body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"推送清单网络错误 {exc.reason}") from exc
+
+
+def _build_weight_entry(kind: str, onnx_path: Path) -> dict:
+    """根据本地权重与元数据计算签名清单条目"""
+    if kind not in ("crnn", "dart160"):
+        raise ValueError(f"不支持的权重类型 {kind}")
+    target = Path(onnx_path)
+    if not target.is_file():
+        raise FileNotFoundError(f"权重文件不存在 {target}")
+    meta_path = target.with_suffix(target.suffix + ".meta.json")
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"权重元数据文件不存在 {meta_path}")
+    onnx_bytes = target.read_bytes()
+    meta_bytes = meta_path.read_bytes()
+    if len(onnx_bytes) > MAX_OTA_BYTES_CAP:
+        raise ValueError(f"权重文件超过一兆字节上限 {target}")
+    meta_obj = json.loads(meta_bytes.decode("utf-8"))
+    model_id = str(meta_obj.get("release_version") or "bundled") if isinstance(meta_obj, dict) else "bundled"
+    max_bytes = min(max(len(onnx_bytes) + 4096, 131072), MAX_OTA_BYTES_CAP)
+    return {
+        "id": model_id,
+        "url": f"{DEFAULT_WEIGHTS_BASE_URL}{target.name}",
+        "sha256": hashlib.sha256(onnx_bytes).hexdigest(),
+        "meta_url": f"{DEFAULT_WEIGHTS_BASE_URL}{meta_path.name}",
+        "meta_sha256": hashlib.sha256(meta_bytes).hexdigest(),
+        "max_bytes": max_bytes,
+    }
+
+
+def _apply_override(policy: dict, spec: str, salt: str) -> None:
+    """解析单人覆写参数并写入策略字典"""
+    if "=" not in spec:
+        raise ValueError(f"覆写参数缺少等号 {spec}")
+    left, right = spec.split("=", 1)
+    ident = left.strip().lower()
+    if "@" in ident:
+        if not _validate_email(ident):
+            raise ValueError(f"覆写邮箱格式无效 {ident}")
+        tid = _hash_email(salt, ident)[:16]
+    else:
+        if not _is_hex16(ident):
+            raise ValueError(f"覆写标识必须为邮箱或十六位十六进制 {ident}")
+        tid = ident
+    rhs = right.strip()
+    if rhs.startswith("{"):
+        ov_obj = json.loads(rhs)
+        if not isinstance(ov_obj, dict):
+            raise ValueError("覆写 JSON 必须为对象")
+    else:
+        ov_obj = {"mode": rhs}
+    overrides = policy.setdefault("tester_overrides", {})
+    existing = overrides.get(tid)
+    if isinstance(existing, dict):
+        merged = dict(existing)
+        merged.update(ov_obj)
+        overrides[tid] = merged
+    else:
+        overrides[tid] = ov_obj
 
 
 def generate_keypair_files(out_path, *, force: bool = False, allow_repo_path: bool = False) -> dict:
@@ -167,6 +393,7 @@ def build_signed_manifest(
     salt: str = DEFAULT_SALT,
     download_url: str = DEFAULT_DOWNLOAD_URL,
     issued_at: datetime | None = None,
+    policy: dict | None = None,
 ) -> dict:
     """使用私钥构建并自检已签名的内测清单"""
     if not version or not isinstance(version, str):
@@ -202,6 +429,8 @@ def build_signed_manifest(
         "download_url": download_url,
         "hashes": hashes,
     }
+    if policy is not None:
+        payload["policy"] = _validate_policy(policy)
     canonical = _canonical_payload_bytes(payload)
     sig_bytes = private_key.sign(canonical)
     signature = base64.b64encode(sig_bytes).decode("ascii")
@@ -288,6 +517,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--salt", default=DEFAULT_SALT)
     p_sign.add_argument("--download-url", default=DEFAULT_DOWNLOAD_URL)
     p_sign.add_argument("--out", default="beta_pass.json")
+    p_sign.add_argument("--policy", default=None)
+    p_sign.add_argument("--set-rev", type=int, default=None)
+    p_sign.add_argument("--override", action="append", default=[])
+    p_sign.add_argument("--weight", action="append", default=[])
+    p_sign.add_argument("--push", action="store_true")
+    p_sign.add_argument("--push-url", default=DEFAULT_PUSH_URL)
+    p_sign.add_argument("--session-file", default=None)
+    p_sign.add_argument("--token", default=None)
 
     p_verify = sub.add_parser("verify", help="校验已签发清单")
     p_verify.add_argument("--manifest", required=True)
@@ -312,6 +549,25 @@ def main(argv=None) -> int:
             return 0
         if args.command == "sign":
             emails = load_emails(args.emails)
+            policy: dict | None = None
+            if args.policy:
+                loaded_policy = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+                if not isinstance(loaded_policy, dict):
+                    raise ValueError("策略文件必须为 JSON 对象")
+                policy = loaded_policy
+            if args.set_rev is not None or args.override or args.weight:
+                if policy is None:
+                    policy = {}
+            if args.set_rev is not None:
+                policy["config_rev"] = args.set_rev
+            for spec in args.override:
+                _apply_override(policy, spec, args.salt)
+            for wspec in args.weight:
+                if "=" not in wspec:
+                    raise ValueError(f"权重参数缺少等号 {wspec}")
+                kind, wpath = wspec.split("=", 1)
+                entry = _build_weight_entry(kind.strip(), Path(wpath.strip()))
+                policy.setdefault("weights", {})[kind.strip()] = entry
             manifest = build_signed_manifest(
                 args.key,
                 emails,
@@ -320,11 +576,18 @@ def main(argv=None) -> int:
                 days=args.days,
                 salt=args.salt,
                 download_url=args.download_url,
+                policy=policy,
             )
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(f"签发完成 输出 {out_path} 哈希条数 {len(manifest['payload']['hashes'])}")
+            if args.push:
+                tok = resolve_push_token(args.token, session_file=args.session_file, target_url=args.push_url)
+                if not tok:
+                    raise ValueError("未找到可用的推送鉴权令牌 请先登录运维会话或传入 token 参数")
+                res = push_signed_manifest(manifest, url=args.push_url, token=tok)
+                print(f"推送完成 地址 {args.push_url} 结果 {res}")
             return 0
         if args.command == "verify":
             ok, message = verify_manifest_file(

@@ -6,7 +6,7 @@ import json
 import os
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +25,8 @@ CLOCK_SKEW_SECONDS = 300
 BUNDLED_MANIFEST_PATH = APP_DIR / "config" / "beta_pass.json"
 REMOTE_CACHE_PATH = DB_PATH.parent / "beta_pass_remote.json"
 GRACE_STORE_PATH = DB_PATH.parent / "beta_pass_grace.bin"
+ENV_BETA_TESTER_ID = "EVO_BETA_TESTER_ID"
+ENV_BETA_MANIFEST_PATH = "EVO_BETA_MANIFEST_PATH"
 
 _ERROR_PRIORITY = {
     "expired": 4,
@@ -53,6 +55,8 @@ class VerifiedManifest:
     raw: dict
     issued_ts: float
     expires_ts: float
+    policy: dict = field(default_factory=dict)
+    config_rev: int = 0
 
     @property
     def expires_date(self) -> str:
@@ -74,6 +78,7 @@ class GateDecision:
     offline_grace: bool = False
     manifest: VerifiedManifest | None = None
     email_masked: str = ""
+    tester_id: str = ""
 
 
 def is_gate_enabled() -> bool:
@@ -122,6 +127,11 @@ def _parse_utc_iso(value) -> datetime | None:
 def _is_hex64(value) -> bool:
     """判断是否 64 位小写十六进制字符串"""
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _is_hex16(value) -> bool:
+    """判断是否 16 位小写十六进制字符串"""
+    return isinstance(value, str) and len(value) == 16 and all(c in "0123456789abcdef" for c in value)
 
 
 def _verify_ed25519(pub_bytes: bytes, sig_bytes: bytes, message: bytes) -> bool:
@@ -194,6 +204,18 @@ def verify_manifest(
     if _now_utc(now) > expires_dt:
         return None, "expired"
 
+    raw_policy = payload.get("policy")
+    if raw_policy is None:
+        policy_dict = {}
+        config_rev = 0
+    else:
+        if not isinstance(raw_policy, dict):
+            return None, "invalid_manifest"
+        config_rev = raw_policy.get("config_rev", 0)
+        if isinstance(config_rev, bool) or not isinstance(config_rev, int) or config_rev < 0:
+            return None, "invalid_manifest"
+        policy_dict = dict(raw_policy)
+
     manifest = VerifiedManifest(
         version=version,
         issuer=issuer,
@@ -207,6 +229,8 @@ def verify_manifest(
         raw=raw,
         issued_ts=issued_dt.timestamp(),
         expires_ts=expires_dt.timestamp(),
+        policy=policy_dict,
+        config_rev=int(config_rev),
     )
     return manifest, "ok"
 
@@ -293,7 +317,8 @@ def load_active_manifest(
         return None, "missing_manifest"
 
     best_manifest: VerifiedManifest | None = None
-    best_local_ts: float | None = None
+    best_key: tuple[int, float] | None = None
+    best_local_key: tuple[int, float] | None = None
     best_error = "missing_manifest"
     for source, raw in candidates:
         manifest, err = verify_manifest(raw, pubkey, version, source=source, now=now)
@@ -301,18 +326,20 @@ def load_active_manifest(
             if _ERROR_PRIORITY.get(err, 0) > _ERROR_PRIORITY.get(best_error, -1):
                 best_error = err
             continue
+        key = (manifest.config_rev, manifest.issued_ts)
         if source in ("bundled", "cache"):
-            if best_local_ts is None or manifest.issued_ts > best_local_ts:
-                best_local_ts = manifest.issued_ts
-        if best_manifest is None or manifest.issued_ts > best_manifest.issued_ts:
+            if best_local_key is None or key > best_local_key:
+                best_local_key = key
+        if best_manifest is None or best_key is None or key > best_key:
             best_manifest = manifest
-        elif source == "remote" and manifest.issued_ts == best_manifest.issued_ts:
+            best_key = key
+        elif source == "remote" and key == best_key:
             best_manifest = manifest
 
-    if best_manifest is None:
+    if best_manifest is None or best_key is None:
         return None, best_error
 
-    if best_manifest.source == "remote" and (best_local_ts is None or best_manifest.issued_ts >= best_local_ts):
+    if best_manifest.source == "remote" and (best_local_key is None or best_key >= best_local_key):
         try:
             _save_json_atomic(cache, best_manifest.raw)
         except OSError as exc:
@@ -368,6 +395,7 @@ def _decision_from_manifest(
     message: str,
     offline_grace: bool = False,
     email_masked: str = "",
+    tester_id: str = "",
 ) -> GateDecision:
     """根据已验签清单构造门禁裁决对象"""
     return GateDecision(
@@ -381,6 +409,7 @@ def _decision_from_manifest(
         offline_grace=offline_grace,
         manifest=manifest,
         email_masked=email_masked,
+        tester_id=tester_id,
     )
 
 
@@ -406,6 +435,7 @@ def check_existing_account(
         local_email = local.get("email", "")
         masked = account.mask(local_email)
         if check_grace_record(local["id"], local_email, manifest, grace_path=grace_path, now=now):
+            eh_local = hash_email(manifest.salt, local_email)
             return _decision_from_manifest(
                 manifest,
                 allowed=True,
@@ -413,6 +443,7 @@ def check_existing_account(
                 message="",
                 offline_grace=True,
                 email_masked=masked,
+                tester_id=eh_local[:16],
             )
         return _decision_from_manifest(
             manifest,
@@ -431,7 +462,14 @@ def check_existing_account(
             save_grace_record(server_acct["id"], eh, manifest, grace_path=grace_path, now=now)
         except OSError as exc:
             EVO_LOGW("beta_pass", f"写入离线宽限记录失败 {exc}")
-        return _decision_from_manifest(manifest, allowed=True, status="allowed", message="", email_masked=masked)
+        return _decision_from_manifest(
+            manifest,
+            allowed=True,
+            status="allowed",
+            message="",
+            email_masked=masked,
+            tester_id=eh[:16],
+        )
     return _decision_from_manifest(manifest, allowed=False, status="not_whitelisted", message=DENIED_MESSAGE, email_masked=masked)
 
 
@@ -476,7 +514,14 @@ def verify_gate_login(
         save_grace_record(acct["id"], eh, manifest, grace_path=grace_path, now=now)
     except OSError as exc:
         EVO_LOGW("beta_pass", f"写入离线宽限记录失败 {exc}")
-    return _decision_from_manifest(manifest, allowed=True, status="allowed", message="", email_masked=masked)
+    return _decision_from_manifest(
+        manifest,
+        allowed=True,
+        status="allowed",
+        message="",
+        email_masked=masked,
+        tester_id=eh[:16],
+    )
 
 
 def _default_ui_runner():
@@ -519,6 +564,75 @@ def enforce_startup_gate(*, ui_runner=None, fetch_remote: bool = True, now=None)
     if final.allowed:
         _active_decision = final
     return final
+
+
+def get_active_decision() -> GateDecision | None:
+    """返回当前进程内生效的门禁裁决"""
+    return _active_decision
+
+
+def set_active_decision(decision: GateDecision | None) -> None:
+    """设置当前进程内生效的门禁裁决"""
+    global _active_decision
+    _active_decision = decision
+
+
+def export_subprocess_env() -> dict[str, str]:
+    """生成透传给采集子进程的内测标识与本地清单环境变量"""
+    if not is_gate_enabled():
+        return {}
+    decision = _active_decision
+    if decision is None or not _is_hex16(decision.tester_id):
+        return {}
+    manifest_path = REMOTE_CACHE_PATH if REMOTE_CACHE_PATH.is_file() else BUNDLED_MANIFEST_PATH
+    return {
+        ENV_BETA_TESTER_ID: decision.tester_id,
+        ENV_BETA_MANIFEST_PATH: str(manifest_path),
+    }
+
+
+def active_tester_id() -> str:
+    """返回当前生效的十六位内测匿名标识"""
+    if not is_gate_enabled():
+        return ""
+    if _active_decision is not None and _is_hex16(_active_decision.tester_id):
+        return _active_decision.tester_id
+    env_tid = os.environ.get(ENV_BETA_TESTER_ID, "").strip().lower()
+    return env_tid if _is_hex16(env_tid) else ""
+
+
+def load_subprocess_manifest() -> VerifiedManifest | None:
+    """子进程仅从本地已验签清单加载配置 不发起网络请求"""
+    if not is_gate_enabled():
+        return None
+    pubkey = beta_gate_config.BETA_PUBLIC_KEY_B64
+    version = beta_gate_config.BETA_TARGET_VERSION
+    paths_to_check: list[tuple[str, Path]] = []
+    env_manifest = os.environ.get(ENV_BETA_MANIFEST_PATH, "").strip()
+    if env_manifest:
+        paths_to_check.append(("env", Path(env_manifest)))
+    paths_to_check.append(("cache", REMOTE_CACHE_PATH))
+    paths_to_check.append(("bundled", BUNDLED_MANIFEST_PATH))
+
+    best: VerifiedManifest | None = None
+    best_key: tuple[int, float] | None = None
+    seen: set[str] = set()
+    for source, path in paths_to_check:
+        norm = os.path.normcase(str(path))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        raw = _read_json_file(path)
+        if raw is None:
+            continue
+        manifest, _ = verify_manifest(raw, pubkey, version, source=source)
+        if manifest is None:
+            continue
+        key = (manifest.config_rev, manifest.issued_ts)
+        if best is None or best_key is None or key > best_key:
+            best = manifest
+            best_key = key
+    return best
 
 
 def ui_badge_info() -> dict | None:
