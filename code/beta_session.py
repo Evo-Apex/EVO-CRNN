@@ -23,6 +23,10 @@ from evo_log import EVO_LOGW
 _CRNN_MODES = frozenset({"primary", "primary_audit"})
 _FLUSH_INTERVAL_S = 60.0
 _MEM_SAMPLE_INTERVAL_S = 10.0
+_ACTIVE_SESSION_LOCK = threading.Lock()
+_ACTIVE_SESSION: Any = None
+_MANUAL_TRAY_SYNC_LOCK = threading.Lock()
+_MANUAL_TRAY_SYNC_TS = -1e9
 
 
 def _round_mb(value: Any) -> float | None:
@@ -229,7 +233,13 @@ class BetaCollectSession:
                     on_manifest=self._on_manifest_updated,
                     is_in_match=lambda: self._in_match_active,
                     current_rev_provider=lambda: self.manifest.config_rev if self.manifest else 0,
+                    interval_s=self.effective_policy.checkin_interval_s if self.effective_policy else beta_ota.CHECKIN_INTERVAL_S,
                 )
+                with _ACTIVE_SESSION_LOCK:
+                    global _ACTIVE_SESSION
+                    _ACTIVE_SESSION = self
+                if self.manifest is not None:
+                    self._sync_weights_async(self.manifest)
 
     def _gate_active(self) -> bool:
         return beta_pass.is_gate_enabled() and bool(self.tester_id)
@@ -247,6 +257,8 @@ class BetaCollectSession:
         eff = self.trial_mgr.resolve_policy(pol)
         self.effective_policy = eff
         _apply_effective_policy(eff)
+        if self._scheduler is not None:
+            self._scheduler.set_interval(eff.checkin_interval_s)
         return eff
 
     def _build_checkin(self, state: str) -> dict[str, Any] | None:
@@ -263,16 +275,38 @@ class BetaCollectSession:
             last_match_ok=self._last_match_ok,
         )
 
+    def _sync_effective_weights(self, manifest: beta_pass.VerifiedManifest) -> dict[str, Path]:
+        if not self._gate_active() or self._in_match_active:
+            return {}
+        merged = beta_ota.merge_effective_weights(manifest.policy, self.tester_id)
+        if not merged:
+            return {}
+        with self._ota_lock:
+            return beta_ota.sync_signed_weights(merged, in_match_active=self._in_match_active)
+
+    def _sync_weights_async(self, manifest: beta_pass.VerifiedManifest) -> None:
+        if not self._gate_active() or self._in_match_active:
+            return
+        threading.Thread(
+            target=self._sync_effective_weights,
+            args=(manifest,),
+            name="evo-beta-ota-sync",
+            daemon=True,
+        ).start()
+
     def _on_manifest_updated(self, manifest: beta_pass.VerifiedManifest) -> None:
         with self._lock:
             self.manifest = manifest
             if self._in_match_active:
                 return
         self._apply_policy()
-        weights = manifest.policy.get("weights") if isinstance(manifest.policy, dict) else None
-        if isinstance(weights, dict) and not self._in_match_active:
-            with self._ota_lock:
-                beta_ota.sync_signed_weights(weights, in_match_active=self._in_match_active)
+        self._sync_effective_weights(manifest)
+
+    def request_manual_sync(self, *, debounce_s: float = beta_ota.MANUAL_SYNC_DEBOUNCE_S, clock=time.monotonic) -> bool:
+        """手动触发单次大厅签到与灰度权重同步 受防抖与非局内门控"""
+        if not self._gate_active() or self._in_match_active or self._scheduler is None:
+            return False
+        return self._scheduler.trigger_manual_sync(debounce_s=debounce_s, clock=clock)
 
     def emit_init(
         self,
@@ -581,9 +615,32 @@ class BetaCollectSession:
         self.audit_runner.cancel()
         if self._scheduler is not None:
             self._scheduler.stop()
+        with _ACTIVE_SESSION_LOCK:
+            global _ACTIVE_SESSION
+            if _ACTIVE_SESSION is self:
+                _ACTIVE_SESSION = None
 
 
-def start_tray_beta_checkin() -> threading.Thread | None:
+def trigger_manual_beta_sync(*, in_match_active: bool = False, debounce_s: float = beta_ota.MANUAL_SYNC_DEBOUNCE_S, clock=time.monotonic) -> bool:
+    """门禁启用且非局内时防抖触发一次即时清单与灰度权重同步"""
+    if not beta_pass.is_gate_enabled() or in_match_active:
+        return False
+    with _ACTIVE_SESSION_LOCK:
+        sess = _ACTIVE_SESSION
+    if sess is not None:
+        return sess.request_manual_sync(debounce_s=debounce_s, clock=clock)
+    min_gap = max(beta_ota.MANUAL_SYNC_DEBOUNCE_S, float(debounce_s))
+    now = float(clock())
+    with _MANUAL_TRAY_SYNC_LOCK:
+        global _MANUAL_TRAY_SYNC_TS
+        if now - _MANUAL_TRAY_SYNC_TS < min_gap:
+            return False
+        _MANUAL_TRAY_SYNC_TS = now
+    start_tray_beta_checkin(state="lobby_idle")
+    return True
+
+
+def start_tray_beta_checkin(*, state: str = "startup") -> threading.Thread | None:
     """托盘启动通过门禁后在后台执行非阻塞启动签到"""
     if not beta_pass.is_gate_enabled():
         return None
@@ -600,7 +657,7 @@ def start_tray_beta_checkin() -> threading.Thread | None:
             payload = _build_checkin_payload(
                 tester_id=tester_id,
                 pass_issued_at=manifest.issued_at,
-                state="startup",
+                state=state,
                 trial_done=int(trial_mgr.state.get("trial_done", 0)),
                 eff=eff,
                 manifest_source=_manifest_source_label(manifest, decision),
@@ -612,6 +669,9 @@ def start_tray_beta_checkin() -> threading.Thread | None:
                 current_rev=manifest.config_rev,
             )
             active_manifest = updated if ok and updated is not None else manifest
+            merged_weights = beta_ota.merge_effective_weights(active_manifest.policy, tester_id)
+            if merged_weights:
+                beta_ota.sync_signed_weights(merged_weights, in_match_active=False)
             eff_latest = trial_mgr.resolve_policy(active_manifest.policy)
             if beta_trial.is_below_min_build(beta_gate_config.BETA_TARGET_VERSION, eff_latest.min_build):
                 EVO_LOGW("beta_session", f"当前版本低于内测建议最低构建 {eff_latest.min_build} 请及时更新")

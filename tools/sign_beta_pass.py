@@ -275,20 +275,42 @@ def _build_weight_entry(kind: str, onnx_path: Path) -> dict:
     }
 
 
+def _resolve_override_tid(ident_raw: str, salt: str) -> str:
+    """将邮箱或十六位匿名标识统一解析为十六位测试者编号"""
+    ident = ident_raw.strip().lower()
+    if "@" in ident:
+        if not _validate_email(ident):
+            raise ValueError(f"覆写邮箱格式无效 {ident}")
+        return _hash_email(salt, ident)[:16]
+    if not _is_hex16(ident):
+        raise ValueError(f"覆写标识必须为邮箱或十六位十六进制 {ident}")
+    return ident
+
+
+def _merge_tester_override(policy: dict, tid: str, ov_obj: dict) -> None:
+    """合并单人覆写字典并深度合并灰度权重子字典"""
+    overrides = policy.setdefault("tester_overrides", {})
+    existing = overrides.get(tid)
+    if isinstance(existing, dict):
+        merged = dict(existing)
+        for k, v in ov_obj.items():
+            if k == "weights" and isinstance(v, dict) and isinstance(merged.get("weights"), dict):
+                w_merged = dict(merged["weights"])
+                w_merged.update(v)
+                merged["weights"] = w_merged
+            else:
+                merged[k] = v
+        overrides[tid] = merged
+    else:
+        overrides[tid] = dict(ov_obj)
+
+
 def _apply_override(policy: dict, spec: str, salt: str) -> None:
     """解析单人覆写参数并写入策略字典"""
     if "=" not in spec:
         raise ValueError(f"覆写参数缺少等号 {spec}")
     left, right = spec.split("=", 1)
-    ident = left.strip().lower()
-    if "@" in ident:
-        if not _validate_email(ident):
-            raise ValueError(f"覆写邮箱格式无效 {ident}")
-        tid = _hash_email(salt, ident)[:16]
-    else:
-        if not _is_hex16(ident):
-            raise ValueError(f"覆写标识必须为邮箱或十六位十六进制 {ident}")
-        tid = ident
+    tid = _resolve_override_tid(left, salt)
     rhs = right.strip()
     if rhs.startswith("{"):
         ov_obj = json.loads(rhs)
@@ -296,14 +318,41 @@ def _apply_override(policy: dict, spec: str, salt: str) -> None:
             raise ValueError("覆写 JSON 必须为对象")
     else:
         ov_obj = {"mode": rhs}
-    overrides = policy.setdefault("tester_overrides", {})
-    existing = overrides.get(tid)
-    if isinstance(existing, dict):
-        merged = dict(existing)
-        merged.update(ov_obj)
-        overrides[tid] = merged
+    _merge_tester_override(policy, tid, ov_obj)
+
+
+def _apply_override_json(policy: dict, spec: str, salt: str) -> None:
+    """解析单人 JSON 文本或文件覆写参数并合并到策略字典"""
+    if "=" not in spec:
+        raise ValueError(f"覆写 JSON 参数缺少等号 {spec}")
+    left, right = spec.split("=", 1)
+    tid = _resolve_override_tid(left, salt)
+    rhs = right.strip()
+    candidate = Path(rhs)
+    raw_text = candidate.read_text(encoding="utf-8") if (not rhs.startswith("{") and candidate.is_file()) else rhs
+    ov_obj = json.loads(raw_text)
+    if not isinstance(ov_obj, dict):
+        raise ValueError("覆写 JSON 内容必须为对象")
+    _merge_tester_override(policy, tid, ov_obj)
+
+
+def _apply_canary_weight(policy: dict, ident_raw: str, wspec: str, salt: str) -> None:
+    """解析单人灰度权重并写入对应测试者覆写表"""
+    if "=" not in wspec:
+        raise ValueError(f"灰度权重参数缺少等号 {wspec}")
+    tid = _resolve_override_tid(ident_raw, salt)
+    kind_raw, target_raw = wspec.split("=", 1)
+    kind = kind_raw.strip()
+    if kind not in ("crnn", "dart160"):
+        raise ValueError(f"不支持的灰度权重类型 {kind}")
+    target = target_raw.strip()
+    if target.lower() == "null":
+        entry: dict | str | None = None
+    elif target.lower() == "bundled":
+        entry = "bundled"
     else:
-        overrides[tid] = ov_obj
+        entry = _build_weight_entry(kind, Path(target))
+    _merge_tester_override(policy, tid, {"weights": {kind: entry}})
 
 
 def generate_keypair_files(out_path, *, force: bool = False, allow_repo_path: bool = False) -> dict:
@@ -520,6 +569,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--policy", default=None)
     p_sign.add_argument("--set-rev", type=int, default=None)
     p_sign.add_argument("--override", action="append", default=[])
+    p_sign.add_argument("--override-json", action="append", default=[])
+    p_sign.add_argument("--canary-weight", nargs=2, action="append", default=[])
     p_sign.add_argument("--weight", action="append", default=[])
     p_sign.add_argument("--push", action="store_true")
     p_sign.add_argument("--push-url", default=DEFAULT_PUSH_URL)
@@ -555,13 +606,17 @@ def main(argv=None) -> int:
                 if not isinstance(loaded_policy, dict):
                     raise ValueError("策略文件必须为 JSON 对象")
                 policy = loaded_policy
-            if args.set_rev is not None or args.override or args.weight:
+            if args.set_rev is not None or args.override or args.override_json or args.canary_weight or args.weight:
                 if policy is None:
                     policy = {}
             if args.set_rev is not None:
                 policy["config_rev"] = args.set_rev
             for spec in args.override:
                 _apply_override(policy, spec, args.salt)
+            for jspec in args.override_json:
+                _apply_override_json(policy, jspec, args.salt)
+            for ident_raw, cwspec in args.canary_weight:
+                _apply_canary_weight(policy, ident_raw, cwspec, args.salt)
             for wspec in args.weight:
                 if "=" not in wspec:
                     raise ValueError(f"权重参数缺少等号 {wspec}")

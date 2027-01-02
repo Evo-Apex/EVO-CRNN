@@ -778,5 +778,174 @@ class TestGate6EndToEndInspectZip(unittest.TestCase):
             self.assertGreaterEqual(cli_card["crnn_ab"]["total_lines"], 1)
 
 
+class TestCanaryWeightsAndFastDebug(unittest.TestCase):
+    """专项联调补强单测 覆盖单人灰度权重 不打断试验 极速签到防抖与签发参数"""
+
+    def test_canary_weight_merge_and_bundled_clear(self):
+        """校验单人灰度权重合并与显式置空或内置回退"""
+        tid = "0123456789abcdef"
+        policy = {
+            "weights": {"crnn": {"id": "v2.3"}, "dart160": {"id": "v2"}},
+            "tester_overrides": {
+                tid: {"weights": {"crnn": {"id": "v2.4-canary"}, "dart160": None}},
+            },
+        }
+        merged = beta_ota.merge_effective_weights(policy, tid)
+        self.assertEqual(merged["crnn"]["id"], "v2.4-canary")
+        self.assertIsNone(merged["dart160"])
+        other_merged = beta_ota.merge_effective_weights(policy, "fedcba9876543210")
+        self.assertEqual(other_merged["crnn"]["id"], "v2.3")
+        self.assertEqual(other_merged["dart160"]["id"], "v2")
+
+        # 显式指定 bundled 或 null 清除已有热更索引并回退随包权重
+        with tempfile.TemporaryDirectory() as tmp:
+            ota_dir = Path(tmp) / "ota"
+            ota_dir.mkdir()
+            onnx_bytes = b"valid-canary-bytes"
+            meta_bytes = json.dumps({"release_version": "v2.4-canary"}).encode("utf-8")
+            sha = hashlib.sha256(onnx_bytes).hexdigest()
+            msha = hashlib.sha256(meta_bytes).hexdigest()
+            (ota_dir / "canary.onnx").write_bytes(onnx_bytes)
+            (ota_dir / "ota_active.json").write_text(
+                json.dumps({"crnn": {"id": "v2.4-canary", "filename": "canary.onnx", "sha256": sha, "meta_sha256": msha}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(beta_gate_config, "BETA_GATE_ENABLED", True):
+                self.assertIsNotNone(beta_ota.active_weight_path("crnn", ota_dir=ota_dir))
+                beta_ota.sync_signed_weights({"crnn": "bundled"}, in_match_active=False, ota_dir=ota_dir)
+                self.assertIsNone(beta_ota.active_weight_path("crnn", ota_dir=ota_dir))
+
+    def test_non_mode_override_preserves_trial_and_clamps_checkin_interval(self):
+        """校验单改参数与灰度权重不打断三加三 且签到间隔钳制在安全区间"""
+        tid = "0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = beta_trial.BetaTrialManager(tid, state_path=Path(tmp) / "trial.json")
+            pol_params_only = {
+                "config_rev": 5,
+                "defaults": {"trial_enabled": True, "backend": "cv2", "summary_min_conf": 0.90},
+                "tester_overrides": {
+                    tid: {
+                        "summary_min_conf": 0.85,
+                        "ab_crops_enabled": False,
+                        "checkin_interval_s": 30,
+                        "weights": {"crnn": {"id": "v2.4"}},
+                    }
+                },
+            }
+            eff = mgr.resolve_policy(pol_params_only, env={})
+            self.assertEqual(eff.phase, "trial_3v3")
+            self.assertEqual(eff.trial_idx, 1)
+            self.assertEqual(eff.mode_source, "trial")
+            self.assertAlmostEqual(eff.summary_min_conf, 0.85)
+            self.assertFalse(eff.ab_crops_enabled)
+            self.assertEqual(eff.checkin_interval_s, 120.0)
+
+            # 超上限钳制到三千六百秒
+            pol_hi = {
+                "defaults": {"trial_enabled": True},
+                "tester_overrides": {tid: {"checkin_interval_s": 99999}},
+            }
+            self.assertEqual(mgr.resolve_policy(pol_hi, env={}).checkin_interval_s, 3600.0)
+
+            # 显式指定 mode 或 trial_enabled=False 才进入 override
+            pol_mode = {
+                "defaults": {"trial_enabled": True},
+                "tester_overrides": {tid: {"mode": "shadow", "checkin_interval_s": 180}},
+            }
+            eff_m = mgr.resolve_policy(pol_mode, env={})
+            self.assertEqual(eff_m.phase, "override")
+            self.assertIsNone(eff_m.trial_idx)
+            self.assertEqual(eff_m.mode, "shadow")
+            self.assertEqual(eff_m.checkin_interval_s, 180.0)
+
+            pol_no_trial = {
+                "defaults": {"trial_enabled": True, "after_trial_mode": "primary_audit"},
+                "tester_overrides": {tid: {"trial_enabled": False}},
+            }
+            eff_nt = mgr.resolve_policy(pol_no_trial, env={})
+            self.assertEqual(eff_nt.phase, "override")
+            self.assertIsNone(eff_nt.trial_idx)
+            self.assertEqual(eff_nt.mode, "primary_audit")
+
+    def test_manual_sync_debounce_and_gate_boundaries(self):
+        """校验手动同步仅门禁启用且非局内放行并遵守十五秒防抖"""
+        now_box = [100.0]
+        in_match = [False]
+        triggered = []
+
+        sched = beta_ota.CheckinScheduler(
+            lambda _st: {"ok": True},
+            lambda: "https://evo-beta.akare.space/beta/0.9.0b3/checkin",
+            is_in_match=lambda: in_match[0],
+        )
+        self.assertEqual(sched.set_interval(60.0), 120.0)
+        self.assertEqual(sched.set_interval(5000.0), 3600.0)
+        self.assertEqual(sched.set_interval(240.0), 240.0)
+
+        with mock.patch.object(sched, "trigger_async", side_effect=lambda st="lobby_idle": triggered.append(st)):
+            with mock.patch.object(beta_gate_config, "BETA_GATE_ENABLED", False):
+                self.assertFalse(sched.trigger_manual_sync(clock=lambda: now_box[0]))
+            with mock.patch.object(beta_gate_config, "BETA_GATE_ENABLED", True):
+                in_match[0] = True
+                self.assertFalse(sched.trigger_manual_sync(clock=lambda: now_box[0]))
+                in_match[0] = False
+                self.assertTrue(sched.trigger_manual_sync(clock=lambda: now_box[0]))
+                now_box[0] += 10.0
+                self.assertFalse(sched.trigger_manual_sync(clock=lambda: now_box[0]))
+                now_box[0] += 6.0
+                self.assertTrue(sched.trigger_manual_sync(clock=lambda: now_box[0]))
+        self.assertEqual(triggered, ["lobby_idle", "lobby_idle"])
+
+    def test_sign_beta_pass_override_json_and_canary_weight_cli(self):
+        """校验签发脚本一行定向灰度覆写与权重参数"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            key_path = tdir / "ed25519.pem"
+            info = sign_beta_pass.generate_keypair_files(key_path, allow_repo_path=True)
+            emails_path = tdir / "emails.txt"
+            emails_path.write_text("alice@example.com\n", encoding="utf-8")
+            ov_file = tdir / "ov.json"
+            ov_file.write_text(json.dumps({"checkin_interval_s": 180, "summary_min_conf": 0.86}), encoding="utf-8")
+            onnx_path = tdir / "canary_v24.onnx"
+            onnx_path.write_bytes(b"canary-onnx-data")
+            (tdir / "canary_v24.onnx.meta.json").write_text(json.dumps({"release_version": "v2.4-canary"}), encoding="utf-8")
+            out_path = tdir / "beta_pass.json"
+
+            rc = sign_beta_pass.main(
+                [
+                    "sign",
+                    "--key",
+                    str(key_path),
+                    "--emails",
+                    str(emails_path),
+                    "--issuer",
+                    "QA",
+                    "--set-rev",
+                    "12",
+                    "--override-json",
+                    f"alice@example.com={ov_file}",
+                    "--canary-weight",
+                    "alice@example.com",
+                    f"crnn={onnx_path}",
+                    "--canary-weight",
+                    "alice@example.com",
+                    "dart160=bundled",
+                    "--out",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            ok, _msg = sign_beta_pass.verify_manifest_file(out_path, info["public_key_b64"])
+            self.assertTrue(ok)
+            manifest = json.loads(out_path.read_text(encoding="utf-8"))
+            alice_tid = sign_beta_pass._hash_email(sign_beta_pass.DEFAULT_SALT, "alice@example.com")[:16]
+            ov = manifest["payload"]["policy"]["tester_overrides"][alice_tid]
+            self.assertEqual(ov["checkin_interval_s"], 180)
+            self.assertAlmostEqual(ov["summary_min_conf"], 0.86)
+            self.assertEqual(ov["weights"]["crnn"]["id"], "v2.4-canary")
+            self.assertEqual(ov["weights"]["crnn"]["sha256"], hashlib.sha256(b"canary-onnx-data").hexdigest())
+            self.assertEqual(ov["weights"]["dart160"], "bundled")
+
+
 if __name__ == "__main__":
     raise SystemExit(0 if unittest.main(exit=False, verbosity=2).result.wasSuccessful() else 1)

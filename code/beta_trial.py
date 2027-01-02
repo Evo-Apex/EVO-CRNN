@@ -20,6 +20,9 @@ TRIAL_STATE_PATH = DB_PATH.parent / "beta_trial_state.json"
 MIN_VALID_MATCH_SECONDS = 60.0
 DEFAULT_CRNN_MATCHES = 3
 DEFAULT_OCR_MATCHES = 3
+MIN_CHECKIN_INTERVAL_S = 120.0
+MAX_CHECKIN_INTERVAL_S = 3600.0
+DEFAULT_CHECKIN_INTERVAL_S = 900.0
 ENV_MAIN_CRNN = "EVO_MAIN_CRNN"
 
 _VALID_MODES = ("primary_audit", "primary", "shadow", "off")
@@ -147,6 +150,16 @@ def is_below_min_build(current_version: str, min_build: str) -> bool:
     return cur_key < min_key
 
 
+def _clamp_checkin_interval(value: object, default: float = DEFAULT_CHECKIN_INTERVAL_S) -> float:
+    """将大厅签到间隔钳制在两分钟到一小时安全范围内"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    num = float(value)
+    if not math.isfinite(num):
+        return default
+    return max(MIN_CHECKIN_INTERVAL_S, min(MAX_CHECKIN_INTERVAL_S, num))
+
+
 @dataclass(frozen=True)
 class EffectivePolicy:
     """解析后当前对局生效的策略配置"""
@@ -160,6 +173,7 @@ class EffectivePolicy:
     mate_detector: str
     summary_min_conf: float = 0.90
     ab_crops_enabled: bool = True
+    checkin_interval_s: float = DEFAULT_CHECKIN_INTERVAL_S
     config_rev: int = 0
     min_build: str = ""
     recommended_build: str = ""
@@ -282,7 +296,25 @@ class BetaTrialManager:
         mate_detector = _norm_mate_detector(defaults.get("mate_detector"), "dart160_v2")
         summary_min_conf = _parse_conf(defaults.get("summary_min_conf"), 0.90)
         ab_crops_enabled = bool(defaults.get("ab_crops_enabled", True))
+        checkin_interval_s = _clamp_checkin_interval(defaults.get("checkin_interval_s"), DEFAULT_CHECKIN_INTERVAL_S)
         after_mode = _norm_mode(defaults.get("after_trial_mode"), "primary_audit")
+
+        overrides = pol.get("tester_overrides")
+        ov: dict | None = None
+        if self.tester_id and isinstance(overrides, dict):
+            raw_ov = overrides.get(self.tester_id)
+            if isinstance(raw_ov, dict):
+                ov = raw_ov
+
+        # 先叠加非模式参数 单改权重或阈值不打断三加三试验
+        if ov is not None:
+            backend = _norm_backend(ov.get("backend"), backend)
+            mate_detector = _norm_mate_detector(ov.get("mate_detector"), mate_detector)
+            summary_min_conf = _parse_conf(ov.get("summary_min_conf"), summary_min_conf)
+            if "ab_crops_enabled" in ov:
+                ab_crops_enabled = bool(ov.get("ab_crops_enabled"))
+            if "checkin_interval_s" in ov:
+                checkin_interval_s = _clamp_checkin_interval(ov.get("checkin_interval_s"), checkin_interval_s)
 
         env_raw = str(environ.get(ENV_MAIN_CRNN, "")).strip()
         if env_raw:
@@ -297,27 +329,30 @@ class BetaTrialManager:
                 mate_detector=mate_detector,
                 summary_min_conf=summary_min_conf,
                 ab_crops_enabled=ab_crops_enabled,
+                checkin_interval_s=checkin_interval_s,
                 config_rev=config_rev,
                 min_build=min_build,
                 recommended_build=recommended_build,
                 update_note=update_note,
             )
 
-        overrides = pol.get("tester_overrides")
-        if self.tester_id and isinstance(overrides, dict):
-            ov = overrides.get(self.tester_id)
-            if isinstance(ov, dict):
-                ov_mode = _norm_mode(ov.get("mode"), after_mode)
+        if ov is not None:
+            raw_ov_mode = ov.get("mode")
+            has_explicit_mode = isinstance(raw_ov_mode, str) and bool(raw_ov_mode.strip())
+            explicit_no_trial = ov.get("trial_enabled") is False
+            if has_explicit_mode or explicit_no_trial:
+                ov_mode = _norm_mode(raw_ov_mode, after_mode)
                 return EffectivePolicy(
                     phase="override",
                     arm=_arm_for_mode(ov_mode),
                     trial_idx=None,
                     mode=ov_mode,
                     mode_source="override",
-                    backend=_norm_backend(ov.get("backend"), backend),
-                    mate_detector=_norm_mate_detector(ov.get("mate_detector"), mate_detector),
-                    summary_min_conf=_parse_conf(ov.get("summary_min_conf"), summary_min_conf),
-                    ab_crops_enabled=bool(ov.get("ab_crops_enabled", ab_crops_enabled)),
+                    backend=backend,
+                    mate_detector=mate_detector,
+                    summary_min_conf=summary_min_conf,
+                    ab_crops_enabled=ab_crops_enabled,
+                    checkin_interval_s=checkin_interval_s,
                     config_rev=config_rev,
                     min_build=min_build,
                     recommended_build=recommended_build,
@@ -343,6 +378,7 @@ class BetaTrialManager:
                 mate_detector=mate_detector,
                 summary_min_conf=summary_min_conf,
                 ab_crops_enabled=ab_crops_enabled,
+                checkin_interval_s=checkin_interval_s,
                 config_rev=config_rev,
                 min_build=min_build,
                 recommended_build=recommended_build,
@@ -359,6 +395,7 @@ class BetaTrialManager:
             mate_detector=mate_detector,
             summary_min_conf=summary_min_conf,
             ab_crops_enabled=ab_crops_enabled,
+            checkin_interval_s=checkin_interval_s,
             config_rev=config_rev,
             min_build=min_build,
             recommended_build=recommended_build,

@@ -8,6 +8,7 @@ import math
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +29,7 @@ MAX_META_BYTES = 64 * 1024
 MAX_CHECKIN_BODY_BYTES = 2048
 MAX_CHECKIN_RESP_BYTES = 256 * 1024
 CHECKIN_INTERVAL_S = 900.0
+MANUAL_SYNC_DEBOUNCE_S = 15.0
 CHECKIN_TIMEOUT_S = 4.0
 OTA_DOWNLOAD_TIMEOUT_S = 15.0
 ACTIVE_INDEX_NAME = "ota_active.json"
@@ -324,11 +326,24 @@ class CheckinScheduler:
         self._on_manifest = on_manifest
         self._is_in_match = is_in_match or (lambda: False)
         self._current_rev_provider = current_rev_provider or (lambda: 0)
-        self._interval_s = max(1.0, float(interval_s))
+        self._interval_s = max(beta_trial.MIN_CHECKIN_INTERVAL_S, min(beta_trial.MAX_CHECKIN_INTERVAL_S, float(interval_s)))
         self._checkin_fn = checkin_fn or post_checkin
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._inflight_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._last_manual_ts = -1e9
         self._thread: threading.Thread | None = None
+
+    def set_interval(self, seconds: float) -> float:
+        """动态更新空闲签到间隔并唤醒等待循环"""
+        clamped = beta_trial._clamp_checkin_interval(seconds, CHECKIN_INTERVAL_S)
+        with self._state_lock:
+            changed = clamped != self._interval_s
+            self._interval_s = clamped
+        if changed:
+            self._wake_event.set()
+        return clamped
 
     def start(self) -> None:
         """启动周期空闲签到后台线程"""
@@ -337,12 +352,14 @@ class CheckinScheduler:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self._thread = threading.Thread(target=self._loop, name="evo-beta-checkin", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         """通知后台签到线程停止"""
         self._stop_event.set()
+        self._wake_event.set()
 
     def _run_once(self, state: str) -> None:
         """执行单次非阻塞门控签到"""
@@ -379,11 +396,30 @@ class CheckinScheduler:
         t = threading.Thread(target=self._run_once, args=(state,), name="evo-beta-checkin-once", daemon=True)
         t.start()
 
+    def trigger_manual_sync(self, *, debounce_s: float = MANUAL_SYNC_DEBOUNCE_S, clock=time.monotonic) -> bool:
+        """门禁启用且非局内时按防抖间隔立即触发一次签到"""
+        if not beta_pass.is_gate_enabled() or self._is_in_match():
+            return False
+        min_gap = max(MANUAL_SYNC_DEBOUNCE_S, float(debounce_s))
+        now = float(clock())
+        with self._state_lock:
+            if now - self._last_manual_ts < min_gap:
+                return False
+            self._last_manual_ts = now
+        self.trigger_async("lobby_idle")
+        return True
+
     def _loop(self) -> None:
         """定期在空闲时执行签到"""
         self._run_once("startup")
-        while not self._stop_event.wait(self._interval_s):
-            self._run_once("lobby_idle")
+        while not self._stop_event.is_set():
+            with self._state_lock:
+                wait_s = self._interval_s
+            self._wake_event.clear()
+            if self._wake_event.wait(wait_s):
+                continue
+            if not self._stop_event.is_set():
+                self._run_once("lobby_idle")
 
 
 def _safe_weight_filename(kind: str, url: str, sha256_hex: str) -> str:
@@ -446,6 +482,20 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
+def merge_effective_weights(policy: dict | None, tester_id: str) -> dict:
+    """合并全局权重与单人灰度权重 保留显式置空回退指令"""
+    if not isinstance(policy, dict):
+        return {}
+    base = policy.get("weights")
+    merged = dict(base) if isinstance(base, dict) else {}
+    overrides = policy.get("tester_overrides")
+    if tester_id and isinstance(overrides, dict):
+        ov = overrides.get(tester_id)
+        if isinstance(ov, dict) and isinstance(ov.get("weights"), dict):
+            merged.update(ov["weights"])
+    return merged
+
+
 def sync_signed_weights(
     weights_policy: dict,
     *,
@@ -465,7 +515,18 @@ def sync_signed_weights(
     runner = dry_run_fn or _dry_run_onnx
 
     for kind in WEIGHT_KINDS:
+        if kind not in weights_policy:
+            continue
         spec = weights_policy.get(kind)
+        if spec is None or (isinstance(spec, str) and spec.strip().lower() == "bundled"):
+            # 显式置空或指定内置时清除对应热更覆盖并回退随包权重
+            if kind in active:
+                active.pop(kind, None)
+                try:
+                    _save_json_atomic(index_path, active)
+                except OSError as exc:
+                    EVO_LOGW("beta_ota", f"清除热更权重索引失败 {kind} {exc}")
+            continue
         if not isinstance(spec, dict):
             continue
         url = spec.get("url")
