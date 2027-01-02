@@ -18,31 +18,46 @@
   黑边里面的比例 = 它 × 去掉黑边以后宽、高各剩几成之比（4:3 × 1 / (1200/1440) = 16:10）
 """
 
+import threading
+
 ANCHORS = {"top": 0.0, "center": 0.5, "bottom": 1.0, "left": 0.0, "right": 1.0}
 SAME_ASPECT = 0.01  # 宽高比相差不到这么多，算同一种（1366×768、1360×768 都算 16:9）
 
 _game_aspect = None  # 游戏的宽高比（宽 / 高，含黑边）；None = 和截图一样
 _bars = None  # 黑边：(左, 上, 右, 下) 各占截图宽、高的几成；None = 没有黑边
+_UNSET = object()
+_tls = threading.local()
 
 
 def set_game_aspect(aspect):
     """设置游戏的宽高比（如 16 / 10）；None = 和截图一样。"""
     global _game_aspect
-    _game_aspect = aspect
+    if threading.current_thread() is threading.main_thread():
+        _game_aspect = aspect
+    else:
+        # 非主线程仅写入线程局部覆盖 避免污染全局宽高比
+        _tls.game_aspect = aspect
 
 
 def game_aspect():
-    return _game_aspect
+    val = getattr(_tls, "game_aspect", _UNSET)
+    return _game_aspect if val is _UNSET else val
 
 
 def set_bars(bars):
     """设置黑边：(左, 上, 右, 下) 各占截图宽、高的几成（如上下各 120 / 1440）；None = 没有黑边。"""
     global _bars
-    _bars = tuple(bars) if bars and any(bars) else None
+    norm = tuple(bars) if bars and any(bars) else None
+    if threading.current_thread() is threading.main_thread():
+        _bars = norm
+    else:
+        # 非主线程仅写入线程局部覆盖 避免污染全局黑边
+        _tls.bars = norm
 
 
 def bars():
-    return _bars
+    val = getattr(_tls, "bars", _UNSET)
+    return _bars if val is _UNSET else val
 
 
 def anchor_value(anchor, default=0.0):
@@ -68,8 +83,10 @@ class Mapping:
 
     def __init__(self, shape, base, anchor=None, aspect=None, bars=None):
         h, w = shape[:2]
-        left, top, right, bottom = bars or _bars or (0, 0, 0, 0)
-        aspect = (aspect or _game_aspect or w / h) * (1 - left - right) / (1 - top - bottom)  # 黑边里面游戏画面的比例
+        eff_bars = bars if bars is not None else globals()["bars"]()
+        eff_aspect = aspect if aspect is not None else game_aspect()
+        left, top, right, bottom = eff_bars or (0, 0, 0, 0)
+        aspect = (eff_aspect or w / h) * (1 - left - right) / (1 - top - bottom)  # 黑边里面游戏画面的比例
         bw, bh = base
         vertical, horizontal = split_anchor(anchor)
         self.dx = self.dy = 0.0

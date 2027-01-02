@@ -19,7 +19,7 @@ from inmatch_micro_hud import (
     _hue_dist_deg,
     validate_or_fallback_teammate_hues,
 )
-from paths import CONFIG_DIR, DATA_DIR
+from paths import CONFIG_DIR, DATA_DIR, EXE_DIR
 from replay_vision.atlas import (
     MapAnchor,
     MapAtlasPyramid,
@@ -63,6 +63,12 @@ def reset_teammate_dart160_cache() -> None:
         _DART_CACHE.clear()
 
 
+def reset_teammate_heatmap_cache() -> None:
+    """清空队友残差热图推理器进程缓存"""
+    with _HM_CACHE_LOCK:
+        _HM_CACHE.clear()
+
+
 def load_teammate_dart160_inferencer(
     *,
     model_path: str | Path | None = None,
@@ -97,6 +103,8 @@ def load_teammate_dart160_inferencer(
         (
             CONFIG_DIR / "crnn_hud",
             DATA_DIR / "models",
+            EXE_DIR / "models",
+            EXE_DIR / "models" / "evo_crnn",
             Path(__file__).resolve().parent.parent / "models",
         )
     )
@@ -145,6 +153,8 @@ def load_teammate_heatmap_inferencer(
         (
             CONFIG_DIR / "crnn_hud",
             DATA_DIR / "models",
+            EXE_DIR / "models",
+            EXE_DIR / "models" / "evo_crnn",
             Path(__file__).resolve().parent.parent / "models",
         )
     )
@@ -994,6 +1004,64 @@ def solve_teammate_tracks_atlas(
     raw_obs: list[list[dict[str, Any]]] = [[] for _ in range(n)]
     clamped_all: list[list[dict[str, Any]]] = [[] for _ in range(n)]
     frame_npp: list[float] = [(default_sz4k / 4096.0) / 96.0] * n
+    t_birth = float(hm_thr["t_birth"])
+    t_birth_2f = float(hm_thr["t_birth_2f"])
+    t_keep = float(hm_thr["t_keep"])
+    ctr_margin = float(hm_thr["ctr_birth_margin"])
+
+    def _get_bgr_96(idx: int, mm160: np.ndarray | None) -> tuple[np.ndarray | None, bool]:
+        crcb = frames_crcb_48[idx] if (frames_crcb_48 is not None and idx < len(frames_crcb_48)) else None
+        raw_f = frames_bgr_96[idx] if idx < len(frames_bgr_96) else None
+        if raw_f is not None:
+            used_cb = bool(crcb is not None and np.asarray(raw_f).ndim == 2)
+            return reconstruct_bgr_96_from_y_crcb(raw_f, crcb), used_cb
+        if mm160 is not None:
+            return cv2.resize(mm160, (96, 96), interpolation=cv2.INTER_AREA), False
+        return None, False
+
+    use_dart_batch = bool(
+        use_dart160
+        and dart_inf is not None
+        and hasattr(dart_inf, "predict_batch")
+        and getattr(dart_inf, "_net", None) is not None
+        and type(dart_inf).predict_frame is TeammateDart160Inferencer.predict_frame
+    )
+    dart_peaks_by_idx: dict[int, dict[int, list[dict[str, Any]]]] = {}
+    if use_dart_batch and dart_inf is not None:
+        batch_idxs: list[int] = []
+        batch_frames: list[np.ndarray | None] = []
+        batch_rot: list[bool] = []
+        batch_hdgs: list[float | None] = []
+        batch_dead: list[tuple[int, ...]] = []
+        for i in range(n):
+            pt = track_points[i]
+            hdg = eff_headings[i] if use_rot else None
+            if pt.minimap_xy is None or pt.minimap_state in ("lost", "skydive") or (use_rot and hdg is None):
+                continue
+            mm_160 = frames_bgr_160[i] if (frames_bgr_160 is not None and i < len(frames_bgr_160)) else None
+            if mm_160 is None:
+                continue
+            batch_idxs.append(i)
+            batch_frames.append(mm_160)
+            batch_rot.append(use_rot)
+            batch_hdgs.append(hdg)
+            batch_dead.append(tuple(s for s in (0, 1) if mate_states[i][s] == "dead"))
+        if batch_idxs:
+            batch_out = dart_inf.predict_batch(
+                batch_frames,
+                slot_hues[0],
+                slot_hues[1],
+                is_rot_list=batch_rot,
+                headings_deg=batch_hdgs,
+                dead_slots_list=batch_dead,
+                min_prob=t_keep,
+                max_k=5,
+                min_valid_bright_frac=0.45,
+                batch_size=16,
+            )
+            for idx_b, peaks_b in zip(batch_idxs, batch_out):
+                dart_peaks_by_idx[idx_b] = peaks_b
+
     for i in range(n):
         pt = track_points[i]
         hdg = eff_headings[i] if use_rot else None
@@ -1008,15 +1076,19 @@ def solve_teammate_tracks_atlas(
         if use_dart160 and dart_inf is not None:
             mm_160 = frames_bgr_160[i] if (frames_bgr_160 is not None and i < len(frames_bgr_160)) else None
             if mm_160 is not None:
-                peaks_by_slot = dart_inf.predict_frame(
-                    mm_160,
-                    slot_hues[0],
-                    slot_hues[1],
-                    is_rot=use_rot,
-                    heading_deg=hdg,
-                    min_prob=hm_thr["t_keep"],
-                    dead_slots=dead_slots,
-                    max_k=5,
+                peaks_by_slot = (
+                    dart_peaks_by_idx.get(i)
+                    if use_dart_batch
+                    else dart_inf.predict_frame(
+                        mm_160,
+                        slot_hues[0],
+                        slot_hues[1],
+                        is_rot=use_rot,
+                        heading_deg=hdg,
+                        min_prob=t_keep,
+                        dead_slots=dead_slots,
+                        max_k=5,
+                    )
                 )
                 if peaks_by_slot:
                     for s in (0, 1):
@@ -1040,12 +1112,14 @@ def solve_teammate_tracks_atlas(
                                         "dist_m": math.hypot(wx - px, wy - py) * span_m,
                                     }
                                 )
-            # 存在底图与九十六帧时顺手提取边缘超距方位角
-            if pyr is not None and i < len(frames_bgr_96):
-                crcb = frames_crcb_48[i] if (frames_crcb_48 is not None and i < len(frames_crcb_48)) else None
-                raw_fr = frames_bgr_96[i]
-                used_crcb = bool(crcb is not None and raw_fr is not None and np.asarray(raw_fr).ndim == 2)
-                mm_bgr = reconstruct_bgr_96_from_y_crcb(raw_fr, crcb)
+            # 仅当存在未被高置信度燕尾标检出的存活槽位时才回退提取边框方位角
+            surviving_slots = [s for s in (0, 1) if slot_hues[s] is not None and s not in dead_slots]
+            need_border = bool(surviving_slots) and any(
+                not any(int(obs["slot"]) == s and float(obs["prob"]) >= t_birth for obs in raw_obs[i])
+                for s in surviving_slots
+            )
+            if pyr is not None and need_border:
+                mm_bgr, used_crcb = _get_bgr_96(i, mm_160)
                 if mm_bgr is not None:
                     aligned_mm, _, atlas_bgr = align_minimap_and_atlas_96(
                         mm_bgr, pyr, px, py, sz4k, is_rot=use_rot, heading_deg=hdg, need_bgr=True,
@@ -1066,10 +1140,8 @@ def solve_teammate_tracks_atlas(
                         clamped_all[i] = clmp
             continue
 
-        crcb = frames_crcb_48[i] if (frames_crcb_48 is not None and i < len(frames_crcb_48)) else None
-        raw_fr = frames_bgr_96[i] if i < len(frames_bgr_96) else None
-        used_crcb = bool(crcb is not None and raw_fr is not None and np.asarray(raw_fr).ndim == 2)
-        mm_bgr = reconstruct_bgr_96_from_y_crcb(raw_fr, crcb)
+        mm_160 = frames_bgr_160[i] if (frames_bgr_160 is not None and i < len(frames_bgr_160)) else None
+        mm_bgr, used_crcb = _get_bgr_96(i, mm_160)
         if mm_bgr is None or pyr is None:
             continue
         aligned_mm, _, atlas_bgr = align_minimap_and_atlas_96(
@@ -1177,10 +1249,6 @@ def solve_teammate_tracks_atlas(
     pending_birth: list[dict[str, Any] | None] = [None, None]
     prev_seg: int | None = None
     out_points: list[TeammateTrackPoint] = []
-    t_birth = float(hm_thr["t_birth"])
-    t_birth_2f = float(hm_thr["t_birth_2f"])
-    t_keep = float(hm_thr["t_keep"])
-    ctr_margin = float(hm_thr["ctr_birth_margin"])
 
     for i in range(n):
         pt = track_points[i]

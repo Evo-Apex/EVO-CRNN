@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Any, Mapping, Sequence
 
 import cv2
@@ -208,6 +209,7 @@ class TeammateHeatmapInferencer:
         self._sigma_deg = DEFAULT_HUE_SIGMA_DEG
         self._sat_norm = DEFAULT_SAT_NORM
         self._val_norm = DEFAULT_VAL_NORM
+        self._lock = threading.Lock()
 
         if self._model_path is None or not self._model_path.is_file():
             if strict:
@@ -285,8 +287,9 @@ class TeammateHeatmapInferencer:
         else:
             raise ValueError(f"Expected 3D or 4D input tensor, got ndim={arr.ndim}")
 
-        self._net.setInput(batch)
-        out = np.asarray(self._net.forward(), dtype=np.float32).copy()
+        with self._lock:
+            self._net.setInput(batch)
+            out = np.asarray(self._net.forward(), dtype=np.float32).copy()
         return out[0] if single else out
 
     def infer_probs(self, x_5ch: np.ndarray) -> np.ndarray:

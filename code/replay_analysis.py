@@ -28,7 +28,6 @@ import replay_audio_events
 import replay_governor
 import replay_io
 import replay_pregame
-import replay_pressure
 import replay_video_decoder
 from crnn_runtime import (
     CrnnInferencer,
@@ -378,7 +377,7 @@ def _extract_video_hud_strips(
                 cmd.extend(["-t", f"{clip_dur:.3f}"])
         cmd.extend(["-an", "-sn", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"])
         creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creation)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=creation)
         frame_bytes = out_w * out_h * 3
         frames: list[tuple[float, np.ndarray, np.ndarray | None, bool | None]] = []
         idx = 0
@@ -394,9 +393,15 @@ def _extract_video_hud_strips(
         finally:
             if proc.stdout:
                 proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            proc.wait(timeout=15)
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
         if frames:
             return frames, (vw, vh), eff_ratio
 
@@ -667,6 +672,10 @@ def _finalize_map_slots(
                         pass
                 elif fname == "ring_clock":
                     clocks_valid[pos] = parse_clock_seconds(dec.text)
+    # 识别结束后立即释放指南针与时钟裁片 引用归零降低内存峰值
+    for slot in mm_slots:
+        slot.pop("compass_bgr", None)
+        slot.pop("clock_bgr", None)
 
     vo_valid = (
         minimap_vo.estimate_trajectory_odometry(
@@ -683,6 +692,7 @@ def _finalize_map_slots(
         slot_i: (st, hdg, ck) for slot_i, st, hdg, ck in zip(valid_idx, vo_valid, headings_valid, clocks_valid)
     }
 
+    has_any_160 = any(slot.get("mm_bgr_160") is not None for slot in mm_slots)
     aligned_steps: list[minimap_vo.VoStep] = []
     aligned_frames: list[np.ndarray] = []
     aligned_bgr_96: list[np.ndarray | None] = []
@@ -704,7 +714,8 @@ def _finalize_map_slots(
             last_cum_x, last_cum_y = float(st.cum_x_px), float(st.cum_y_px)
             aligned_steps.append(st)
             aligned_frames.append(slot["frame_96"])
-            aligned_bgr_96.append(slot.get("mm_bgr_96"))
+            if not has_any_160:
+                aligned_bgr_96.append(slot.get("mm_bgr_96"))
             aligned_bgr_160.append(slot.get("mm_bgr_160"))
             aligned_headings.append(hdg if hdg is not None else st.heading_deg)
             aligned_clocks_raw.append((float(slot["t"]), ck, slot.get("ring_closing")))
@@ -728,7 +739,8 @@ def _finalize_map_slots(
                 )
             )
             aligned_frames.append(zero_frame)
-            aligned_bgr_96.append(None)
+            if not has_any_160:
+                aligned_bgr_96.append(None)
             aligned_bgr_160.append(None)
             aligned_headings.append(None)
             aligned_clocks_raw.append((float(slot["t"]), None, None))
@@ -845,6 +857,13 @@ def _prepare_spectate_slots_and_rings(
                         pass
                 elif fname == "ring_clock":
                     ready[idx]["ring_clock_sec"] = parse_clock_seconds(dec.text)
+    # 识别结束后立即释放观战槽位指南针与时钟裁片
+    for slot in ready:
+        slot.pop("compass_bgr", None)
+        slot.pop("clock_bgr", None)
+    for raw_slot in spectate_mm_slots:
+        raw_slot.pop("compass_bgr", None)
+        raw_slot.pop("clock_bgr", None)
     clk_raw = [(float(s["t"]), s.get("ring_clock_sec"), s.get("ring_closing")) for s in ready]
     clk_flt = _filter_ring_clocks(clk_raw)
     ring_obs: list[tuple[float, int | None, bool | None, int | None]] = []
@@ -1166,6 +1185,10 @@ def analyze_video_to_replay(
                     unified.get("spectate_mm_slots") or [],
                     inferencer=engine,
                 )
+                # 消费完毕后立即释放解码槽位与大地图帧缓存
+                unified.pop("mm_slots", None)
+                unified.pop("spectate_mm_slots", None)
+                unified.pop("fullmap_frames", None)
             else:
                 scan = _scan_video_map_channel(
                     video,
@@ -1222,6 +1245,11 @@ def analyze_video_to_replay(
                 spectate_mm_slots=spectate_ready,
                 legend_names=_load_legend_zh_map(),
             )
+            # 轨迹配准完成后释放九十六像素帧 大地图缓冲与观战临时槽位
+            scan_out.pop("frames_96", None)
+            scan_out.pop("fullmap_frames", None)
+            fullmap_frames = []
+            spectate_ready = []
             spectate_tracks = list(reg_meta.get("spectate_tracks") or [])
             if reg_meta.get("resolved_map_slug"):
                 eff_slug = str(reg_meta["resolved_map_slug"])
@@ -1311,6 +1339,8 @@ def analyze_video_to_replay(
                 match_roster=match_roster,
                 vitals_ticks=unified.get("vitals_ticks") or (),
             )
+            unified.pop("pregame_probes", None)
+            unified.pop("vitals_ticks", None)
 
         if audio_fut is not None:
             _report("audio", "正在等待破甲与缩圈音效分析…", 80)
@@ -1411,6 +1441,9 @@ def analyze_video_to_replay(
                 frames_bgr_96=scan_out.get("frames_bgr_96") or (),
                 frames_bgr_160=scan_out.get("frames_bgr_160") or (),
             )
+            # 微视觉分析完成后释放一百六十与九十六彩色帧数组
+            scan_out.pop("frames_bgr_160", None)
+            scan_out.pop("frames_bgr_96", None)
             fv_map = micro.get("fight_vitals_by_id") or {}
             for fw in payload.get("fights") or ():
                 fv_row = fv_map.get(int(fw.get("fight_id", 0)))
@@ -1439,6 +1472,9 @@ def analyze_video_to_replay(
                     payload["spectate_tracks"] = spectate_tracks
                 except Exception:
                     pass
+            # 观战燕尾标补全后释放观战上下文与底图引用
+            reg_meta.pop("spectate_frame_ctx", None)
+            reg_meta.pop("atlas_ref", None)
             # 合并传参避免重复求解压力曲线
             payload = normalize_replay_payload(payload, vitals_ticks=merged_vitals)
         if micro_samples:

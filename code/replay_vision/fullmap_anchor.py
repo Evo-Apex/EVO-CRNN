@@ -57,8 +57,8 @@ def is_fullmap_open(
     if w < 160 or h < 120:
         return False
 
-    # 第一步极速预筛 若自动黑边模式且画面最底边本来就很亮 则既无黑边也无全屏地图黑底栏 直接短路返回
-    if bars == "auto":
+    # 第一步极速预筛 自动或无黑边模式下底边较亮时直接短路返回
+    if bars == "auto" or bars is None:
         r_by0 = int(round(h * 0.945))
         r_by1 = max(r_by0 + 2, int(round(h * 0.992)))
         r_bx0 = int(round(w * 0.12))
@@ -66,7 +66,7 @@ def is_fullmap_open(
         raw_bot = _to_gray_slice(frame_bgr[r_by0:r_by1:2, r_bx0:r_bx1:4])
         if raw_bot.size == 0 or float(np.median(raw_bot)) > 12.0:
             return False
-        asp, resolved = resolve_bars(frame_bgr, aspect=aspect, bars="auto")
+        asp, resolved = resolve_bars(frame_bgr, aspect=aspect, bars=bars)
     else:
         asp, resolved = resolve_bars(frame_bgr, aspect=aspect, bars=bars)
 

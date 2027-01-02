@@ -109,16 +109,10 @@ def _crop_region_from_layout(
         return None
     anchor = tuple(spec["anchor"])
     roi = tuple(spec["roi"])
-    prev_aspect = layout.game_aspect()
-    try:
-        if game_ratio is not None:
-            layout.set_game_aspect(float(game_ratio))
-        mapping = layout.Mapping(frame.shape, _MINIMAP_BASE, anchor)
-        x0, y0, x1, y1 = mapping.box(roi)
-        sx, sy = float(mapping.sx), float(mapping.sy)
-    finally:
-        if game_ratio is not None:
-            layout.set_game_aspect(prev_aspect)
+    eff_aspect = float(game_ratio) if game_ratio is not None else None
+    mapping = layout.Mapping(frame.shape, _MINIMAP_BASE, anchor, aspect=eff_aspect)
+    x0, y0, x1, y1 = mapping.box(roi)
+    sx, sy = float(mapping.sx), float(mapping.sy)
     fh, fw = frame.shape[:2]
     x0, y0 = max(0, min(fw, x0)), max(0, min(fh, y0))
     x1, y1 = max(x0, min(fw, x1)), max(y0, min(fh, y1))
@@ -159,14 +153,17 @@ def detect_ring_closing(frame: np.ndarray, *, game_ratio: float | None = None) -
     warm = (r >= 120) & ((r - b) >= 40) & ((r - g_ch) >= 12)
     col_hit = warm.mean(axis=0) >= 0.30
     left_edge_hit = float(col_hit[: max(1, w // 6)].mean())
-    best_run = cur_run = 0
-    for hit in col_hit:
-        if hit:
-            cur_run += 1
-            if cur_run > best_run:
-                best_run = cur_run
-        else:
-            cur_run = 0
+    if col_hit.any():
+        padded = np.empty(col_hit.size + 2, dtype=np.int8)
+        padded[0] = 0
+        padded[1:-1] = col_hit.view(np.int8)
+        padded[-1] = 0
+        diffs = np.diff(padded)
+        starts = np.flatnonzero(diffs == 1)
+        ends = np.flatnonzero(diffs == -1)
+        best_run = int((ends - starts).max())
+    else:
+        best_run = 0
     warm_ok = (best_run / max(1, w)) >= float(spec.get("warm_run_ratio_min", 0.18)) and left_edge_hit >= 0.60
     return bool(border_ok or warm_ok)
 
@@ -411,15 +408,9 @@ def has_minimap_frame(
     tb_thr = float(gate.get("min_top_bottom_continuity", 0.42) if min_tb is None else min_tb)
     rt_thr = float(gate.get("min_right_tick_continuity", 0.25) if min_right is None else min_right)
 
-    prev_aspect = layout.game_aspect()
-    try:
-        if game_ratio is not None:
-            layout.set_game_aspect(float(game_ratio))
-        mapping = layout.Mapping(frame.shape, _MINIMAP_BASE, tuple(spec["anchor"]))
-        x0, y0, x1, y1 = mapping.box(tuple(spec["roi"]))
-    finally:
-        if game_ratio is not None:
-            layout.set_game_aspect(prev_aspect)
+    eff_aspect = float(game_ratio) if game_ratio is not None else None
+    mapping = layout.Mapping(frame.shape, _MINIMAP_BASE, tuple(spec["anchor"]), aspect=eff_aspect)
+    x0, y0, x1, y1 = mapping.box(tuple(spec["roi"]))
 
     h, w = frame.shape[:2]
     if x1 - x0 < 60 or y1 - y0 < 60 or y0 < 5 or y1 >= h - 5 or x0 < 5 or x1 >= w - 5:
@@ -490,7 +481,7 @@ def is_fullmap_open(
         return bool(_FULLMAP_DETECTOR_OVERRIDE(frame_bgr, aspect=aspect, bars=bars))
     mod = try_load_map_register()
     if mod is not None and callable(getattr(mod, "is_fullmap_open", None)):
-        return bool(mod.is_fullmap_open(frame_bgr, aspect=aspect, bars=bars))
+        return bool(mod.is_fullmap_open(frame_bgr, aspect=aspect if aspect is not None else game_ratio, bars=bars))
 
     eff_ratio = game_ratio
     if eff_ratio is None and isinstance(aspect, (int, float)):
@@ -585,44 +576,38 @@ def compute_video_roi_boxes(vw: int, vh: int, game_ratio: float | None = None) -
     top_box = top_cfg["top_right"]["box"]
     top_anchor = top_cfg["top_right"].get("anchor")
 
-    prev_aspect = layout.game_aspect()
-    try:
-        if game_ratio is not None:
-            layout.set_game_aspect(float(game_ratio))
-        tr_map = layout.Mapping((vh, vw), hud_base, top_anchor)
-        tx0, ty0, tx1, ty1 = tr_map.box(top_box)
+    eff_aspect = float(game_ratio) if game_ratio is not None else None
+    tr_map = layout.Mapping((vh, vw), hud_base, top_anchor, aspect=eff_aspect)
+    tx0, ty0, tx1, ty1 = tr_map.box(top_box)
 
-        # 左上超级框同时覆盖小地图 缩圈条 时钟 圈号徽章与观战下移四十八像素余量
-        spec_dy = int(round(SPECTATE_TOP_HUD_DY_1080 * vh / 1080.0))
-        tl_xs, tl_ys = [], []
-        for rkey in ("minimap", "ring_closing_bar", "ring_clock_wait", "ring_clock_close", "ring_phase_badge"):
-            spec = _MINIMAP_REGIONS.get(rkey)
-            if not spec:
-                continue
-            m = layout.Mapping((vh, vw), _MINIMAP_BASE, tuple(spec["anchor"]))
-            bx0, by0, bx1, by1 = m.box(tuple(spec["roi"]))
-            tl_xs.extend((bx0, bx1))
-            tl_ys.extend((by0, by1))
-        if tl_xs and tl_ys:
-            tl_box = _even_box(min(tl_xs), min(tl_ys), max(tl_xs), max(tl_ys) + spec_dy, pad=12)
-        else:
-            tl_box = _even_box(0, 0, int(vw * 0.22), int(vh * 0.36) + spec_dy)
+    # 左上超级框同时覆盖小地图 缩圈条 时钟 圈号徽章与观战下移四十八像素余量
+    spec_dy = int(round(SPECTATE_TOP_HUD_DY_1080 * vh / 1080.0))
+    tl_xs, tl_ys = [], []
+    for rkey in ("minimap", "ring_closing_bar", "ring_clock_wait", "ring_clock_close", "ring_phase_badge"):
+        spec = _MINIMAP_REGIONS.get(rkey)
+        if not spec:
+            continue
+        m = layout.Mapping((vh, vw), _MINIMAP_BASE, tuple(spec["anchor"]), aspect=eff_aspect)
+        bx0, by0, bx1, by1 = m.box(tuple(spec["roi"]))
+        tl_xs.extend((bx0, bx1))
+        tl_ys.extend((by0, by1))
+    if tl_xs and tl_ys:
+        tl_box = _even_box(min(tl_xs), min(tl_ys), max(tl_xs), max(tl_ys) + spec_dy, pad=12)
+    else:
+        tl_box = _even_box(0, 0, int(vw * 0.22), int(vh * 0.36) + spec_dy)
 
-        cspec = _MINIMAP_REGIONS.get("compass_heading")
-        if cspec:
-            cm = layout.Mapping((vh, vw), _MINIMAP_BASE, tuple(cspec["anchor"]))
-            cx0, cy0, cx1, cy1 = cm.box(tuple(cspec["roi"]))
-            cmp_box = _even_box(cx0, cy0, cx1, cy1 + spec_dy, pad=8)
-        else:
-            cmp_box = _even_box(int(vw * 0.44), 0, int(vw * 0.56), int(vh * 0.08) + spec_dy)
+    cspec = _MINIMAP_REGIONS.get("compass_heading")
+    if cspec:
+        cm = layout.Mapping((vh, vw), _MINIMAP_BASE, tuple(cspec["anchor"]), aspect=eff_aspect)
+        cx0, cy0, cx1, cy1 = cm.box(tuple(cspec["roi"]))
+        cmp_box = _even_box(cx0, cy0, cx1, cy1 + spec_dy, pad=8)
+    else:
+        cmp_box = _even_box(int(vw * 0.44), 0, int(vw * 0.56), int(vh * 0.08) + spec_dy)
 
-        # 左下血甲区覆盖自身与两位队友全部血条 护甲 倒地与复活提示框
-        bl_map = layout.Mapping((vh, vw), (1920, 1080), ("bottom", "left"))
-        bx0, by0, bx1, by1 = bl_map.box((30, 760, 410, 315))
-        bl_box = _even_box(bx0, by0, bx1, by1, pad=8)
-    finally:
-        if game_ratio is not None:
-            layout.set_game_aspect(prev_aspect)
+    # 左下血甲区覆盖自身与两位队友全部血条 护甲 倒地与复活提示框
+    bl_map = layout.Mapping((vh, vw), (1920, 1080), ("bottom", "left"), aspect=eff_aspect)
+    bx0, by0, bx1, by1 = bl_map.box((30, 760, 410, 315))
+    bl_box = _even_box(bx0, by0, bx1, by1, pad=8)
 
     tr_box = _even_box(tx0, ty0, tx1, ty1, pad=0)
     # 观战右上条带独立下移裁框 保持存活裁框零偏移

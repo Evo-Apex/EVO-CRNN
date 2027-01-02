@@ -321,6 +321,7 @@ def _probe_keyframe_pts(
     except Exception:
         try:
             proc.kill()
+            proc.wait(timeout=3)
         except Exception:
             pass
         return []
@@ -489,13 +490,20 @@ def grab_fullmap_frame_512(
     *,
     game_ratio: float | None = None,
     governor: AnalyzeResourceGovernor | None = None,
+    video_info: tuple[int, int, float] | None = None,
 ) -> bytes | None:
     """对探针命中的大地图时刻单帧精准抓取并核验 512x512 JPEG"""
     frame: np.ndarray | None = None
     if caps is not None:
-        info = probe_video_info(video_path)
-        if info is not None:
-            vw, vh, total_d, _ = info
+        if video_info is not None:
+            vw, vh, total_d = video_info
+        else:
+            info = probe_video_info(video_path)
+            if info is None:
+                vw, vh, total_d = 0, 0, 0.0
+            else:
+                vw, vh, total_d, _ = info
+        if vw > 0 and vh > 0:
             safe_t = max(0.0, min(t_abs, max(0.0, total_d - 0.05))) if total_d > 0.1 else max(0.0, t_abs)
             cmd = [
                 str(caps.path), "-hide_banner", "-loglevel", "error", "-threads", "1",
@@ -514,10 +522,19 @@ def grab_fullmap_frame_512(
             finally:
                 if proc.stdout:
                     proc.stdout.close()
+                if frame is None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
                 try:
-                    proc.wait(timeout=8)
+                    proc.wait(timeout=3)
                 except Exception:
-                    proc.kill()
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
                 if governor:
                     governor.unregister_process(proc)
     if frame is None:
@@ -566,7 +583,7 @@ def _decode_one_shard_stream(
     if use_pack:
         assert pack_cfg is not None
         pack_chain, frame_w, frame_h, src_boxes, pack_boxes = pack_cfg
-        canvas = np.zeros((vh, vw, 3), dtype=np.uint8)
+        canvas = np.zeros((vh, vw, 3), dtype=np.uint8) if with_map_track else None
     else:
         pack_chain, frame_w, frame_h = None, vw, vh
         src_boxes, pack_boxes = {}, {}
@@ -664,6 +681,7 @@ def _decode_one_shard_stream(
         last_alive_seg = 0
         fidx = 0
 
+        stream_eof = False
         try:
             assert proc.stdout is not None
             while True:
@@ -671,6 +689,7 @@ def _decode_one_shard_stream(
                     break
                 buf = proc.stdout.read(frame_bytes)
                 if len(buf) < frame_bytes:
+                    stream_eof = True
                     break
                 f_raw = np.frombuffer(buf, dtype=np.uint8).reshape((frame_h, frame_w, 3))
                 t_abs = shard_kpts[fidx] if use_native_pts else (t_abs_start + (fidx / float(fps)))
@@ -686,31 +705,33 @@ def _decode_one_shard_stream(
 
                 spec_strip: np.ndarray | None = None
                 if use_pack:
-                    assert canvas is not None
                     px0, py0, px1, py1 = pack_boxes["top_right"]
                     strip = f_raw[py0:py1, px0:px1].copy()
                     if is_spectating and "top_right_spec" in pack_boxes:
                         spx0, spy0, spx1, spy1 = pack_boxes["top_right_spec"]
                         spec_strip = f_raw[spy0:spy1, spx0:spx1].copy()
-                    for rk in ("top_left", "compass", "bottom_left"):
-                        sx0, sy0, sx1, sy1 = src_boxes[rk]
-                        kx0, ky0, kx1, ky1 = pack_boxes[rk]
-                        if is_spectating and spec_dy > 0 and rk in ("top_left", "compass") and (ky1 - ky0) > spec_dy:
-                            # 观战顶栏会将左上小地图与指南针整体下移四十八像素 按上移对齐常规裁框
-                            h_use = (ky1 - ky0) - spec_dy
-                            canvas[sy0 : sy0 + h_use, sx0:sx1] = f_raw[ky0 + spec_dy : ky1, kx0:kx1]
-                            canvas[sy0 + h_use : sy1, sx0:sx1] = 0
-                        else:
-                            canvas[sy0:sy1, sx0:sx1] = f_raw[ky0:ky1, kx0:kx1]
-                    work_frame = canvas
-                    if is_spectating and spec_dy > 0 and with_map_track and not replay_crops.has_minimap_frame(work_frame, game_ratio=game_ratio):
-                        # 无观战顶栏偏移时自动回退原始未移位坐标
-                        for rk in ("top_left", "compass"):
+                    if with_map_track and canvas is not None:
+                        for rk in ("top_left", "compass", "bottom_left"):
                             sx0, sy0, sx1, sy1 = src_boxes[rk]
                             kx0, ky0, kx1, ky1 = pack_boxes[rk]
-                            canvas[sy0:sy1, sx0:sx1] = f_raw[ky0:ky1, kx0:kx1]
+                            if is_spectating and spec_dy > 0 and rk in ("top_left", "compass") and (ky1 - ky0) > spec_dy:
+                                # 观战顶栏会将左上小地图与指南针整体下移四十八像素 按上移对齐常规裁框
+                                h_use = (ky1 - ky0) - spec_dy
+                                canvas[sy0 : sy0 + h_use, sx0:sx1] = f_raw[ky0 + spec_dy : ky1, kx0:kx1]
+                                canvas[sy0 + h_use : sy1, sx0:sx1] = 0
+                            else:
+                                canvas[sy0:sy1, sx0:sx1] = f_raw[ky0:ky1, kx0:kx1]
+                        work_frame = canvas
+                        if is_spectating and spec_dy > 0 and not replay_crops.has_minimap_frame(work_frame, game_ratio=game_ratio):
+                            # 无观战顶栏偏移时自动回退原始未移位坐标
+                            for rk in ("top_left", "compass"):
+                                sx0, sy0, sx1, sy1 = src_boxes[rk]
+                                kx0, ky0, kx1, ky1 = pack_boxes[rk]
+                                canvas[sy0:sy1, sx0:sx1] = f_raw[ky0:ky1, kx0:kx1]
+                    else:
+                        work_frame = None
                     probe_img = None
-                    if "probe" in pack_boxes:
+                    if with_map_track and "probe" in pack_boxes:
                         rx0, ry0, rx1, ry1 = pack_boxes["probe"]
                         probe_img = f_raw[ry0:ry1, rx0:rx1]
                 else:
@@ -800,7 +821,6 @@ def _decode_one_shard_stream(
                 ring_phase: int | None = None
                 mm_blobs: list[Any] = []
                 mm_frame: np.ndarray | None = None
-                mm_bgr_96: np.ndarray | None = None
                 mm_bgr_160: np.ndarray | None = None
 
                 if is_spectating:
@@ -808,7 +828,6 @@ def _decode_one_shard_stream(
                     if has_mm:
                         mm_bgr, mm_bgr_160 = replay_crops.extract_minimap_96_and_160_bgr(work_frame, game_ratio=game_ratio)
                         if mm_bgr is not None:
-                            mm_bgr_96 = mm_bgr
                             mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
                             dt_bgr = t_sec - last_spec_bgr_t
                             want_bgr = (dt_bgr >= replay_crops.MINIMAP_BGR_MAX_INTERVAL_SEC - 1e-6) or (
@@ -854,7 +873,6 @@ def _decode_one_shard_stream(
                             "t": round(t_sec, 3),
                             "segment_id": seg_tag,
                             "frame_96": mm_frame,
-                            "mm_bgr_96": mm_bgr_96,
                             "mm_bgr_160": mm_bgr_160,
                             "has_minimap": bool(has_mm and mm_frame is not None),
                             "compass_bgr": cmp_bgr,
@@ -874,7 +892,6 @@ def _decode_one_shard_stream(
                 if has_mm:
                     mm_bgr, mm_bgr_160 = replay_crops.extract_minimap_96_and_160_bgr(work_frame, game_ratio=game_ratio)
                     if mm_bgr is not None:
-                        mm_bgr_96 = mm_bgr
                         if mh is not None:
                             mm_blobs = mh.extract_minimap_teammate_blobs_96(mm_bgr, is_rot=bool(minimap_rotate))
                         mm_gray = cv2.cvtColor(mm_bgr, cv2.COLOR_BGR2GRAY)
@@ -905,6 +922,7 @@ def _decode_one_shard_stream(
                             t_sec=t_sec,
                             segment_id=int(seg_cur),
                             aspect=game_ratio,
+                            bars=(0.0, 0.0, 0.0, 0.0) if use_pack else "auto",
                             read_teammates=True,
                             sample_swatches=want_sw,
                         )
@@ -921,7 +939,6 @@ def _decode_one_shard_stream(
                         "t": round(t_sec, 3),
                         "segment_id": int(seg_cur),
                         "frame_96": mm_frame,
-                        "mm_bgr_96": mm_bgr_96,
                         "mm_bgr_160": mm_bgr_160,
                         "has_minimap": bool(has_mm and mm_frame is not None),
                         "compass_bgr": cmp_bgr,
@@ -934,16 +951,27 @@ def _decode_one_shard_stream(
         finally:
             if proc.stdout:
                 proc.stdout.close()
+            if not stream_eof and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
             try:
-                proc.wait(timeout=15)
+                proc.wait(timeout=3)
             except Exception:
-                proc.kill()
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
             governor.unregister_process(proc)
 
         frames_decoded = fidx
         if frames_decoded > 0:
             break
 
+    del canvas
+    del spec_full_buf
     return {
         "shard_idx": shard_idx,
         "raw_ticks": raw_ticks,
@@ -1168,6 +1196,7 @@ def decode_video_unified(
                         t_abs,
                         game_ratio=game_ratio,
                         governor=gov,
+                        video_info=(vw, vh, total_dur),
                     ): (t_sec, seg_id, is_spec_fm)
                     for t_abs, t_sec, seg_id, is_spec_fm in dedup_cands
                 }
@@ -1303,11 +1332,13 @@ def decode_high_freq_windows(
             gov.register_process(proc)
             fbytes = fw * fh * 3
             fidx = 0
+            stream_eof = False
             try:
                 assert proc.stdout is not None
                 while True:
                     buf = proc.stdout.read(fbytes)
                     if len(buf) < fbytes:
+                        stream_eof = True
                         break
                     f_raw = np.frombuffer(buf, dtype=np.uint8).reshape((fh, fw, 3))
                     t_sec = max(0.0, wa + fidx / float(fps))
@@ -1353,6 +1384,7 @@ def decode_high_freq_windows(
                             t_sec=t_sec,
                             segment_id=int(seg_cur),
                             aspect=game_ratio,
+                            bars=(0.0, 0.0, 0.0, 0.0) if use_pack else "auto",
                             read_teammates=True,
                             sample_swatches=False,
                         )
@@ -1370,11 +1402,21 @@ def decode_high_freq_windows(
             finally:
                 if proc.stdout:
                     proc.stdout.close()
+                if not stream_eof and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
                 try:
-                    proc.wait(timeout=12)
+                    proc.wait(timeout=3)
                 except Exception:
-                    proc.kill()
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
                 gov.unregister_process(proc)
+            del canvas
             return {"idx": w_idx, "ticks": w_ticks, "crops": w_crops, "vitals": w_vitals}
 
         workers = max(1, min(len(norm_wins), prof.shards))

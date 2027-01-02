@@ -155,6 +155,21 @@ def _get_thread_workspace() -> _Dart160PreprocessWorkspace:
     return ws
 
 
+_HUE_UNIT_CACHE: dict[float, tuple[float, float]] = {}
+
+
+def _cached_hue_unit(hue_deg: float) -> tuple[float, float]:
+    """缓存色相角度对应的单位色度向量 避免单局重复调用色彩空间转换"""
+    key = float(hue_deg)
+    val = _HUE_UNIT_CACHE.get(key)
+    if val is None:
+        val = hue_deg_to_crcb_unit(key)
+        if len(_HUE_UNIT_CACHE) > 256:
+            _HUE_UNIT_CACHE.clear()
+        _HUE_UNIT_CACHE[key] = val
+    return val
+
+
 def _fill_dart160_input_6ch(
     mm_160: np.ndarray,
     mate1_hue_deg: float | None,
@@ -200,7 +215,7 @@ def _fill_dart160_input_6ch(
         if not _is_valid_hue(hue_deg):
             ch.fill(0.0)
             continue
-        ur, ub = hue_deg_to_crcb_unit(float(hue_deg))
+        ur, ub = _cached_hue_unit(float(hue_deg))
         cv2.addWeighted(ws.cr_q, ur, ws.cb_q, ub, 0.0, ws.par)
         cv2.addWeighted(ws.cr_q, -ub, ws.cb_q, ur, 0.0, ws.orth)
         cv2.absdiff(ws.orth, 0.0, ws.orth_abs)
@@ -391,6 +406,7 @@ class TeammateDart160Inferencer:
         self._alpha_shape = DART160_DEFAULT_ALPHA_SHAPE
         self._interior_half_px = DART160_DEFAULT_INTERIOR_HALF_PX
         self._workspace = _Dart160PreprocessWorkspace()
+        self._lock = threading.Lock()
 
         if self._model_path is None or not self._model_path.is_file():
             if strict:
@@ -471,8 +487,9 @@ class TeammateDart160Inferencer:
         else:
             raise ValueError(f"Expected 3D or 4D input tensor, got ndim={arr.ndim}")
 
-        self._net.setInput(batch)
-        out = np.asarray(self._net.forward(), dtype=np.float32).copy()
+        with self._lock:
+            self._net.setInput(batch)
+            out = np.asarray(self._net.forward(), dtype=np.float32).copy()
         return out[0] if single else out
 
     def predict_frame(
@@ -504,18 +521,19 @@ class TeammateDart160Inferencer:
         if 0 in dead_eff and 1 in dead_eff:
             return {0: [], 1: []}
 
-        _fill_dart160_input_6ch(
-            mm_160,
-            mate1_hue_deg,
-            mate2_hue_deg,
-            dm=self._dm,
-            orth_pen=self._orth_pen,
-            ws=self._workspace,
-            dst=self._workspace.out,
-        )
-        self._net.setInput(self._workspace.out_batch)
-        logits = np.asarray(self._net.forward(), dtype=np.float32)[0]
         thr = self._thresholds["t_keep"] if min_prob is None else float(min_prob)
+        with self._lock:
+            _fill_dart160_input_6ch(
+                mm_160,
+                mate1_hue_deg,
+                mate2_hue_deg,
+                dm=self._dm,
+                orth_pen=self._orth_pen,
+                ws=self._workspace,
+                dst=self._workspace.out,
+            )
+            self._net.setInput(self._workspace.out_batch)
+            logits = np.asarray(self._net.forward(), dtype=np.float32).copy()[0]
         return decode_dart160_peaks(
             logits,
             is_rot=is_rot,
@@ -527,6 +545,90 @@ class TeammateDart160Inferencer:
             off_scale=self._off_scale,
             interior_half_px=self._interior_half_px,
         )
+
+    def predict_batch(
+        self,
+        frames_160: Sequence[np.ndarray | None],
+        mate1_hue_deg: float | None,
+        mate2_hue_deg: float | None,
+        *,
+        is_rot_list: Sequence[bool],
+        headings_deg: Sequence[float | None],
+        dead_slots_list: Sequence[Sequence[int]],
+        min_prob: float | None = None,
+        max_k: int = 3,
+        min_valid_bright_frac: float = 0.05,
+        batch_size: int = 16,
+    ) -> list[dict[int, list[dict[str, Any]]]]:
+        """按小批次执行无底图双槽队友前向推理 并保持单帧解码数值完全一致"""
+        count = len(frames_160)
+        results: list[dict[int, list[dict[str, Any]]]] = [{0: [], 1: []} for _ in range(count)]
+        if count == 0 or not self.available:
+            return results
+
+        m1_valid = _is_valid_hue(mate1_hue_deg)
+        m2_valid = _is_valid_hue(mate2_hue_deg)
+        if not m1_valid and not m2_valid:
+            return results
+
+        thr = self._thresholds["t_keep"] if min_prob is None else float(min_prob)
+        bright_thr = float(min_valid_bright_frac)
+        bs = max(1, int(batch_size))
+
+        active_indices: list[int] = []
+        active_mm: list[np.ndarray] = []
+        active_dead: list[tuple[int, ...]] = []
+        for idx, frame in enumerate(frames_160):
+            if frame is None:
+                continue
+            dead_eff = {int(s) for s in dead_slots_list[idx]}
+            if not m1_valid:
+                dead_eff.add(0)
+            if not m2_valid:
+                dead_eff.add(1)
+            if 0 in dead_eff and 1 in dead_eff:
+                continue
+            mm_160 = _resize_to_160(frame)
+            if float((mm_160.max(axis=2) > 15).mean()) < bright_thr:
+                continue
+            active_indices.append(idx)
+            active_mm.append(mm_160)
+            active_dead.append(tuple(dead_eff))
+
+        if not active_indices:
+            return results
+
+        for start in range(0, len(active_indices), bs):
+            end = min(len(active_indices), start + bs)
+            cur_bs = end - start
+            batch_buf = np.empty((cur_bs, 6, DART160_INPUT_SIZE, DART160_INPUT_SIZE), dtype=np.float32)
+            with self._lock:
+                for b_i in range(cur_bs):
+                    _fill_dart160_input_6ch(
+                        active_mm[start + b_i],
+                        mate1_hue_deg,
+                        mate2_hue_deg,
+                        dm=self._dm,
+                        orth_pen=self._orth_pen,
+                        ws=self._workspace,
+                        dst=batch_buf[b_i],
+                    )
+                self._net.setInput(batch_buf)
+                logits_batch = np.asarray(self._net.forward(), dtype=np.float32).copy()
+            for b_i in range(cur_bs):
+                orig_idx = active_indices[start + b_i]
+                results[orig_idx] = decode_dart160_peaks(
+                    logits_batch[b_i],
+                    is_rot=bool(is_rot_list[orig_idx]),
+                    heading_deg=headings_deg[orig_idx],
+                    min_prob=thr,
+                    dead_slots=active_dead[start + b_i],
+                    max_k=max_k,
+                    alpha_shape=self._alpha_shape,
+                    off_scale=self._off_scale,
+                    interior_half_px=self._interior_half_px,
+                )
+        return results
 
     def predict_full_frame(
         self,
